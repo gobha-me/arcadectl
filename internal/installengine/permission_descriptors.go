@@ -26,7 +26,7 @@ type proofPermissionKey struct {
 func uniqueProofPermissions(permissions []proofPermission) ([]proofPermission, error) {
 	for _, permission := range permissions {
 		a, n := permission.spec.ResourceAttributes, permission.spec.NonResourceAttributes
-		if !((a != nil && n == nil && a.FieldSelector == nil && a.LabelSelector == nil) || (a == nil && n != nil)) {
+		if (a == nil || n != nil || a.FieldSelector != nil || a.LabelSelector != nil) && (a != nil || n == nil) {
 			return nil, ErrInvalid
 		}
 	}
