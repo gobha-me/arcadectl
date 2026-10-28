@@ -36,7 +36,15 @@ or `^\s*(?:<quoted line>|<another quoted line>)\s*$` for different source lines.
 These anchors narrow each exclusion to the baselined line text, ignoring leading
 and trailing whitespace. A new finding on a line with different text is reported.
 The recorded locations remain cleanup hints rather than line-number match
-criteria. Golangci-lint v2 uses
+criteria. The baseline test (`internal/installengine/golangci_baseline_test.go`)
+checks the same stable fingerprint (path, linter, diagnostic text and source
+line text), not line numbers. Each rule's source anchor must match at least one
+line of its file, and it must not match more lines than the rule's recorded
+locations plus the listed pre-existing clean identical lines. Moving a
+baselined line does not fail the test. A new byte-identical copy of a baselined
+line in the same file does: golangci-lint would still suppress that finding,
+so the test makes the masking residual visible, and the change must refresh
+the baseline or fix the finding. Golangci-lint v2 uses
 [`linters.exclusions.rules`](https://golangci-lint.run/docs/configuration/file/#linters-configuration)
 for these exclusions. Tests remain included, and no linter is disabled by path.
 
