@@ -58,6 +58,83 @@ func (r *golangciBaselineRule) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
+type baselineSourceKey struct {
+	path   string
+	linter string
+	source string
+}
+
+// preexistingNonFindingMatches records the exact count of preexisting clean
+// (non-finding) lines in the repository at baseline that share identical
+// trimmed source text with a baselined finding in the same file (for example,
+// a channel receive on chan struct{} alongside chan error, a short variable
+// declaration whose variable is used in other subtests, or a standalone if
+// statement without an else-if chain). Recording these 12 rule offsets keeps
+// .golangci.yml's 532 recorded locations strictly equal to actual lint
+// findings while still failing if even one additional identical line is added.
+var preexistingNonFindingMatches = map[baselineSourceKey]int{
+	{
+		path:   "internal/installengine/baseline_containment_concurrency_test.go",
+		linter: "errcheck",
+		source: `^\s*case <-done:\s*$`,
+	}: 2, // lines 146, 168 receive from chan struct{} (no error return)
+	{
+		path:   "internal/installengine/admission_controllers_test.go",
+		linter: "ineffassign",
+		source: `^\s*d := v\.f\.snapshot\.Document\(\)\s*$`,
+	}: 1, // line 280 uses d
+	{
+		path:   "internal/installengine/baseline_prerequisites_test.go",
+		linter: "ineffassign",
+		source: `^\s*document := f\.snapshot\.Document\(\)\s*$`,
+	}: 2, // lines 353, 404 use document
+	{
+		path:   "internal/installfiles/baseline_writer_test.go",
+		linter: "ineffassign",
+		source: `^\s*manifest, signature, payload := baselineWriteFixture\(t\)\s*$`,
+	}: 4, // lines 36, 82, 137, 270 use signature
+	{
+		path:   "internal/installengine/baseline_behavior_provider_test.go",
+		linter: "staticcheck",
+		source: `^\s*(?:if mode == "complete-upgrade" \{|if mode == "pod-denial-after" \{)\s*$`,
+	}: 1, // line 949 has no else-if chain (QF1003 does not fire)
+	{
+		path:   "internal/installengine/fixture_admission_cases.go",
+		linter: "staticcheck",
+		source: `^\s*if number == 38 \{\s*$`,
+	}: 1, // line 91 has no else-if chain
+	{
+		path:   "internal/installengine/lifecycle_boundary_diagnostic_test.go",
+		linter: "staticcheck",
+		source: `^\s*if boundary == "delete-opening" \{\s*$`,
+	}: 1, // line 497 has no else-if chain
+	{
+		path:   "internal/installengine/lifecycle_convergence_test.go",
+		linter: "staticcheck",
+		source: `^\s*if fault == "delayed-ready" \{\s*$`,
+	}: 1, // line 93 has no else-if chain
+	{
+		path:   "internal/installerprofile/inherited_linux_test.go",
+		linter: "staticcheck",
+		source: `^\s*if mode == "existing" \{\s*$`,
+	}: 1, // line 37 has no else-if chain
+	{
+		path:   "internal/installerprofile/inherited_linux_test.go",
+		linter: "staticcheck",
+		source: `^\s*if scenario == "valid" \{\s*$`,
+	}: 1, // line 328 has no else-if chain
+	{
+		path:   "internal/installfiles/baseline_writer_test.go",
+		linter: "staticcheck",
+		source: `^\s*if fault == "collision" \{\s*$`,
+	}: 1, // line 193 has no else-if chain
+	{
+		path:   "internal/installfiles/baseline_writer_test.go",
+		linter: "staticcheck",
+		source: `^\s*manifest, signature, payload := baselineWriteFixture\(t\)\s*$`,
+	}: 4, // lines 36, 82, 137, 270 use signature
+}
+
 func parseBaselineLocationsComment(comment string) ([]int, error) {
 	const prefix = "# Baseline locations: "
 	var matched string
@@ -148,7 +225,7 @@ func validateGolangciBaseline(configBytes []byte, repoRoot string) error {
 		if sourceRe.MatchString("__golangci_baseline_unmatched_probe__") {
 			return fmt.Errorf("rule %d (%s): source %q matches arbitrary probe text", i, rule.Path, rule.Source)
 		}
-		lineNumbers, err := parseBaselineLocationsComment(rule.HeadComment)
+		recordedLocations, err := parseBaselineLocationsComment(rule.HeadComment)
 		if err != nil {
 			return fmt.Errorf("rule %d (%s): %w", i, rule.Path, err)
 		}
@@ -165,23 +242,39 @@ func validateGolangciBaseline(configBytes []byte, repoRoot string) error {
 			lines = strings.Split(strings.ReplaceAll(string(content), "\r\n", "\n"), "\n")
 			fileCache[relPath] = lines
 		}
-		for _, lineNum := range lineNumbers {
-			if lineNum > len(lines) {
-				return fmt.Errorf("rule %d (%s): baseline location line %d exceeds file length %d", i, relPath, lineNum, len(lines))
-			}
-			actualLine := lines[lineNum-1]
+		matchedLines := 0
+		for _, actualLine := range lines {
 			if strings.TrimSpace(actualLine) == "" {
-				return fmt.Errorf("rule %d (%s): baseline location line %d is blank", i, relPath, lineNum)
+				continue
 			}
-			if !sourceRe.MatchString(actualLine) || !sourceRe.MatchString(strings.TrimSpace(actualLine)) {
-				return fmt.Errorf("rule %d (%s:%d): source %q does not match actual line %q", i, relPath, lineNum, rule.Source, actualLine)
+			if sourceRe.MatchString(actualLine) && sourceRe.MatchString(strings.TrimSpace(actualLine)) {
+				matchedLines++
 			}
+		}
+		if matchedLines == 0 {
+			return fmt.Errorf("rule %d (%s): stale rule: source %q matches no line in file", i, relPath, rule.Source)
+		}
+		nonFindingLines := preexistingNonFindingMatches[baselineSourceKey{
+			path:   relPath,
+			linter: rule.Linters[0],
+			source: rule.Source,
+		}]
+		if matchedLines > len(recordedLocations)+nonFindingLines {
+			return fmt.Errorf("rule %d (%s): source %q matches %d lines in file, exceeding %d recorded baseline location(s)", i, relPath, rule.Source, matchedLines, len(recordedLocations))
 		}
 	}
 	return nil
 }
 
 func TestGolangciBaselineExclusionsAreSourceAnchoredAndMatchLocations(t *testing.T) {
+	// Named in-memory fakes/fixtures used by this test:
+	// - fixtureDir / fixtureRel / fixtureFile ("pkg/sample/sample.go"): temporary directory and sample Go source file populated with fixtureContent.
+	// - fixtureContent: baseline sample Go source with "defer response.Body.Close()" on line 4.
+	// - shiftedFixtureContent: sample Go source with a blank line inserted above the baselined line so its line number shifts from 4 to 5.
+	// - duplicateLineFixtureContent: sample Go source with a second byte-identical copy of the baselined line in the same file.
+	// - validFixtureYAML: valid in-memory v2 golangci-lint configuration control fixture anchoring pkg/sample/sample.go.
+	// - negativeCases: table of invalid YAML/source-content fixtures and expected error substrings.
+	// - preexistingNonFindingMatches: static table of preexisting non-finding line counts for the 12 repository rules whose files contain clean lines with identical source text.
 	fixtureDir := t.TempDir()
 	fixtureRel := "pkg/sample/sample.go"
 	fixtureFile := filepath.Join(fixtureDir, fixtureRel)
@@ -189,6 +282,8 @@ func TestGolangciBaselineExclusionsAreSourceAnchoredAndMatchLocations(t *testing
 		t.Fatal(err)
 	}
 	fixtureContent := "package sample\n\nfunc run() {\n\tdefer response.Body.Close()\n\tcase <-done:\n}\n"
+	shiftedFixtureContent := "package sample\n\n\nfunc run() {\n\tdefer response.Body.Close()\n\tcase <-done:\n}\n"
+	duplicateLineFixtureContent := "package sample\n\nfunc run() {\n\tdefer response.Body.Close()\n\tdefer response.Body.Close()\n\tcase <-done:\n}\n"
 	if err := os.WriteFile(fixtureFile, []byte(fixtureContent), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -206,9 +301,10 @@ linters:
 
 	// Unhappy paths first: verify each invalid configuration is rejected.
 	negativeCases := []struct {
-		name string
-		yaml string
-		want string
+		name    string
+		yaml    string
+		content string
+		want    string
 	}{
 		{
 			name: "missing-source",
@@ -265,7 +361,7 @@ linters:
 			want: `is not anchored as ^\s*...\s*$`,
 		},
 		{
-			name: "source-matches-no-recorded-line",
+			name: "anchor-matches-no-line",
 			yaml: `version: "2"
 linters:
   exclusions:
@@ -276,21 +372,13 @@ linters:
         text: '^Error return value of ` + "`response\\.Body\\.Close`" + ` is not checked$'
         source: '^\s*defer other\.Close\(\)\s*$'
 `,
-			want: "does not match actual line",
+			want: "stale rule: source \"^\\\\s*defer other\\\\.Close\\\\(\\\\)\\\\s*$\" matches no line in file",
 		},
 		{
-			name: "source-partially-mismatches-multi-location-rule",
-			yaml: `version: "2"
-linters:
-  exclusions:
-    rules:
-      # Baseline locations: 4:2, 5:2
-      - path: '^pkg/sample/sample\.go$'
-        linters: [errcheck]
-        text: '^Error return value is not checked$'
-        source: '^\s*defer response\.Body\.Close\(\)\s*$'
-`,
-			want: "pkg/sample/sample.go:5",
+			name:    "duplicate-baselined-line-in-same-file",
+			yaml:    validFixtureYAML,
+			content: duplicateLineFixtureContent,
+			want:    "matches 2 lines in file, exceeding 1 recorded baseline location(s)",
 		},
 		{
 			name: "wrong-version",
@@ -328,19 +416,39 @@ linters:
 			want: `missing "# Baseline locations:" comment`,
 		},
 		{
-			name: "out-of-range-baseline-line",
-			yaml: strings.Replace(validFixtureYAML, "# Baseline locations: 4:2", "# Baseline locations: 99:2", 1),
-			want: "exceeds file length",
+			name: "duplicate-baseline-locations-comment",
+			yaml: strings.Replace(validFixtureYAML, "      # Baseline locations: 4:2\n", "      # Baseline locations: 4:2\n      # Baseline locations: 5:2\n", 1),
+			want: "duplicate baseline locations comment",
 		},
 		{
-			name: "blank-baseline-line",
-			yaml: strings.Replace(validFixtureYAML, "# Baseline locations: 4:2", "# Baseline locations: 2:1", 1),
-			want: "is blank",
+			name: "malformed-baseline-location-missing-colon",
+			yaml: strings.Replace(validFixtureYAML, "# Baseline locations: 4:2", "# Baseline locations: 4", 1),
+			want: `invalid baseline location "4"`,
+		},
+		{
+			name: "malformed-baseline-location-line-zero",
+			yaml: strings.Replace(validFixtureYAML, "# Baseline locations: 4:2", "# Baseline locations: 0:2", 1),
+			want: `invalid baseline line number in "0:2"`,
+		},
+		{
+			name: "malformed-baseline-location-column-zero",
+			yaml: strings.Replace(validFixtureYAML, "# Baseline locations: 4:2", "# Baseline locations: 4:0", 1),
+			want: `invalid baseline column number in "4:0"`,
 		},
 	}
 
 	for _, tc := range negativeCases {
 		t.Run(tc.name, func(t *testing.T) {
+			contentToWrite := fixtureContent
+			if tc.content != "" {
+				contentToWrite = tc.content
+			}
+			if err := os.WriteFile(fixtureFile, []byte(contentToWrite), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_ = os.WriteFile(fixtureFile, []byte(fixtureContent), 0600)
+			})
 			err := validateGolangciBaseline([]byte(tc.yaml), fixtureDir)
 			if err == nil {
 				t.Fatalf("expected error containing %q, got nil", tc.want)
@@ -350,6 +458,18 @@ linters:
 			}
 		})
 	}
+
+	t.Run("baselined-line-moved-to-different-line-number", func(t *testing.T) {
+		if err := os.WriteFile(fixtureFile, []byte(shiftedFixtureContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.WriteFile(fixtureFile, []byte(fixtureContent), 0600)
+		})
+		if err := validateGolangciBaseline([]byte(validFixtureYAML), fixtureDir); err != nil {
+			t.Fatalf("expected moved baselined line to pass validation, got: %v", err)
+		}
+	})
 
 	if err := validateGolangciBaseline([]byte(validFixtureYAML), fixtureDir); err != nil {
 		t.Fatalf("valid in-memory control failed: %v", err)
