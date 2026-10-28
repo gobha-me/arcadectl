@@ -23,6 +23,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
+// R-results-1: synthetic fixtures, seams and fakes used in this file (testAdmissionCaseRemovedPairs, testAdmissionCaseProtocol, testAdmissionCaseProtocolFixture, testAdmissionCaseProtocolFixtureOn, onExact, onProbe, unmarkedRecoveryPhaseFactory, fixturePhaseFactoryWithSetup, fixturePhaseFactoryFromWireFactory, fixturePhaseTest, fixturePreviewFactoryFromActor, newFixtureWireTestAtActor, fixtureWireTest, newActorFixture, newActorFixtureAtCheckpoint, newActorFixtureAtCheckpointPlans, actorFixture, fixtureHandler, httptest.NewTLSServer, httptest.Server, serverConfig, bootstrapReadyFixture, serveBootstrapObservationFixture, newLifecycleFixture, newLifecycleFixturePlans, lifecycleFixture, fakePrivateSecrets, fixtureTLS, newFixtureWithPlans, fixture, fixtureAccess, fake.NewSimpleClientset, fake.Clientset, fixtureSeedIntent, fixtureSeedAcknowledgement, fixtureDestroySeedExample, fixtureMarkerIntent, fixtureMarkerAcknowledgement, fixtureMarkedRetainedExample, probePolicyName, testRuntimeConfigurationRequest, testRuntimeConfigurationList) run production code over synthetic HTTPS replies rather than a real API server; results from these tests are not native admission evidence.
+//
 // Independent literals: no production scope-selection helper participates in
 // the expected schedule. Existing All55ClosedRequests remains authoritative
 // for the full request/body schedule; native matrices still run all 55 cases.

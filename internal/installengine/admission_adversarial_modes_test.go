@@ -22,6 +22,7 @@ import (
 // checkpoints: the sealed journal, signed inventory, actor factory, whole-phase
 // observer and protected WAL are production code over synthetic HTTPS replies.
 // They are NOT native admission evidence; native all-55 proof stays Atlas-gated.
+// R-results-1: synthetic fixtures, seams and fakes used in this file (uninstallQuiesced, adversarialModePhase, newAdversarialModePhase, adversarialLateFault, adversarialLateMutation, adversarialWitnessMutation, adversarialLateFaults, lifecycleTransitionPlans, newLifecycleFixturePlans, lifecycleFixture, newFixtureWithPlans, fixture, fixtureAccess, fake.NewSimpleClientset, fake.Clientset, fakePrivateSecrets, fixtureTLS, servingObject, encodeStoppedObject, newActorFixtureAtCheckpointPlans, newActorFixture, actorFixture, fixtureHandler, httptest.NewTLSServer, httptest.Server, serverConfig, serveBootstrapObservationFixture, newFixtureWireTestAtActor, fixtureWireTest, fixturePhaseFactoryFromWireFactory, fixturePhaseTest, testRuntimeConfigurationList, instrumentFreshFixtureRecipeV2, acknowledgeAllRecipeFixtures, fixtureResultExample, fixturePlan, testAdmissionCaseProtocol, testAdmissionCaseProtocolFixtureOn, onExact, onProbe) run production code over synthetic HTTPS replies rather than a real API server; results from these tests are not native admission evidence.
 
 // uninstallQuiesced is the first Uninstall checkpoint whose next Step owes the
 // full AdmissionEffective proof over an already stopped, original runtime: no

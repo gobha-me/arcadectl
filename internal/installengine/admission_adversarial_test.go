@@ -23,6 +23,7 @@ import (
 // here relaxes or replaces an existing assertion: every case is a deliberately
 // broken input that must still be refused, paired with a genuine positive
 // control that proves the harness would otherwise accept it.
+// R-results-1: synthetic fixtures, seams and fakes used in this file (signedTransitionTarget, genuineTransitionPredecessor, brokenPredecessorFaults, proofSpecResource, lifecycleTransitionPlans, newFixtureWithPlans, fixture, fixtureAccess, fake.NewSimpleClientset, fake.Clientset, permissionInventory, newLifecycleFixturePlans, lifecycleFixture, fakePrivateSecrets, fixtureTLS, jsonProofPermissionOracle, plus actorFixture/newActorFixture and the onExact/onProbe/httptest.NewTLSServer seams in sibling PR #129 tests) run production code over synthetic replies/state rather than a real API server; results from these tests are not native admission evidence.
 
 // signedTransitionTarget builds a CURRENT package like lifecycleTransitionPlans'
 // target, but with caller-chosen signed predecessor declarations.
@@ -195,9 +196,10 @@ func TestAdmissionAdversarialPermissionRecipesPerMode(t *testing.T) {
 	for _, mode := range []installstate.Mode{installstate.Upgrade, installstate.Rollback, installstate.Uninstall} {
 		t.Run(string(mode), func(t *testing.T) {
 			active, next := previous, target
-			if mode == installstate.Rollback {
+			switch mode {
+			case installstate.Rollback:
 				active, next = target, previous
-			} else if mode == installstate.Uninstall {
+			case installstate.Uninstall:
 				next = previous
 			}
 			d := permissionInventory(t, f, active)

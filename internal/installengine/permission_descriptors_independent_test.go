@@ -19,6 +19,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// R-results-1: synthetic fixtures, seams and fakes used in this file (independentResourcePerm, independentNonResourcePerm, jsonProofPermissionOracle, newActorFixture, newActorFixtureAtCheckpoint, newActorFixtureAtCheckpointPlans, actorFixture, fixtureHandler, httptest.NewTLSServer, httptest.Server, serverConfig, bootstrapReadyFixture, serveBootstrapObservationFixture, newLifecycleFixture, newLifecycleFixturePlans, lifecycleFixture, fakePrivateSecrets, fixtureTLS, newFixtureWithPlans, fixture, fixtureAccess, fake.NewSimpleClientset, fake.Clientset, fixturePlan, lifecycleTransitionPlans, permissionInventory) run production code over synthetic HTTPS replies and in-memory state rather than a real API server; results from these tests are not native admission evidence.
+
 func independentResourcePerm(ns, verb, group, version, plural, subresource, name, kind string) proofPermission {
 	return proofPermission{
 		spec: authv1.SelfSubjectAccessReviewSpec{
