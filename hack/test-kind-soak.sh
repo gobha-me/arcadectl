@@ -86,10 +86,10 @@ for ((round=1; round<=rounds; round++)); do
     if timeout --foreground --kill-after=30s "$bound" \
       go test -tags=kindinstall -p 1 -timeout=340m -v ./internal/installengine \
       -run '^TestKindSignedInstallerBinaryLifecycle$/^kubernetes-1[.]37[.]0$/^transition$' -count=1 \
-      | awk -v proof="$round_root/transition.txt" '
+      | awk '
           /^[[:space:]]*--- PASS: TestKindSignedInstallerBinaryLifecycle\/kubernetes-1[.]37[.]0\/transition \([0-9]+[.][0-9]+s\)$/ { passed++ }
           { print; fflush() }
-          END { if (passed != 1) exit 1; print "signed-transition=passed" > proof; if (close(proof) != 0) exit 1 }
+          END { if (passed != 1) exit 1 }
         '; then
       status=0
     else
@@ -105,6 +105,9 @@ for ((round=1; round<=rounds; round++)); do
     if [[ "$status" == 0 ]]; then verify_factorio_evidence "$round_root" || status=1; fi
   fi
   if [[ "$status" == 0 ]]; then assert_source || status=1; fi
+  if [[ "$mode" == upgrade && "$status" == 0 ]]; then
+    printf 'signed-transition=passed\n' > "$round_root/transition.txt" || status=$?
+  fi
   printf '%s\t%s\t%s\t%s\t%s\n' "$source_sha" "$mode" "$round" "$status" "$((SECONDS-started))" >> "$summary"
   if [[ "$status" != 0 ]]; then
     printf 'soak refused at round %s; sanitized evidence: %s\n' "$round" "$evidence_root" >&2

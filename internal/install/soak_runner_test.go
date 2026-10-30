@@ -38,6 +38,8 @@ func TestKindSoakRunnerBoundariesAndEvidence(t *testing.T) {
 		{name: "upgrade-empty", ci: "true", args: []string{"upgrade"}, wantCode: 1, wantRounds: 1},
 		{name: "upgrade-skipped", ci: "true", args: []string{"upgrade"}, wantCode: 1, wantRounds: 1},
 		{name: "upgrade-duplicate", ci: "true", args: []string{"upgrade"}, wantCode: 1, wantRounds: 1},
+		{name: "upgrade-failed-with-pass", ci: "true", args: []string{"upgrade"}, childExit: "43", wantCode: 43, wantRounds: 1},
+		{name: "upgrade-source-changed", ci: "true", args: []string{"upgrade"}, wantCode: 1, wantRounds: 1},
 		{name: "upgrade-failed", ci: "true", args: []string{"upgrade"}, childExit: "43", wantCode: 43, wantRounds: 1},
 		{name: "changed-source", ci: "true", evidence: "valid", wantCode: 1, wantRounds: 1},
 		{name: "child-timeout", ci: "true", childExit: "124", wantCode: 124, wantRounds: 1},
@@ -91,7 +93,7 @@ exec "$@"
 			write(filepath.Join(bin, "go"), `#!/bin/sh
 [ "${KUBECONFIG+x}" != x ] || exit 93
 printf '%s\n' "$*" >> "$SOAK_LOG"
-if [ "${SOAK_EXIT:-0}" = 0 ]; then
+if [ "${SOAK_EXIT:-0}" = 0 ] || [ "$SOAK_UPGRADE_PROOF" = failed-with-pass ]; then
  case "$SOAK_UPGRADE_PROOF" in
   empty) : ;;
   skipped) printf '        --- SKIP: TestKindSignedInstallerBinaryLifecycle/kubernetes-1.37.0/transition (0.00s)\n' ;;
@@ -139,7 +141,7 @@ overlap=1
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "bash", append([]string{filepath.Join(hack, "test-kind-soak.sh")}, test.args...)...)
-			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "CI="+test.ci, "SOAK_LOG="+log, "SOAK_EXIT="+code, "SOAK_EVIDENCE="+test.evidence, "SOAK_DIRTY="+strconv.FormatBool(test.dirty), "KUBECONFIG=ambient-must-not-be-used", "SOAK_BOUND="+bound, "SOAK_TIMEOUT_LOG="+timeoutLog, "SOAK_CHANGE="+strconv.FormatBool(test.name == "changed-source"), "SOAK_GIT_READS="+filepath.Join(root, "git-reads"), "SOAK_STATUS_FAIL="+strconv.FormatBool(test.name == "status-unavailable"), "SOAK_UPGRADE_PROOF="+proof)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "CI="+test.ci, "SOAK_LOG="+log, "SOAK_EXIT="+code, "SOAK_EVIDENCE="+test.evidence, "SOAK_DIRTY="+strconv.FormatBool(test.dirty), "KUBECONFIG=ambient-must-not-be-used", "SOAK_BOUND="+bound, "SOAK_TIMEOUT_LOG="+timeoutLog, "SOAK_CHANGE="+strconv.FormatBool(test.name == "changed-source" || test.name == "upgrade-source-changed"), "SOAK_GIT_READS="+filepath.Join(root, "git-reads"), "SOAK_STATUS_FAIL="+strconv.FormatBool(test.name == "status-unavailable"), "SOAK_UPGRADE_PROOF="+proof)
 			output, err := cmd.CombinedOutput()
 			got := 0
 			if err != nil {
