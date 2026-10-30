@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -124,6 +125,17 @@ func main() {
 		}
 	}
 	lifecycle := ctrl.SetupSignalHandler()
+	setupHealth(manager, lifecycle, controllerMode)
+
+	setupLog.Info("starting controller manager")
+	if err := manager.Start(lifecycle); err != nil {
+		setupLog.Error(err, "manager stopped")
+		os.Exit(1)
+	}
+}
+
+func setupHealth(manager ctrl.Manager, lifecycle context.Context, controllerMode string) {
+	setupLog := ctrl.Log.WithName("setup")
 	if err := prepareReadinessInformers(lifecycle, manager.GetCache(), controllerMode); err != nil {
 		setupLog.Error(err, "prepare controller readiness dependencies")
 		os.Exit(1)
@@ -134,12 +146,6 @@ func main() {
 	}
 	if err := manager.AddReadyzCheck("readyz", controllerReadiness(lifecycle, manager.GetCache().WaitForCacheSync)); err != nil {
 		setupLog.Error(err, "register readiness check")
-		os.Exit(1)
-	}
-
-	setupLog.Info("starting controller manager")
-	if err := manager.Start(lifecycle); err != nil {
-		setupLog.Error(err, "manager stopped")
 		os.Exit(1)
 	}
 }
