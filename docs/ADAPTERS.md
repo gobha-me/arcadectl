@@ -80,6 +80,11 @@ then consume it as adapter data. No game identifier branches belong in the core
 lifecycle controller. Unsupported behavior MUST fail explicitly, with no raw
 object or shell escape hatch.
 
+The [second-game spike](adapters/seven-days-to-die-requirements.md) records the
+current capability decisions. Its [experimental adapter](adapters/seven-days-to-die.md)
+and [fast neutrality evidence](adapters/neutrality-proof.md) remain separate
+from outstanding exact-image hosted lifecycle certification.
+
 ## Extension boundary review
 
 The public product boundary is administrator intent through the authenticated
