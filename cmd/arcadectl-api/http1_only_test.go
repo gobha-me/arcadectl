@@ -87,10 +87,9 @@ func TestAdminAPIRefusesHTTP2ALPNNegotiation(t *testing.T) {
 	}
 }
 
-// Test 2: Sending the HTTP/2 client connection preface + a SETTINGS frame over
-// the TLS connection must not produce an HTTP/2 SETTINGS response; the server
-// must treat it as HTTP/1.1 (400/401 error response with Connection: close) or
-// close the connection.
+// Test 2: An h2-only offer must be rejected at the TLS handshake. If the
+// handshake unexpectedly succeeds, also probe the wire with an HTTP/2 client
+// preface + SETTINGS frame to expose a re-enabled HTTP/2 server.
 func TestAdminAPIRefusesHTTP2ClientPrefaceOverTLS(t *testing.T) {
 	addr, _, roots := startRealAdminTLSServer(t)
 	dialer := &net.Dialer{Timeout: 3 * time.Second}
@@ -99,12 +98,18 @@ func TestAdminAPIRefusesHTTP2ClientPrefaceOverTLS(t *testing.T) {
 		MinVersion: tls.VersionTLS12,
 		RootCAs:    roots,
 		ServerName: "api.test",
-		NextProtos: []string{"h2", "http/1.1"},
+		NextProtos: []string{"h2"}, // REVIEW-134 F1: HTTP/1.1 fallback masks a re-enabled h2 server.
 	})
+	// REVIEW-134 F1: Go 1.26.10 rejects the h2-only offer with this exact alert;
+	// accepting any handshake error would also hide unrelated TLS failures.
 	if err != nil {
-		t.Fatalf("TLS dial failed: %v", err)
+		if err.Error() != "remote error: tls: no application protocol" {
+			t.Fatalf("h2-only TLS dial error = %q; want no application protocol alert", err)
+		}
+		return
 	}
 	defer func() { _ = conn.Close() }()
+	t.Errorf("h2-only TLS handshake succeeded with ALPN %q; want no application protocol alert", conn.ConnectionState().NegotiatedProtocol)
 
 	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		t.Fatalf("SetDeadline: %v", err)
@@ -233,5 +238,36 @@ func TestNewServersConfigDisablesHTTP2(t *testing.T) {
 	}
 	if health.Protocols == nil || !health.Protocols.HTTP1() || health.Protocols.HTTP2() || health.Protocols.UnencryptedHTTP2() {
 		t.Errorf("health server Protocols = %+v; want HTTP1-only", health.Protocols)
+	}
+}
+
+// Both supported TLS versions must reject h2 before any application bytes can
+// reach the server, even when the client offers no HTTP/1.1 fallback.
+func TestAdminAPIRejectsH2OnlyALPNByTLSVersion(t *testing.T) {
+	for _, version := range []struct {
+		name  string
+		value uint16
+	}{
+		{"TLS12", tls.VersionTLS12},
+		{"TLS13", tls.VersionTLS13},
+	} {
+		t.Run(version.name, func(t *testing.T) {
+			addr, _, roots := startRealAdminTLSServer(t)
+			conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", addr, &tls.Config{
+				MinVersion: version.value,
+				MaxVersion: version.value,
+				RootCAs:    roots,
+				ServerName: "api.test",
+				NextProtos: []string{"h2"},
+			})
+			if err == nil {
+				defer func() { _ = conn.Close() }()
+				t.Fatalf("h2-only TLS handshake succeeded with ALPN %q; want no application protocol alert", conn.ConnectionState().NegotiatedProtocol)
+			}
+			if err.Error() != "remote error: tls: no application protocol" {
+				t.Fatalf("h2-only TLS dial error = %q; want no application protocol alert", err)
+			}
+			t.Logf("h2-only offer rejected before application bytes: %v", err)
+		})
 	}
 }
