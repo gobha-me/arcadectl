@@ -113,6 +113,11 @@ func makeKilledMutations(count int) []gremlinsMutation {
 
 func runMutationChecker(t *testing.T, report gremlinsOutputResult, extraArgs ...string) (int, string) {
 	t.Helper()
+	return runMutationCheckerWithThresholds(t, report, "90", "90", extraArgs...)
+}
+
+func runMutationCheckerWithThresholds(t *testing.T, report gremlinsOutputResult, efficacy, coverage string, extraArgs ...string) (int, string) {
+	t.Helper()
 	checkerPath := "../../hack/check-mutation-report.py"
 	if override := os.Getenv("ARCADECTL_MUTATION_CHECKER"); override != "" {
 		checkerPath = override
@@ -125,7 +130,7 @@ func runMutationChecker(t *testing.T, report gremlinsOutputResult, extraArgs ...
 	if err := os.WriteFile(reportPath, raw, 0o600); err != nil {
 		t.Fatalf("write report fixture: %v", err)
 	}
-	args := append([]string{checkerPath, reportPath, "90", "90"}, extraArgs...)
+	args := append([]string{checkerPath, reportPath, efficacy, coverage}, extraArgs...)
 	cmd := exec.Command("python3", args...)
 	out, err := cmd.CombinedOutput()
 	if err == nil {
