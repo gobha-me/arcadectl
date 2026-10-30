@@ -5,15 +5,14 @@
 
 import argparse
 import html
-from pathlib import Path
 import re
 import sys
 import unicodedata
+from bisect import bisect_right
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-
-INLINE = re.compile(r"(?<!\\)\[[^\]\n]*\]\(")
-REFERENCE = re.compile(r'^ {0,3}\[[^\]]+\]:\s*(?:<([^>]+)>|(\S+))')
+REFERENCE = re.compile(r'^ {0,3}\[[^\]]+\]:\s*(?:<([^>]+)>|(\S+))', re.MULTILINE)
 HEADING = re.compile(r'^ {0,3}#{1,6}\s+(.+?)\s*#*\s*$')
 HTML_ID = re.compile(r'<[^>]+\b(?:id|name)=["\']([^"\']+)["\']', re.I)
 HTML_LINK = re.compile(r'<[^>]+\b(?:href|src)=["\']([^"\']+)["\']', re.I)
@@ -21,8 +20,17 @@ HTML_LINK = re.compile(r'<[^>]+\b(?:href|src)=["\']([^"\']+)["\']', re.I)
 
 def visible_lines(text):
     """Ignore fenced/indented examples and comments; preserve source line numbers."""
-    fence, width, comment = '', 0, False
+    fence, width, fence_quotes, comment = '', 0, 0, False
     for number, line in enumerate(text.splitlines(), 1):
+        # Blockquotes are containers: their contents can include headings,
+        # fenced examples, and further blockquotes.
+        quote_depth = 0
+        while not fence or quote_depth < fence_quotes:
+            quote = re.match(r'^ {0,3}>[ \t]?', line)
+            if not quote:
+                break
+            line = line[quote.end():]
+            quote_depth += 1
         stripped = line.lstrip(' ')
         marker = re.match(r'(`{3,}|~{3,})', stripped) if len(line) - len(stripped) <= 3 else None
         if fence:
@@ -31,7 +39,7 @@ def visible_lines(text):
             yield number, ''
             continue
         if marker:
-            fence, width = marker[0][0], len(marker[0])
+            fence, width, fence_quotes = marker[0][0], len(marker[0]), quote_depth
             yield number, ''
             continue
         if line.startswith('    ') or line.startswith('\t'):
@@ -91,9 +99,42 @@ def slug(text):
                    if char.isspace() or char in '-_' or unicodedata.category(char)[0] in 'LN')
 
 
+def paragraph_links(lines):
+    """Scan joined prose with balanced labels and retain source locations."""
+    prose = '\n'.join(line for _, line in lines)
+    offsets, offset = [], 0
+    for _, line in lines:
+        offsets.append(offset)
+        offset += len(line) + 1
+    # Preserve offsets and newlines when hiding code spans, including wrapped
+    # spans. Matching delimiter widths allow literal backticks inside code.
+    prose = re.sub(r'(`+)(.*?)\1(?!`)',
+                   lambda match: re.sub(r'[^\n]', ' ', match[0]), prose, flags=re.DOTALL)
+    found = [(match.start(), match[1] or match[2])
+             for match in REFERENCE.finditer(prose)]
+    labels, position = [], 0
+    while position < len(prose):
+        char = prose[position]
+        if char == '\\':
+            position += 2
+            continue
+        if char == '[':
+            labels.append(position)
+        elif char == ']' and labels:
+            start = labels.pop()
+            if prose[position + 1:position + 2] == '(':
+                target = destination(prose, position + 2)
+                if target is not None:
+                    found.append((start, target))
+        position += 1
+    found.extend((match.start(), match[1]) for match in HTML_LINK.finditer(prose))
+    return [(lines[bisect_right(offsets, start) - 1][0], target)
+            for start, target in sorted(found)]
+
+
 def parse_document(text):
     links, anchors, used = [], set(), set()
-    previous = ''
+    previous, paragraph = '', []
     for number, line in visible_lines(text):
         anchors.update(HTML_ID.findall(line))
         heading = HEADING.match(line)
@@ -109,17 +150,13 @@ def parse_document(text):
             used.add(anchor)
             anchors.add(anchor)
         previous = line
-        # Inline code examples are not links. Matching delimiter widths keep
-        # literal backticks inside a code span from ending it prematurely.
-        prose = re.sub(r'(`+)(.*?)\1(?!`)', '', line)
-        definition = REFERENCE.match(prose)
-        if definition:
-            links.append((number, definition[1] or definition[2]))
-        for match in INLINE.finditer(prose):
-            target = destination(prose, match.end())
-            if target is not None:
-                links.append((number, target))
-        links.extend((number, target) for target in HTML_LINK.findall(prose))
+        if line.strip():
+            paragraph.append((number, line))
+        elif paragraph:
+            links.extend(paragraph_links(paragraph))
+            paragraph = []
+    if paragraph:
+        links.extend(paragraph_links(paragraph))
     return links, anchors
 
 

@@ -99,7 +99,7 @@ test-kind-recovery:
 	timeout --foreground 90m ./hack/test-kind-recovery.sh
 
 # Run the offline documentation check before invoking Go generators.
-# verify-doc-links remains a standalone target for mandatory docs-scope CI.
+# verify-doc-links is also available as a standalone local documentation check.
 verify-generated: verify-doc-links
 	./hack/verify-generated.sh
 

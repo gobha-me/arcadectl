@@ -14,9 +14,8 @@ heading anchor when linking within Markdown. This check does not establish
 that operator commands were exercised against a release candidate; that remains
 part of the exact-candidate documentation acceptance in issue #40.
 
-Documentation-only pull requests must also run `make verify-doc-links`. CI scope
-selection must keep this lightweight check mandatory even when Go, image, or
-Kind jobs are skipped. A passing code-scope gate does not replace this check.
+Documentation-only pull requests must also run `make verify-doc-links` locally;
+there is currently no dedicated docs-scope CI job enforcing this check.
 
 ## Contribution workflow
 
