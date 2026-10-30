@@ -1,0 +1,7 @@
+
+// TestNonAuthorUncheckedClose is lint input, never executed by this probe.
+func TestNonAuthorUncheckedClose(t *testing.T) {
+	response := &http.Response{Body: io.NopCloser(strings.NewReader("non-author probe"))}
+	response.Body.Close()
+	t.Log("probe discarded Close error")
+}

@@ -1,0 +1,18 @@
+// Copyright 2026 gobha-me
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+// TestNonAuthorUncheckedClose is lint input, never executed by this probe.
+func TestNonAuthorUncheckedClose(t *testing.T) {
+	response := &http.Response{Body: io.NopCloser(strings.NewReader("non-author probe"))}
+	response.Body.Close()
+	t.Log("probe discarded Close error")
+}

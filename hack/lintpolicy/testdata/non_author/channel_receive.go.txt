@@ -1,0 +1,12 @@
+
+// TestNonAuthorUncheckedReceive is lint input, never executed by this probe.
+func TestNonAuthorUncheckedReceive(t *testing.T) {
+	done := make(chan error, 1)
+	done <- nil
+	select {
+	case <-done:
+		t.Log("probe consumed the result without checking it")
+	default:
+		t.Fatal("probe result absent")
+	}
+}
