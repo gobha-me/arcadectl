@@ -36,6 +36,7 @@ type serverVisibility struct {
 // Definition returns the curated Factorio adapter definition.
 func Definition() game.Definition {
 	return game.Definition{
+		Contract:        game.ContractMetadata{Version: game.ContractVersion{Major: 1}, Revision: 1},
 		ID:              "factorio",
 		DisplayName:     "Factorio",
 		ImageRepository: "ghcr.io/gobha-me/arcadectl-factorio",

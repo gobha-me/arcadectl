@@ -41,6 +41,9 @@ func (d Definition) SettingsDigest(settings json.RawMessage) (string, error) {
 // settings, validates its constrained output, and returns files in stable name
 // order. Rendered files are intentionally non-secret ConfigMap material.
 func (d Definition) RenderSettingsFiles(settings json.RawMessage) ([]ConfigurationFile, error) {
+	if err := d.Contract.Validate(); err != nil {
+		return nil, err
+	}
 	if d.RenderSettings == nil {
 		return nil, errors.New("settings renderer is required")
 	}

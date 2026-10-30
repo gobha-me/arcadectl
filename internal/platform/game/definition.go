@@ -98,6 +98,7 @@ type VersionPolicy struct {
 // Definition is a curated, game-specific input to the game-neutral platform.
 // It deliberately cannot express arbitrary Kubernetes objects or commands.
 type Definition struct {
+	Contract             ContractMetadata
 	ID                   string
 	DisplayName          string
 	ImageRepository      string

@@ -11,6 +11,7 @@ import (
 
 func validDefinition() Definition {
 	return Definition{
+		Contract:        ContractMetadata{Version: ContractVersion{Major: 1}, Revision: 1},
 		ID:              "test-game",
 		DisplayName:     "Test Game",
 		ImageRepository: "registry.example/test/game",

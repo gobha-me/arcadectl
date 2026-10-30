@@ -18,6 +18,7 @@ import (
 // Definition returns a TCP-only adapter with a distinct data layout.
 func Definition() game.Definition {
 	return game.Definition{
+		Contract:        game.ContractMetadata{Version: game.ContractVersion{Major: 1}, Revision: 1},
 		ID:              "conformance-echo",
 		DisplayName:     "Conformance Echo Server",
 		ImageRepository: "ghcr.io/gobha-me/arcadectl-conformance-server",

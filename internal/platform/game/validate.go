@@ -34,6 +34,9 @@ const (
 // Validate checks the complete adapter definition before it can enter a
 // catalog or influence a cluster mutation.
 func (d Definition) Validate() error {
+	if err := d.Contract.Validate(); err != nil {
+		return err
+	}
 	if !idPattern.MatchString(d.ID) {
 		return errors.New("game id must be a lowercase DNS label")
 	}
