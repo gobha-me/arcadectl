@@ -34,6 +34,10 @@ func TestNonAuthorLintProbeHistory(t *testing.T) {
 	root := strings.TrimSpace(nonAuthorMustRun(t, "", nil, "git", "rev-parse", "--show-toplevel"))
 	t.Logf("real linter %s: %s", tool, nonAuthorMustRun(t, root, nil, tool, "version"))
 	dir := t.TempDir()
+	// The real linter locks its temporary directory; isolate this probe from
+	// other real-tool tests and developer lint processes on the same host.
+	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("GOLANGCI_LINT_CACHE", t.TempDir())
 	for _, ref := range []string{nonAuthorStackBase, nonAuthorReviewedHead} {
 		archive := nonAuthorMustRun(t, root, nil, "git", "archive", ref)
 		nonAuthorMustRun(t, dir, strings.NewReader(archive), "tar", "-xf", "-")
