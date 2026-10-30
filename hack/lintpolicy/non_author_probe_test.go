@@ -202,6 +202,12 @@ func nonAuthorRun(t *testing.T, dir string, env []string, input *strings.Reader,
 	cmd := exec.CommandContext(ctx, executable, args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), env...)
+	if executable == "git" {
+		// Fixture commits must not depend on a developer or CI runner's identity.
+		cmd.Env = append(cmd.Env,
+			"GIT_AUTHOR_NAME=Projects Lead (agent)", "GIT_AUTHOR_EMAIL=agents@noreply.invalid",
+			"GIT_COMMITTER_NAME=Projects Lead (agent)", "GIT_COMMITTER_EMAIL=agents@noreply.invalid")
+	}
 	if input != nil {
 		cmd.Stdin = input
 	}
