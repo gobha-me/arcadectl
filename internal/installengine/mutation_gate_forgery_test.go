@@ -106,3 +106,60 @@ func runMutationCheckerRawReport(t *testing.T, raw []byte, efficacy, coverage st
 	}
 	return exitErr.ExitCode(), string(out)
 }
+
+func TestMutationGateDuplicateKeyRejection(t *testing.T) {
+	// 16 killed, 4 lived, 5 not covered: both honest summaries are exactly 80.
+	honest, err := json.Marshal(mutationGateReport(16, 4, 5))
+	if err != nil {
+		t.Fatalf("marshal honest report: %v", err)
+	}
+	t.Run("honest_single_keys_80_80", func(t *testing.T) {
+		code, out := runMutationCheckerRawReport(t, honest, "80", "80")
+		if code != 0 {
+			t.Fatalf("honest report rejected: exit code = %d, want 0; output:\n%s", code, out)
+		}
+	})
+
+	type duplicateCase struct {
+		name, key, original, threshold string
+		values                         []string
+	}
+	cases := []duplicateCase{
+		{"non_metric_count", "mutants_killed", "16", "80", []string{"16", "16"}},
+		{"nested_mutation_status", "status", `"KILLED"`, "80", []string{`"KILLED"`, `"KILLED"`}},
+	}
+	for _, metric := range []string{"test_efficacy", "mutations_coverage"} {
+		cases = append(cases,
+			duplicateCase{"forged_first_" + metric, metric, "80", "80", []string{"100", "80"}},
+			duplicateCase{"forged_last_80_80_" + metric, metric, "80", "80", []string{"80", "100"}},
+			duplicateCase{"forged_last_90_90_" + metric, metric, "80", "90", []string{"80", "100"}},
+			duplicateCase{"identical_values_" + metric, metric, "80", "80", []string{"80", "80"}},
+			duplicateCase{"three_copies_" + metric, metric, "80", "80", []string{"100", "80", "80"}},
+		)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			member := `"` + tc.key + `":` + tc.original
+			if !strings.Contains(string(honest), member) {
+				t.Fatalf("honest fixture missing member %s", member)
+			}
+			members := make([]string, 0, len(tc.values))
+			for _, value := range tc.values {
+				members = append(members, `"`+tc.key+`":`+value)
+			}
+			// Splice raw bytes after marshaling so duplicate members survive.
+			// Replace only the first status member to target one nested object.
+			raw := []byte(strings.Replace(string(honest), member, strings.Join(members, ","), 1))
+			if !json.Valid(raw) {
+				t.Fatal("duplicate fixture is not syntactically valid JSON")
+			}
+			code, out := runMutationCheckerRawReport(t, raw, tc.threshold, tc.threshold)
+			if code != 1 {
+				t.Errorf("duplicate %s accepted: exit code = %d, want 1; output:\n%s", tc.key, code, out)
+			}
+			if !strings.Contains(strings.ToLower(out), "duplicate") || !strings.Contains(out, tc.key) {
+				t.Errorf("missing duplicate-key diagnostic naming %s:\n%s", tc.key, out)
+			}
+		})
+	}
+}
