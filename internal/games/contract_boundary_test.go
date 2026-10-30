@@ -12,6 +12,7 @@ import (
 	arcadev1alpha1 "github.com/gobha-me/arcadectl/api/v1alpha1"
 	"github.com/gobha-me/arcadectl/internal/catalog"
 	"github.com/gobha-me/arcadectl/internal/games/factorio"
+	"github.com/gobha-me/arcadectl/internal/games/sevendaystodie"
 	"github.com/gobha-me/arcadectl/internal/games/synthetic"
 	"github.com/gobha-me/arcadectl/internal/platform/game"
 	platformkube "github.com/gobha-me/arcadectl/internal/platform/kube"
@@ -22,7 +23,7 @@ import (
 
 func TestIncompatibleAdaptersFailBeforePlanningOrRendering(t *testing.T) {
 	t.Parallel()
-	for _, original := range []game.Definition{factorio.Definition(), synthetic.Definition()} {
+	for _, original := range []game.Definition{factorio.Definition(), synthetic.Definition(), sevendaystodie.Definition()} {
 		for _, version := range []game.ContractVersion{{}, {Major: 2}, {Major: 1, Minor: 1}} {
 			definition := original.Clone()
 			definition.Contract.Version = version

@@ -15,7 +15,7 @@ import (
 
 func TestReportCommand(t *testing.T) {
 	t.Parallel()
-	for _, adapter := range []string{"factorio", "conformance-echo"} {
+	for _, adapter := range []string{"factorio", "conformance-echo", "seven-days-to-die"} {
 		args := []string{"--adapter", adapter, "--platform-revision", strings.Repeat("a", 40), "--image-digest", "sha256:" + strings.Repeat("a", 64)}
 		var first, second bytes.Buffer
 		if err := run(args, &first); err != nil {

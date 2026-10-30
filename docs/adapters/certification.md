@@ -66,7 +66,8 @@ go run ./internal/games/certify \
 ```
 
 Use a digest observed from the intended repository, not an example digest.
-`factorio` and `conformance-echo` are initially selectable. The command exits
+`factorio`, `conformance-echo`, and the experimental `seven-days-to-die` fixture
+are selectable. The command exits
 nonzero for rejected reports, bad arguments or output failures. It makes no
 network or cluster calls and never starts a game process. Publish the exact
 report bytes and their digest alongside the release candidate only after the

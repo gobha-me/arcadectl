@@ -15,6 +15,7 @@ import (
 
 	"github.com/gobha-me/arcadectl/internal/games/conformance"
 	"github.com/gobha-me/arcadectl/internal/games/factorio"
+	"github.com/gobha-me/arcadectl/internal/games/sevendaystodie"
 	"github.com/gobha-me/arcadectl/internal/games/synthetic"
 	"github.com/gobha-me/arcadectl/internal/platform/game"
 )
@@ -46,6 +47,9 @@ func run(args []string, output io.Writer) error {
 	case "conformance-echo":
 		definition = synthetic.Definition()
 		valid = json.RawMessage(`{}`)
+	case "seven-days-to-die":
+		definition = sevendaystodie.Definition()
+		valid = json.RawMessage(`{"name":"certification"}`)
 	default:
 		return errors.New("unknown certification adapter")
 	}
