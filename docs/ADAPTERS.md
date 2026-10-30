@@ -65,6 +65,8 @@ Definition validation, catalog/planner boundary tests, settings safety tests,
 resource planner tests, and the core neutrality scan enforce these invariants.
 Adapter certification adds reusable fast checks and separately attributable
 isolated-cluster evidence; fast checks cannot certify actual game save behavior.
+See the [certification kit](adapters/certification.md) for the executable runner,
+machine-readable report, evidence trust boundary, and certification states.
 
 ## Adding a capability
 
