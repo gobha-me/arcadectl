@@ -37,7 +37,29 @@ Initial operator signals:
 
 ## Bounded lifecycle metrics
 
-The existing private controller metrics endpoint also exports these families:
+The controller metrics endpoint is **DISABLED in the shipped manifests**:
+both the normal and destroy controller deployments pass
+`--metrics-bind-address=0` in
+[`config/install/controller.yaml`](../config/install/controller.yaml) and
+[`config/legacy7dcbad/install/controller.yaml`](../config/legacy7dcbad/install/controller.yaml).
+The lifecycle metric families below are registered in-process, but there is no
+controller metrics listener to scrape in a standard install. The executable's
+`:8080` default applies only when the flag is omitted; the shipped manifests
+override it.
+
+Enabling this listener requires an explicit security and network-exposure
+decision by Jeffrey/Infra Lead. After that review, an operator could replace
+`--metrics-bind-address=0` with `--metrics-bind-address=:8080` in both controller
+deployments of the manifest being installed, and declare a named `metrics`
+container port for TCP 8080. With the current controller options, this would
+bind HTTP `/metrics` on all pod interfaces. The listener has no authentication
+or TLS unless separately configured; changing the bind flag supplies neither.
+Restrict ingress to TCP 8080 with an enforced NetworkPolicy selecting both
+controller deployments and allowing only the intended monitoring workloads.
+Infra Lead must review that policy and any Service or scrape configuration
+before enabling pod-network access.
+
+Registered lifecycle families:
 
 | Family | Labels | Meaning |
 | --- | --- | --- |
@@ -75,6 +97,9 @@ semantics. No extra Kubernetes authority, event writer, Secret read, log
 collection or public metrics exposure is added.
 
 ## Initial indicators and alert guidance
+
+The controller queries below require explicitly enabling the controller metrics
+listener and configuring collection after the network-exposure review above.
 
 Track receipt success/failure rates separately from deliberate cancellations:
 
