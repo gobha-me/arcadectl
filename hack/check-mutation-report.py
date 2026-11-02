@@ -130,6 +130,37 @@ def check_report(report, efficacy, mcover, package):
     return 0 if passed else 1
 
 
+def reject_duplicate_keys(pairs):
+    """Build one JSON object, rejecting repeated members at every depth."""
+    report = {}
+    for key, value in pairs:
+        if key in report:
+            diagnostic = f"duplicate JSON key {key!r}"
+            # Preserve the existing metric-forgery diagnostic when statuses
+            # are available. This calculation is diagnostic only: duplicates
+            # always fail, even when their values agree or statuses are invalid.
+            if key in ("test_efficacy", "mutations_coverage"):
+                try:
+                    counts, _ = mutation_counts(dict(pairs))
+                    covered = counts["KILLED"] + counts["LIVED"]
+                    numerator, denominator = (
+                        (counts["KILLED"], covered)
+                        if key == "test_efficacy"
+                        else (covered, covered + counts["NOT COVERED"])
+                    )
+                    expected = numerator / denominator * 100 if denominator else 0
+                except (ValueError, TypeError, KeyError):
+                    pass
+                else:
+                    diagnostic = (
+                        f"invalid {key}: expected {expected:g} from mutation statuses; "
+                        f"{diagnostic}"
+                    )
+            raise ValueError(diagnostic)
+        report[key] = value
+    return report
+
+
 def main():
     try:
         if len(sys.argv) not in (4, 5):
@@ -141,7 +172,7 @@ def main():
         mcover = percentage(float(mcover), "coverage threshold")
         package = sys.argv[4] if len(sys.argv) == 5 else Path(report_path).stem
         with open(report_path, encoding="utf-8") as report_file:
-            report = json.load(report_file)
+            report = json.load(report_file, object_pairs_hook=reject_duplicate_keys)
         return check_report(report, efficacy, mcover, package)
     except (OSError, UnicodeError, ValueError, TypeError, KeyError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
