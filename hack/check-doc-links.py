@@ -14,8 +14,8 @@ from urllib.parse import unquote, urlsplit
 
 REFERENCE = re.compile(r'^ {0,3}\[[^\]]+\]:\s*(?:<([^>]+)>|(\S+))', re.MULTILINE)
 HEADING = re.compile(r'^ {0,3}#{1,6}\s+(.+?)\s*#*\s*$')
-HTML_ID = re.compile(r'<[^>]+\b(?:id|name)=["\']([^"\']+)["\']', re.I)
-HTML_LINK = re.compile(r'<[^>]+\b(?:href|src)=["\']([^"\']+)["\']', re.I)
+HTML_ID = re.compile(r'<[^>]+\b(?:id|name)=["\']([^"\']+)["\']', re.IGNORECASE)
+HTML_LINK = re.compile(r'<[^>]+\b(?:href|src)=["\']([^"\']+)["\']', re.IGNORECASE)
 
 
 def visible_lines(text):
@@ -42,7 +42,7 @@ def visible_lines(text):
             fence, width, fence_quotes = marker[0][0], len(marker[0]), quote_depth
             yield number, ''
             continue
-        if line.startswith('    ') or line.startswith('\t'):
+        if line.startswith(('    ', '\t')):
             yield number, ''
             continue
         result = ''

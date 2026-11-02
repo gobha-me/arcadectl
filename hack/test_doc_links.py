@@ -2,12 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib.util
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
-
+from pathlib import Path
 
 SCRIPT = Path(__file__).with_name('check-doc-links.py')
 SPEC = importlib.util.spec_from_file_location('doc_links', SCRIPT)
