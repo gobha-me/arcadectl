@@ -20,17 +20,28 @@ HTML_LINK = re.compile(r'<[^>]+\b(?:href|src)=["\']([^"\']+)["\']', re.IGNORECAS
 
 def visible_lines(text):
     """Ignore fenced/indented examples and comments; preserve source line numbers."""
-    fence, width, fence_quotes, comment = '', 0, 0, False
+    fence, width, fence_quotes, fence_indent, comment = '', 0, 0, 0, False
+    paragraph = False
     for number, line in enumerate(text.splitlines(), 1):
         # Blockquotes are containers: their contents can include headings,
         # fenced examples, and further blockquotes.
         quote_depth = 0
-        while not fence or quote_depth < fence_quotes:
+        while True:
             quote = re.match(r'^ {0,3}>[ \t]?', line)
             if not quote:
                 break
             line = line[quote.end():]
             quote_depth += 1
+        if fence and (quote_depth < fence_quotes or (
+                fence_indent and line.strip() and
+                len(line) - len(line.lstrip(' ')) < fence_indent)):
+            fence = ''  # A fenced block cannot outlive its container.
+        item = re.match(r'^ {0,3}(?:[-+*]|[0-9]+[.)])[ \t]+', line) if not fence else None
+        item_indent = item.end() if item else 0
+        if item:
+            line = line[item_indent:]
+        elif fence_indent and fence:
+            line = line[fence_indent:]
         stripped = line.lstrip(' ')
         marker = re.match(r'(`{3,}|~{3,})', stripped) if len(line) - len(stripped) <= 3 else None
         if fence:
@@ -40,9 +51,11 @@ def visible_lines(text):
             continue
         if marker:
             fence, width, fence_quotes = marker[0][0], len(marker[0]), quote_depth
+            fence_indent = item_indent
+            paragraph = False
             yield number, ''
             continue
-        if line.startswith(('    ', '\t')):
+        if line.startswith(('    ', '\t')) and not paragraph:
             yield number, ''
             continue
         result = ''
@@ -61,6 +74,7 @@ def visible_lines(text):
                 else:
                     result += line[:start]
                     comment, line = True, line[start + 4:]
+        paragraph = bool(result.strip())
         yield number, result
 
 
@@ -99,6 +113,12 @@ def slug(text):
                    if char.isspace() or char in '-_' or unicodedata.category(char)[0] in 'LN')
 
 
+def hide_code(prose):
+    """Hide code span contents while preserving offsets and newlines."""
+    return re.sub(r'(`+)(.*?)\1(?!`)',
+                  lambda match: re.sub(r'[^\n]', ' ', match[0]), prose, flags=re.DOTALL)
+
+
 def paragraph_links(lines):
     """Scan joined prose with balanced labels and retain source locations."""
     prose = '\n'.join(line for _, line in lines)
@@ -108,8 +128,7 @@ def paragraph_links(lines):
         offset += len(line) + 1
     # Preserve offsets and newlines when hiding code spans, including wrapped
     # spans. Matching delimiter widths allow literal backticks inside code.
-    prose = re.sub(r'(`+)(.*?)\1(?!`)',
-                   lambda match: re.sub(r'[^\n]', ' ', match[0]), prose, flags=re.DOTALL)
+    prose = hide_code(prose)
     found = [(match.start(), match[1] or match[2])
              for match in REFERENCE.finditer(prose)]
     labels, position = [], 0
@@ -134,13 +153,14 @@ def paragraph_links(lines):
 
 def parse_document(text):
     links, anchors, used = [], set(), set()
-    previous, paragraph = '', []
-    for number, line in visible_lines(text):
-        anchors.update(HTML_ID.findall(line))
+    heading_lines, paragraph = [], []
+    visible = list(visible_lines(text))
+    anchors.update(HTML_ID.findall(hide_code('\n'.join(line for _, line in visible))))
+    for number, line in visible:
         heading = HEADING.match(line)
         heading_text = heading[1] if heading else None
-        if heading_text is None and re.fullmatch(r' {0,3}(?:=+|-+)\s*', line) and previous.strip():
-            heading_text = previous.strip()
+        if heading_text is None and re.fullmatch(r' {0,3}(?:=+|-+)\s*', line) and heading_lines:
+            heading_text = ' '.join(heading_lines)
         if heading_text is not None:
             base, suffix = slug(heading_text), 0
             anchor = base
@@ -149,7 +169,10 @@ def parse_document(text):
                 anchor = f'{base}-{suffix}'
             used.add(anchor)
             anchors.add(anchor)
-        previous = line
+        if heading_text is not None or not line.strip():
+            heading_lines = []
+        else:
+            heading_lines.append(line.strip())
         if line.strip():
             paragraph.append((number, line))
         elif paragraph:
