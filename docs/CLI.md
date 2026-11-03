@@ -58,6 +58,20 @@ files. Attempts may contain settings, exact world identities, and confirmation
 challenges; protect them even though they never contain bearer tokens. Context
 removal does not delete the credential file, CA file, or server-side resources.
 
+## Local status page
+
+Run `arcadectl ui` to print and serve a read-only status page at an available
+`127.0.0.1` port. `--listen 127.0.0.1:8088` selects a fixed port; literal IPv6
+loopback addresses such as `[::1]:8088` are also accepted. Stop it with Ctrl-C.
+The command verifies the saved administrator context on startup, then reads
+`GET /v1/servers` for each page request. `--timeout` bounds each API read.
+
+The listener accepts only its exact bound Host and the `/` page with GET or
+HEAD. It cannot serve mutation routes or accept non-loopback addresses. Browser
+responses omit credentials, context paths, settings and raw API diagnostics;
+they disable caching, framing and external resources. The page has no live
+refresh: reload it to read current status.
+
 ## Lifecycle and retained worlds
 
 Creation requires explicit game, immutable image selection, compute limits,
