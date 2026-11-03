@@ -405,5 +405,52 @@ class WrappedDocumentationLinkTests(unittest.TestCase):
         self.assertEqual((self.root / 'events').read_text(encoding='utf-8'), 'docs\ngenerator\n')
 
 
+class ReviewContainerTests(unittest.TestCase):
+    def test_quote_fence_ends_with_container(self):
+        links, anchors = LINKS.parse_document('> ```\n> [example](ignored.md)\n\n[broken](absent.md)\n')
+        self.assertEqual(links, [(4, 'absent.md')])
+        self.assertEqual(anchors, set())
+
+    def test_list_fence_hides_examples_and_ends_with_container(self):
+        links, anchors = LINKS.parse_document('- ```\n  [example](ignored.md)\n\n[broken](absent.md)\n')
+        self.assertEqual(links, [(4, 'absent.md')])
+        self.assertEqual(anchors, set())
+
+    def test_indented_destination_continues_paragraph(self):
+        links, _ = LINKS.parse_document('[broken](\n    absent.md\n)\n')
+        self.assertEqual(links, [(1, 'absent.md')])
+        links, _ = LINKS.parse_document('\n    [example](ignored.md)\n')
+        self.assertEqual(links, [])
+
+    def test_code_span_cannot_define_html_anchor(self):
+        links, anchors = LINKS.parse_document('`<a id="ghost"></a>`\n\n[broken](#ghost)\n')
+        self.assertEqual(links, [(3, '#ghost')])
+        self.assertNotIn('ghost', anchors)
+        _, anchors = LINKS.parse_document('<a id="real"></a>\n')
+        self.assertIn('real', anchors)
+
+    def test_multiline_setext_heading_uses_entire_paragraph(self):
+        _, anchors = LINKS.parse_document('Install\nand recover\n===========\n')
+        self.assertEqual(anchors, {'install-and-recover'})
+
+    def test_html_and_angle_destinations_are_checked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'README.md').write_text(
+                '[angle](<absent.md>)\n<a href="absent.md">html</a>\n'
+                '<img src="absent.md">\n[folder](docs/#missing)\n', encoding='utf-8')
+            (root / 'docs').mkdir()
+            (root / 'docs/README.md').write_text('# Present\n', encoding='utf-8')
+            self.assertEqual(LINKS.check(root), [
+                ('README.md', 1, 'missing local destination'),
+                ('README.md', 2, 'missing local destination'),
+                ('README.md', 3, 'missing local destination'),
+                ('README.md', 4, 'missing Markdown anchor'),
+            ])
+            (root / 'absent.md').write_text('# Target\n', encoding='utf-8')
+            (root / 'docs/README.md').write_text('# Missing\n', encoding='utf-8')
+            self.assertEqual(LINKS.check(root), [])
+
+
 if __name__ == '__main__':
     unittest.main()
