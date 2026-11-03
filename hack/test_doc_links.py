@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib.util
+import os
 import subprocess
 import sys
 import tempfile
@@ -392,14 +393,18 @@ class WrappedDocumentationLinkTests(unittest.TestCase):
         ])
         command = ['make', '-j1', '-f', str(fixture), 'verify-generated',
                    f'PYTHON={sys.executable}', f'CHECKER={SCRIPT}']
-        result = subprocess.run(command, cwd=self.root, text=True, capture_output=True, check=False)
+        # This fixture owns its scheduler. An enclosing make's jobserver is
+        # unrelated and its descriptors are not inherited by subprocess.run.
+        environment = {name: value for name, value in os.environ.items()
+                       if name not in {'MAKEFLAGS', 'MFLAGS', 'GNUMAKEFLAGS'}}
+        result = subprocess.run(command, cwd=self.root, env=environment, text=True, capture_output=True, check=False)
         self.assertEqual(result.returncode, 2)
         self.assertIn("'README.md':1: missing local destination", result.stderr)
         self.assertEqual((self.root / 'events').read_text(encoding='utf-8'), 'docs\n')
         self.write('missing.md', '# Target\n')
         self.assertEqual(LINKS.check(self.root), [])
         (self.root / 'events').unlink()
-        result = subprocess.run(command, cwd=self.root, text=True, capture_output=True, check=False)
+        result = subprocess.run(command, cwd=self.root, env=environment, text=True, capture_output=True, check=False)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stderr, '')
         self.assertEqual((self.root / 'events').read_text(encoding='utf-8'), 'docs\ngenerator\n')
