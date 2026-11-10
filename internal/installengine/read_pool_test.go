@@ -47,12 +47,15 @@ func testDirectReadPoolGetNotFoundAtFixture(t *testing.T, fixture bool) {
 			key, object := accessObject()
 			var requests, got, reused, handshakes, sanitized atomic.Int32
 			release := make(chan struct{})
+			held, retired, handlerDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			holdEOF := !scenario.reuse && scenario.name != "truncated"
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet || r.URL.Path != "/api/v1/namespaces/isolated-install/serviceaccounts/reviewed" || r.URL.RawQuery != "" || r.ProtoMajor != 1 || r.Header.Get("Authorization") != "Bearer TEST-ONLY-404-POOL" || r.Header.Get("Impersonate-User") != "" {
 					t.Error("absence read changed frozen identity, route or protocol")
 				}
 				w.Header().Set("Content-Type", "application/json")
 				if requests.Add(1) == 2 {
+					defer close(handlerDone)
 					w.Header().Set("Warning", "PRIVATE-404-HEADER-CANARY")
 					w.Header().Set("Retry-After", "PRIVATE-404-RETRY-CANARY")
 					body := []byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404,"message":"PRIVATE-404-BODY-CANARY"}`)
@@ -99,13 +102,15 @@ func testDirectReadPoolGetNotFoundAtFixture(t *testing.T, fixture bool) {
 						body = body[:8193]
 					}
 					_, _ = w.Write(body)
-					if !scenario.reuse && scenario.name != "truncated" {
+					if holdEOF {
 						// Keep EOF unavailable until the client closes the native
 						// connection. Go transports may drain a small unread body
 						// on Close; a completed fixture cannot require non-reuse.
 						w.(http.Flusher).Flush()
+						close(held)
 						select {
 						case <-r.Context().Done():
+							close(retired)
 						case <-release:
 						}
 					}
@@ -176,6 +181,23 @@ func testDirectReadPoolGetNotFoundAtFixture(t *testing.T, fixture bool) {
 				} else if err != nil || live == nil || live.GetName() != key.Name {
 					t.Fatal("surrounding original read refused")
 				}
+			}
+			if holdEOF {
+				select {
+				case <-held:
+				case <-time.After(5 * time.Second):
+					t.Fatal("non-reuse fixture never withheld native EOF")
+				}
+				select {
+				case <-retired:
+				case <-time.After(5 * time.Second):
+					t.Fatal("discard did not cancel the held native handler before cleanup")
+				}
+			}
+			select {
+			case <-handlerDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("absence handler did not finish before cleanup")
 			}
 			wantReuse, wantHandshakes := int32(1), int32(2)
 			if scenario.reuse {

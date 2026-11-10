@@ -366,6 +366,10 @@ func TestConfirmComparingOperandBoundsAndFirstReadPrecedence(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var opening unix.Stat_t
+		if unix.Fstatat(s.fd, "record", &opening, unix.AT_SYMLINK_NOFOLLOW) != nil {
+			t.Fatal("opening generation fixture stat failed")
+		}
 		confirm, limit := s.ConfirmDurableComparing, MaxFileBytes
 		if evidence {
 			confirm, limit = s.ConfirmEvidenceDurableComparing, MaxEvidenceFileBytes
@@ -390,11 +394,11 @@ func TestConfirmComparingOperandBoundsAndFirstReadPrecedence(t *testing.T) {
 		// Establish a changed generation witness before asserting refusal:
 		// immediate chmod calls can share a coarse filesystem ctime.
 		deadline := time.Now().Add(time.Second)
+		var stat unix.Stat_t
 		for {
-			if unix.Fchmodat(s.fd, "record", 0600, 0) != nil {
+			if unix.Fchmodat(s.fd, "record", 0644, 0) != nil || unix.Fchmodat(s.fd, "record", 0600, 0) != nil {
 				t.Fatal("mode restoration failed")
 			}
-			var stat unix.Stat_t
 			if unix.Fstatat(s.fd, "record", &stat, unix.AT_SYMLINK_NOFOLLOW) != nil {
 				t.Fatal("generation fixture stat failed")
 			}
@@ -410,6 +414,23 @@ func TestConfirmComparingOperandBoundsAndFirstReadPrecedence(t *testing.T) {
 		// the old identity after restoration.
 		if confirm("record", id, body) != ErrChanged {
 			t.Fatal("ctime drift accepted after restoring mode")
+		}
+		// A changed witness must still describe the same protected file and
+		// original bytes. Rewriting/replacing it would prove a different refusal.
+		opening.Atim, opening.Ctim = stat.Atim, stat.Ctim
+		if stat != opening || !privateStat(&stat) {
+			t.Fatal("generation fixture changed more than ctime or read atime")
+		}
+		read := s.Read
+		if evidence {
+			read = s.ReadEvidence
+		}
+		observed, fresh, err := read("record", limit)
+		if err != nil || !bytes.Equal(observed, body) || fresh.device != id.device || fresh.inode != id.inode || fresh.digest != id.digest || fresh.changeTime == id.changeTime || fresh.changeTime != stat.Ctim {
+			t.Fatal("restored protection lost original bytes, inode or changed generation")
+		}
+		if err := confirm("record", fresh, body); err != nil {
+			t.Fatal("fresh identity refused after stale generation rejection")
 		}
 	}
 }
