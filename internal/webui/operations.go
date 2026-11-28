@@ -24,6 +24,7 @@ var operationListTemplate = template.Must(template.New("operations").Parse(opera
 type operationRow struct {
 	OperationID, Action, Phase, StartedAt, CompletedAt string
 	DetailURL                                          string
+	Stale                                              bool
 	Failure                                            *operationFailure
 	started                                            time.Time
 	startedValid                                       bool
@@ -45,6 +46,7 @@ func RenderOperationList(w io.Writer, list adminv1.OperationList) error {
 			Phase: operation.Phase, StartedAt: operation.StartedAt,
 			CompletedAt: operation.CompletedAt, started: started, startedValid: err == nil,
 			DetailURL: operationDetailURL(operation.OperationID),
+			Stale:     operation.ObservedGeneration < operation.Generation,
 		}
 		if operation.Failure != nil {
 			row.Failure = &operationFailure{

@@ -71,7 +71,8 @@ func operationObservation(operation adminv1.Operation) (currentness, status, nex
 	case "AwaitingConfirmation":
 		return currentness, "Awaiting confirmation", "This read-only page cannot confirm or cancel an operation."
 	case "Succeeded", "Failed", "Cancelled":
-		if _, err := time.Parse(time.RFC3339Nano, operation.CompletedAt); err != nil {
+		completedAt, err := time.Parse(time.RFC3339Nano, operation.CompletedAt)
+		if err != nil || completedAt.IsZero() {
 			return currentness, "Completion unconfirmed", "Completion time is missing or invalid; refresh this receipt."
 		}
 		switch operation.Phase {

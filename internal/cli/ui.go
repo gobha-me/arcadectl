@@ -168,7 +168,7 @@ func (handler *uiHandler) ServeHTTP(w http.ResponseWriter, request *http.Request
 	if readErr != nil {
 		code := uiReadError(readErr)
 		status := http.StatusBadGateway
-		if code == "not_found" {
+		if code == "not_found" && strings.HasPrefix(path, "/operations/") {
 			status = http.StatusNotFound
 		}
 		writeUIError(w, request, status, code)
