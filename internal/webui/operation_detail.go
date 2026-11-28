@@ -59,7 +59,12 @@ func RenderOperationDetail(w io.Writer, operation adminv1.Operation) error {
 
 func operationObservation(operation adminv1.Operation) (currentness, status, next string) {
 	if operation.Generation < 1 || operation.ObservedGeneration != operation.Generation {
-		return "Stale or unavailable", "Completion unconfirmed", "Refresh this receipt for current-generation evidence."
+		status = "Completion unconfirmed"
+		// Admission can report Accepted before the controller observes the receipt.
+		if operation.Phase == "Accepted" && operation.Generation > 0 && operation.ObservedGeneration == 0 {
+			status = "Queued"
+		}
+		return "Stale or unavailable", status, "Refresh this receipt for current-generation evidence."
 	}
 	currentness = "Current generation"
 	next = "Refresh this receipt to observe progress; this page cannot submit changes."
