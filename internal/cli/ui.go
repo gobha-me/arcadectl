@@ -167,13 +167,15 @@ func (handler *uiHandler) ServeHTTP(w http.ResponseWriter, request *http.Request
 	}
 	if readErr != nil {
 		code := uiReadError(readErr)
-		status := http.StatusBadGateway
-		var remote *adminclient.Error
-		if strings.HasPrefix(path, "/operations/") && code == "not_found" &&
-			errors.As(readErr, &remote) && remote.HTTPStatus == http.StatusNotFound {
-			status = http.StatusNotFound
+		if strings.HasPrefix(path, "/operations/") && code == "not_found" {
+			var remote *adminclient.Error
+			if errors.As(readErr, &remote) && remote.HTTPStatus == http.StatusNotFound {
+				writeUIError(w, request, http.StatusNotFound, code)
+				return
+			}
+			code = "invalid_response"
 		}
-		writeUIError(w, request, status, code)
+		writeUIError(w, request, http.StatusBadGateway, code)
 		return
 	}
 	if renderErr != nil {
