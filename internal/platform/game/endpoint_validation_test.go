@@ -47,21 +47,30 @@ func TestDefinitionRejectsDuplicatePortWithinPrivateScope(t *testing.T) {
 	t.Parallel()
 
 	for _, scope := range []EndpointScope{ScopeAdmin, ScopeInternal} {
-		t.Run(string(scope), func(t *testing.T) {
-			definition := validDefinition()
-			first := Endpoint{Name: "private-first", Protocol: ProtocolTCP, ContainerPort: 8081, Scope: scope}
-			last := Endpoint{Name: "private-last", Protocol: ProtocolUDP, ContainerPort: 8081, Scope: scope}
-			definition.Endpoints = []Endpoint{first, definition.Endpoints[0], last}
-			if err := definition.Validate(); err != nil {
-				t.Fatalf("Validate() rejected distinct protocols on a shared %s port: %v", scope, err)
-			}
+		for _, duplicate := range []Protocol{ProtocolTCP, ProtocolUDP} {
+			t.Run(string(scope)+"/"+string(duplicate), func(t *testing.T) {
+				const port = 8081
+				definition := validDefinition()
+				tcp := Endpoint{Name: "private-tcp", Protocol: ProtocolTCP, ContainerPort: port, Scope: scope}
+				udp := Endpoint{Name: "private-udp", Protocol: ProtocolUDP, ContainerPort: port, Scope: scope}
+				definition.Endpoints = []Endpoint{tcp, definition.Endpoints[0], udp}
+				if err := definition.Validate(); err != nil {
+					t.Fatalf("Validate() rejected distinct protocols on a shared %s port: %v", scope, err)
+				}
 
-			definition.Endpoints[2].Protocol = first.Protocol
-			err := definition.Validate()
-			if err == nil || !strings.Contains(err.Error(), strconv.Quote(last.Name)) {
-				t.Fatalf("Validate() error = %v, want duplicate %s port on %q", err, scope, last.Name)
-			}
-		})
+				definition.Endpoints[0].Protocol = duplicate
+				definition.Endpoints[2].Protocol = duplicate
+				err := definition.Validate()
+				if err == nil {
+					t.Fatalf("Validate() accepted two %s endpoints on %s port %d", scope, duplicate, port)
+				}
+				for _, detail := range []string{strconv.Quote(tcp.Name), strconv.Quote(udp.Name), string(duplicate), strconv.Itoa(port)} {
+					if !strings.Contains(err.Error(), detail) {
+						t.Errorf("Validate() error = %q, want it to identify %q", err, detail)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -106,9 +115,9 @@ func TestDefinitionEndpointPortNames(t *testing.T) {
 			valid bool
 		}{
 			{"a", true}, {strings.Repeat("a", 15), true}, {"a123456-7890123", true},
-			{"a12-3456-789012", true}, {"game-tcp", true},
+			{"a12-3456-789012", true}, {"game-tcp", true}, {"a-1-b-2-c-3-d-4", true},
 			{strings.Repeat("a", 16), false}, {strings.Repeat("a", 63), false},
-			{"123", false}, {"game--tcp", false}, {"-game", false}, {"game-", false},
+			{"123", false}, {"game--tcp", false}, {"a-1-b-2-c-3--d4", false}, {"-game", false}, {"game-", false},
 			{"Game", false}, {"game_tcp", false}, {"", false},
 		} {
 			t.Run(string(scope)+"/"+strconv.Quote(test.name), func(t *testing.T) {
