@@ -4,6 +4,7 @@
 package game
 
 import (
+	"encoding/json"
 	"strconv"
 	"strings"
 	"testing"
@@ -146,6 +147,31 @@ func TestDefinitionPortNameLimitPreservesPersistentPathNames(t *testing.T) {
 	err := definition.Validate()
 	if err == nil || !strings.Contains(err.Error(), strconv.Quote(longName)) {
 		t.Fatalf("Validate() error = %v, want rejection naming the 16-character endpoint %q", err, longName)
+	}
+}
+
+func TestDefinitionPortNameRulesPreserveConfigurationTargetNames(t *testing.T) {
+	t.Parallel()
+
+	const name = "server--config"
+	definition := validDefinition()
+	definition.ConfigurationTargets[0].Name = name
+	definition.RenderSettings = func(json.RawMessage) (map[string][]byte, error) {
+		return map[string][]byte{name: []byte("enabled=true\n")}, nil
+	}
+	if err := definition.Validate(); err != nil {
+		t.Fatalf("Validate() rejected configuration target %q: %v", name, err)
+	}
+
+	definition.Endpoints = append(definition.Endpoints, Endpoint{
+		Name:          name,
+		Protocol:      ProtocolUDP,
+		ContainerPort: definition.Endpoints[0].ContainerPort,
+		Scope:         ScopeInternal,
+	})
+	err := definition.Validate()
+	if err == nil || !strings.Contains(err.Error(), strconv.Quote(name)) {
+		t.Fatalf("Validate() error = %v, want rejection naming the internal endpoint %q", err, name)
 	}
 }
 
