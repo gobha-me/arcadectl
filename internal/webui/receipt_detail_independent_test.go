@@ -73,6 +73,7 @@ func TestOperationDetailTerminalStatusRequiresRecordedCompletion(t *testing.T) {
 	// The zero time survives an RFC3339 round trip but records no completion.
 	var unrecorded time.Time
 	const started = "2026-11-23T12:00:00Z"
+	const beforeStart = "2026-11-23T11:59:59.999999999Z"
 	for _, terminal := range []struct{ phase, status string }{
 		{phase: "Succeeded", status: "Completed successfully"},
 		{phase: "Failed", status: "Failed"},
@@ -96,6 +97,16 @@ func TestOperationDetailTerminalStatusRequiresRecordedCompletion(t *testing.T) {
 			})
 			if got := detailValues(t, doc)["Status"]; got != terminal.status {
 				t.Errorf("status with completion in the start second = %q, want %q", got, terminal.status)
+			}
+		})
+		t.Run(terminal.phase+"/one nanosecond before start", func(t *testing.T) {
+			_, doc := renderDetailPage(t, adminv1.Operation{
+				OperationID: receiptIDForTest("z"), Phase: terminal.phase,
+				Generation: 1, ObservedGeneration: 1,
+				StartedAt: started, CompletedAt: beforeStart,
+			})
+			if got := detailValues(t, doc)["Status"]; got != "Completion unconfirmed" {
+				t.Errorf("status when completion precedes start = %q, want Completion unconfirmed", got)
 			}
 		})
 	}

@@ -165,6 +165,16 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			wantStatus: http.StatusBadGateway, wantCode: "response_too_large",
 		},
 		{
+			name: "partial receipt response with valid JSON", path: matchingPath,
+			wireStatus: http.StatusPartialContent, wireBody: receiptJSON, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "partial list response with valid JSON", path: "/operations",
+			wireStatus: http.StatusPartialContent, wireBody: validList,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
 			name: "valid receipt JSON served as plain text", path: matchingPath,
 			wireStatus: http.StatusOK, wireBody: receiptJSON, wireMedia: "text/plain", wireETag: receiptETag,
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
@@ -310,6 +320,10 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 				if test.wireLocation != "" {
 					w.Header().Set("Location", test.wireLocation)
 				}
+				if test.wireStatus == http.StatusPartialContent {
+					// The range omits trailing whitespace, leaving a valid JSON document.
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(test.wireBody)-1, len(test.wireBody)+1))
+				}
 				w.WriteHeader(test.wireStatus)
 				_, _ = fmt.Fprint(w, test.wireBody)
 				return
@@ -422,6 +436,9 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 				assertUIHeaders(t, headers)
 				if test.wireLocation != "" && len(headers.Values("Location")) != 0 {
 					t.Error("UI forwarded an upstream redirect header")
+				}
+				if test.wireStatus == http.StatusPartialContent && headers.Get("Content-Range") != "" {
+					t.Error("UI forwarded an upstream partial content range")
 				}
 				output := body + fmt.Sprint(headers)
 				assertReceiptCanariesAbsent(t, fixture, output, canaries)
