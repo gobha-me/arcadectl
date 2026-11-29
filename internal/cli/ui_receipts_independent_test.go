@@ -60,6 +60,17 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	futureReceipt.Phase = "Succeeded"
 	futureReceipt.ObservedGeneration = receipt.Generation + 1
 	futureReceipt.CompletedAt = "2026-11-23T12:00:01Z"
+	malformedCompletion := receipt
+	malformedCompletion.Phase = "Succeeded"
+	malformedCompletion.CompletedAt = "2026-11-23T12:00:01,5Z"
+	const unknownAction = "server.pause"
+	const unknownFailureCode = "fixture_unknown_failure"
+	badAction := receipt
+	badAction.Action = unknownAction
+	badFailure := receipt
+	failure := *receipt.Failure
+	failure.Code = unknownFailureCode
+	badFailure.Failure = &failure
 	// Trailing JSON whitespace changes the wire size without changing the receipt.
 	receiptAtLimit := receiptJSON + strings.Repeat(" ", receiptBodyLimit-len(receiptJSON))
 	listItems := []adminv1.Operation{receipt}
@@ -85,7 +96,10 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	badList := encode(adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{receipt, otherReceipt}})
 	badPollReceipt := receipt
 	badPollReceipt.PollURL = "/v1/operations/" + otherReceipt.OperationID
-	canaries := []string{privatePath, privateHeader, privateUID, privateListUIDPrefix, privateSettings, otherReceipt.UID, receipt.PollURL, badPollReceipt.PollURL}
+	canaries := []string{
+		privatePath, privateHeader, privateUID, privateListUIDPrefix, privateSettings, otherReceipt.UID, receipt.PollURL, badPollReceipt.PollURL,
+		unknownAction, unknownFailureCode, malformedCompletion.CompletedAt,
+	}
 	cases := []struct {
 		name         string
 		path         string
@@ -150,6 +164,33 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		{
 			name: "successful receipt with a future observed generation", path: matchingPath,
 			wireStatus: http.StatusOK, wireBody: encode(futureReceipt), wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "successful receipt with a malformed completion timestamp", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: encode(malformedCompletion), wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt with an unknown action", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: encode(badAction), wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt with an unknown failure code", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: encode(badFailure), wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with an unknown action after a valid row", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   encode(adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{listItems[1], badAction}}),
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with an unknown failure code after a valid row", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   encode(adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{listItems[1], badFailure}}),
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
