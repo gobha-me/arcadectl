@@ -572,11 +572,36 @@ func assertReceiptErrorRecovery(t *testing.T, body, code string) {
 	var skipLink, returnLink bool
 	mainTargets := 0
 	for node := range doc.Descendants() {
+		if node.Type != html.ElementNode {
+			continue
+		}
+		switch node.Data {
+		case "base", "form", "iframe", "link", "script":
+			t.Errorf("unexpected <%s> on read-only error page", node.Data)
+		case "meta":
+			if strings.EqualFold(strings.TrimSpace(attribute(node, "http-equiv")), "refresh") {
+				t.Error("receipt error page refreshes automatically")
+			}
+		}
+		for _, attr := range node.Attr {
+			switch attr.Key {
+			case "src", "srcset", "ping":
+				t.Errorf("read-only error page has a %s attribute that can issue a request", attr.Key)
+			case "href":
+				if node.Data != "a" || attr.Val != "/" && attr.Val != "/operations" && attr.Val != "#"+mainID {
+					t.Error("error page has a link outside its local recovery navigation")
+				}
+			default:
+				if strings.HasPrefix(attr.Key, "on") {
+					t.Error("error page has a script event handler")
+				}
+			}
+		}
 		if attribute(node, "id") == mainID {
 			mainTargets++
 		}
 		skipLink = skipLink || keyboardLink(node, "#"+mainID)
-		if node.Type != html.ElementNode || node.Data != "nav" || strings.TrimSpace(attribute(node, "aria-label")) == "" {
+		if node.Data != "nav" || strings.TrimSpace(attribute(node, "aria-label")) == "" {
 			continue
 		}
 		for link := range node.Descendants() {
