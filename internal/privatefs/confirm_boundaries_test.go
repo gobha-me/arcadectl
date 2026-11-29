@@ -171,3 +171,41 @@ func TestConfirmRetryAfterSyncFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestConfirmRetryRejectsFileThatLostProtection(t *testing.T) {
+	for _, method := range protectionConfirmationMethods {
+		t.Run(method.name, func(t *testing.T) {
+			store, dir := openProtectionFixture(t)
+			const name = "record"
+			body := []byte("private fixture")
+			id, err := store.CreateExclusive(name, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			directorySyncAttempted := false
+			store.syncDir = func(int) error {
+				directorySyncAttempted = true
+				return unix.EIO
+			}
+			if err := method.confirm(store, name, id, body); !directorySyncAttempted || !errors.Is(err, ErrDurability) {
+				t.Fatalf("confirmation = %v (directory sync attempted: %t), want %v after directory sync failure",
+					err, directorySyncAttempted, ErrDurability)
+			}
+
+			if err := os.Chmod(filepath.Join(dir, name), 0o400); err != nil {
+				t.Fatal(err)
+			}
+			store.syncFile = func(*os.File) error {
+				t.Error("file sync attempted on retry with unsafe permissions")
+				return unix.EIO
+			}
+			store.syncDir = func(int) error {
+				t.Error("directory sync attempted on retry with unsafe permissions")
+				return unix.EIO
+			}
+			if err := method.confirm(store, name, id, body); !errors.Is(err, ErrUnsafe) {
+				t.Fatalf("retry after file protection changed = %v, want %v", err, ErrUnsafe)
+			}
+		})
+	}
+}

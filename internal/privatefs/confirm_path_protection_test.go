@@ -22,6 +22,7 @@ func TestConfirmProtectionRechecksObservedPath(t *testing.T) {
 				{name: "missing", want: ErrNotFound},
 				{name: "symlink", want: ErrUnsafe},
 				{name: "directory", want: ErrUnsafe},
+				{name: "fifo", want: ErrUnsafe},
 			} {
 				t.Run(method.name+"/"+phase+"/"+fault.name, func(t *testing.T) {
 					store, dir := openProtectionFixture(t)
@@ -51,6 +52,23 @@ func TestConfirmProtectionRechecksObservedPath(t *testing.T) {
 							if err := os.Mkdir(path, 0o700); err != nil {
 								t.Fatalf("install fixture directory: %v", err)
 							}
+						case "fifo":
+							if err := unix.Mkfifo(path, 0o600); err != nil {
+								t.Fatalf("install fixture FIFO: %v", err)
+							}
+							if err := os.Chmod(path, 0o600); err != nil {
+								t.Fatalf("set fixture FIFO permissions: %v", err)
+							}
+							// Keep a peer open so the assertion isolates file type.
+							peer, err := unix.Open(path, unix.O_RDWR|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+							if err != nil {
+								t.Fatalf("open fixture FIFO peer: %v", err)
+							}
+							t.Cleanup(func() {
+								if err := unix.Close(peer); err != nil {
+									t.Errorf("close fixture FIFO peer: %v", err)
+								}
+							})
 						}
 						injected = true
 					}
