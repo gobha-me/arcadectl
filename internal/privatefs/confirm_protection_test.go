@@ -181,31 +181,38 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 
 func TestConfirmRejectsRestoredProtectionWithEqualCTime(t *testing.T) {
 	for _, method := range protectionConfirmationMethods {
-		t.Run(method.name, func(t *testing.T) {
-			store, dir := openProtectionFixture(t)
+		for _, fixture := range []struct {
+			name string
+			body []byte
+		}{
+			{name: "nonempty", body: []byte("private fixture")},
+			{name: "empty"},
+		} {
+			t.Run(method.name+"/"+fixture.name, func(t *testing.T) {
+				store, dir := openProtectionFixture(t)
+				body := fixture.body
+				const control = "unchanged"
+				controlIdentity, err := store.CreateExclusive(control, body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := method.confirm(store, control, controlIdentity, body); err != nil {
+					t.Fatalf("confirm unchanged protected file: %v", err)
+				}
 
-			body := []byte("private fixture")
-			const control = "unchanged"
-			controlIdentity, err := store.CreateExclusive(control, body)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := method.confirm(store, control, controlIdentity, body); err != nil {
-				t.Fatalf("confirm unchanged protected file: %v", err)
-			}
-
-			const name = "record"
-			opening, restored, sameTick := observeRestoredProtection(t, store, filepath.Join(dir, name), body)
-			if sameTick {
-				t.Log("opening, exposed and restored ctime are equal")
-			} else {
-				// Model a coarse clock by equating only ctime. Keep the
-				// opening observation for every other identity signal.
-				opening.changeTime = restored.changeTime
-				t.Log("modeled equal ctime for the original observation")
-			}
-			checkRestoredProtectionConfirmation(t, method.confirm, store, name, body, opening, restored)
-		})
+				const name = "record"
+				opening, restored, sameTick := observeRestoredProtection(t, store, filepath.Join(dir, name), body)
+				if sameTick {
+					t.Log("opening, exposed and restored ctime are equal")
+				} else {
+					// Model a coarse clock by equating only ctime. Keep the
+					// opening observation for every other identity signal.
+					opening.changeTime = restored.changeTime
+					t.Log("modeled equal ctime for the original observation")
+				}
+				checkRestoredProtectionConfirmation(t, method.confirm, store, name, body, opening, restored)
+			})
+		}
 	}
 }
 
@@ -240,7 +247,8 @@ func observeRestoredProtection(t *testing.T, store *Store, path string, body []b
 		t.Fatal(err)
 	}
 	name := filepath.Base(path)
-	original, opening, err := store.Read(name, int64(len(body)))
+	limit := max(1, int64(len(body)))
+	original, opening, err := store.Read(name, limit)
 	if err != nil || !bytes.Equal(original, body) {
 		t.Fatalf("read original protected file: bytes = %q, error = %v", original, err)
 	}
@@ -269,7 +277,7 @@ func observeRestoredProtection(t *testing.T, store *Store, path string, body []b
 			t.Fatal("fixture changed the file's device, inode, size or link count")
 		}
 	}
-	observed, restored, err := store.Read(name, int64(len(body)))
+	observed, restored, err := store.Read(name, limit)
 	if err != nil || !bytes.Equal(observed, body) {
 		t.Fatalf("read restored protected file: bytes = %q, error = %v", observed, err)
 	}
