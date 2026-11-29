@@ -502,6 +502,25 @@ func TestBuildSharedPortAcrossTCPAndUDP(t *testing.T) {
 		t.Fatalf("readiness = %#v, want named TCP player port %q", container.ReadinessProbe, tcpName)
 	}
 
+	t.Run("TCP on the same port does not mask a UDP collision", func(t *testing.T) {
+		const duplicateName = "internal-udp"
+		invalid := definition.Clone()
+		invalid.Endpoints = append(invalid.Endpoints, game.Endpoint{
+			Name: duplicateName, Protocol: game.ProtocolUDP, ContainerPort: port, Scope: game.ScopeInternal,
+		})
+		plan, err := Build(server, invalid)
+		var validationErr *ValidationError
+		if !errors.As(err, &validationErr) || validationErr.Category != ValidationGame {
+			t.Fatalf("Build() error = %v, want validation category %q", err, ValidationGame)
+		}
+		if !strings.Contains(err.Error(), udpName) || !strings.Contains(err.Error(), duplicateName) {
+			t.Errorf("Build() error = %q, want both UDP endpoint names %q and %q", err, udpName, duplicateName)
+		}
+		if !reflect.DeepEqual(plan, Plan{}) {
+			t.Errorf("Build() plan = %#v, want an empty plan for a duplicate UDP port", plan)
+		}
+	})
+
 	t.Run("UDP endpoint cannot supply TCP readiness", func(t *testing.T) {
 		definition.ReadinessEndpoint = udpName
 		_, err := Build(server, definition)
@@ -643,6 +662,12 @@ func TestBuildRejectsInvalidEndpointDefinitions(t *testing.T) {
 			name: "overlong internal port name",
 			endpoint: game.Endpoint{
 				Name: "internal-control", Protocol: game.ProtocolUDP, ContainerPort: 8081, Scope: game.ScopeInternal,
+			},
+		},
+		{
+			name: "zero UDP port",
+			endpoint: game.Endpoint{
+				Name: "zero-udp", Protocol: game.ProtocolUDP, ContainerPort: 0, Scope: game.ScopePlayer,
 			},
 		},
 		{

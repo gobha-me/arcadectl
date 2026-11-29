@@ -84,7 +84,8 @@ func TestDefinitionEndpointPortNames(t *testing.T) {
 			name  string
 			valid bool
 		}{
-			{"a", true}, {strings.Repeat("a", 15), true}, {"a123456-7890123", true}, {"game-tcp", true},
+			{"a", true}, {strings.Repeat("a", 15), true}, {"a123456-7890123", true},
+			{"a12-3456-789012", true}, {"game-tcp", true},
 			{strings.Repeat("a", 16), false}, {strings.Repeat("a", 63), false},
 			{"123", false}, {"game--tcp", false}, {"-game", false}, {"game-", false},
 			{"Game", false}, {"game_tcp", false}, {"", false},
