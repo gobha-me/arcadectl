@@ -66,6 +66,57 @@ func TestOperationListChronologicalOrderAcrossEveryPermutation(t *testing.T) {
 	}
 }
 
+func TestOperationListOrdersAndDisplaysUndatedReceipts(t *testing.T) {
+	t.Parallel()
+	const zeroInstant = "0001-01-01T00:00:00Z"
+	const laterInstant = "2026-11-23T12:00:00Z"
+	const malformed = "date unavailable"
+	list := adminv1.OperationList{Items: []adminv1.Operation{
+		{OperationID: "undated-z"},
+		{OperationID: "zero-instant", StartedAt: zeroInstant},
+		{OperationID: "undated-m", StartedAt: malformed},
+		{OperationID: "undated-a"},
+		{OperationID: "later-instant", StartedAt: laterInstant},
+	}}
+	var output bytes.Buffer
+	if err := webui.RenderOperationList(&output, list); err != nil {
+		t.Fatal(err)
+	}
+	document, err := html.Parse(bytes.NewReader(output.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got [][2]string
+	operationWalk(document, func(node *html.Node) {
+		if node.Data != "tr" {
+			return
+		}
+		var cells []*html.Node
+		for child := node.FirstChild; child != nil; child = child.NextSibling {
+			if child.Type == html.ElementNode && child.Data == "td" {
+				cells = append(cells, child)
+			}
+		}
+		if len(cells) == 0 {
+			return
+		}
+		if len(cells) < 4 {
+			t.Fatalf("operation row has %d cells and no Started column", len(cells))
+		}
+		got = append(got, [2]string{operationText(cells[0]), operationText(cells[3])})
+	})
+	want := [][2]string{
+		{"later-instant", laterInstant},
+		{"zero-instant", zeroInstant},
+		{"undated-a", "Not recorded"},
+		{"undated-m", malformed},
+		{"undated-z", "Not recorded"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("operation IDs and start times = %q, want %q", got, want)
+	}
+}
+
 func permutationOperationIDs(document *html.Node) []string {
 	var ids []string
 	var text func(*html.Node) string
@@ -248,9 +299,46 @@ func TestOperationListReportsOutputFailure(t *testing.T) {
 	}
 }
 
+func TestOperationListReportsWriterFailureDuringRow(t *testing.T) {
+	t.Parallel()
+	const operationID = "writer-boundary-receipt"
+	list := adminv1.OperationList{Items: []adminv1.Operation{{OperationID: operationID}}}
+	var complete bytes.Buffer
+	if err := webui.RenderOperationList(&complete, list); err != nil {
+		t.Fatal(err)
+	}
+	rowOffset := bytes.Index(complete.Bytes(), []byte(operationID))
+	if rowOffset < 0 {
+		t.Fatalf("successful render omitted operation ID %q", operationID)
+	}
+	want := errors.New("output unavailable mid-row")
+	writer := operationListLimitedWriter{limit: rowOffset + len(operationID)/2, err: want}
+	if err := webui.RenderOperationList(&writer, list); !errors.Is(err, want) {
+		t.Fatalf("render output error = %v, want writer failure %v", err, want)
+	}
+	if !bytes.Equal(writer.output, complete.Bytes()[:writer.limit]) {
+		t.Fatalf("output before writer failure = %q, want %q", writer.output, complete.Bytes()[:writer.limit])
+	}
+}
+
 type operationListFailingWriter struct{ err error }
 
 func (writer operationListFailingWriter) Write([]byte) (int, error) { return 0, writer.err }
+
+type operationListLimitedWriter struct {
+	limit  int
+	output []byte
+	err    error
+}
+
+func (writer *operationListLimitedWriter) Write(data []byte) (int, error) {
+	n := min(len(data), writer.limit-len(writer.output))
+	writer.output = append(writer.output, data[:n]...)
+	if n < len(data) {
+		return n, writer.err
+	}
+	return n, nil
+}
 
 func operationWalk(node *html.Node, visit func(*html.Node)) {
 	if node.Type == html.ElementNode {
