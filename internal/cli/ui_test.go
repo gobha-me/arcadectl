@@ -213,6 +213,93 @@ func TestUICommandServesStatusThroughVerifiedAPI(t *testing.T) {
 	}
 }
 
+func TestUICommandKeepsUpstreamListResponsesPrivate(t *testing.T) {
+	fixture := newUIFixture(t)
+	url := fixture.start(t, false)
+	fixture.auth.mu.Lock()
+	wantBearer := fixture.auth.credential.Token
+	fixture.auth.mu.Unlock()
+
+	for _, test := range []struct {
+		name        string
+		readyReason string
+		reflectBody bool
+		wantStatus  int
+		wantText    string
+	}{
+		{"successful list with private headers", "AwaitingStart", false, http.StatusOK, "AwaitingStart"},
+		{"successful list with private body", "", true, http.StatusBadGateway, "Error: invalid_response</p>"},
+		{"fresh snapshot after rejection", "StartupScheduled", false, http.StatusOK, "StartupScheduled"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture.mu.Lock()
+			fixture.serverListResponse = func(w http.ResponseWriter, r *http.Request) {
+				bearer, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+				if bearer == "" || bearer != wantBearer {
+					t.Error("upstream list request omitted the saved fixture credential")
+				}
+				reason := test.readyReason
+				if test.reflectBody {
+					// The Ready reason is a field that the UI normally displays.
+					reason = bearer
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Upstream-Fixture-Token", bearer)
+				http.SetCookie(w, &http.Cookie{Name: "fixture-session", Value: bearer})
+				list := adminv1.ServerList{Version: "v1", Items: []adminv1.Server{{
+					Version: "v1", Name: "factory", UID: "server-uid", Generation: 1,
+					Game: "factorio", ImageDigest: "sha256:" + strings.Repeat("1", 64),
+					DesiredState: "Stopped", Phase: "Stopped",
+					Conditions: []adminv1.Condition{{Type: "Ready", Status: "False", Reason: reason}},
+				}}}
+				if err := json.NewEncoder(w).Encode(list); err != nil {
+					t.Error("could not write fixture server list")
+				}
+			}
+			fixture.mu.Unlock()
+
+			before := len(fixture.snapshot())
+			status, headers, body := uiRequest(t, http.MethodGet, url, "")
+			fixture.assertSafe(t, body+fmt.Sprint(headers))
+			assertUIHeaders(t, headers)
+			if headers.Get("X-Upstream-Fixture-Token") != "" {
+				t.Error("UI forwarded a private upstream header")
+			}
+			if status != test.wantStatus || !strings.Contains(body, test.wantText) {
+				t.Fatalf("UI returned %d, want %d with %q", status, test.wantStatus, test.wantText)
+			}
+			if !slices.Equal(fixture.snapshot()[before:], []string{"GET /v1/servers"}) {
+				t.Error("UI did not make exactly one GET /v1/servers request")
+			}
+		})
+	}
+}
+
+func TestUICommandRefusesRevokedSavedCredential(t *testing.T) {
+	fixture := newUIFixture(t)
+	fixture.auth.mu.Lock()
+	fixture.auth.credential.Token = ""
+	fixture.auth.mu.Unlock()
+
+	before := len(fixture.snapshot())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var out, stderr bytes.Buffer
+	code := cli.Run(ctx, []string{"--context", "ui-fixture", "--output", "json", "ui"}, cli.Options{
+		Out: &out, Err: &stderr, ConfigDir: fixture.config, StateDir: fixture.state,
+	})
+	fixture.assertSafe(t, out.String()+stderr.String())
+	if code != 3 || !strings.Contains(stderr.String(), `"reason":"unauthenticated"`) {
+		t.Errorf("revoked credential exit = %d, want 3 with unauthenticated reason", code)
+	}
+	if out.Len() != 0 {
+		t.Error("UI announced a listener after saved-context verification failed")
+	}
+	if !slices.Equal(fixture.snapshot()[before:], []string{"GET /v1/auth/self"}) {
+		t.Error("UI made requests beyond checking the saved context identity")
+	}
+}
+
 func TestUICommandReportsOccupiedListenAddress(t *testing.T) {
 	fixture := newUIFixture(t)
 	occupied, err := net.Listen("tcp4", "127.0.0.1:0")
