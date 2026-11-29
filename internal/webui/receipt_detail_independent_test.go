@@ -38,22 +38,27 @@ func TestOperationDetailDistinguishesNewAdmissionFromStaleObservation(t *testing
 }
 
 func TestOperationDetailCompletionTimeAloneDoesNotProveCompletion(t *testing.T) {
+	const completed = "2026-11-23T12:00:01Z"
 	tests := []struct {
-		phase, currentness, status string
-		observed                   int64
+		name, phase, completion, currentness, status string
+		observed                                     int64
 	}{
-		{phase: "Running", observed: 2, currentness: "Current generation", status: "Running"},
-		{phase: "Verifying", observed: 2, currentness: "Current generation", status: "Completion unconfirmed"},
-		{phase: "Deleting", observed: 2, currentness: "Current generation", status: "Completion unconfirmed"},
-		{phase: "Failed", observed: 1, currentness: "Stale or unavailable", status: "Completion unconfirmed"},
-		{phase: "Cancelled", observed: 1, currentness: "Stale or unavailable", status: "Completion unconfirmed"},
+		{"running with timestamp", "Running", completed, "Current generation", "Running", 2},
+		{"verifying", "Verifying", "", "Current generation", "Running", 2},
+		{"verifying with timestamp", "Verifying", completed, "Current generation", "Running", 2},
+		{"deleting", "Deleting", "", "Current generation", "Running", 2},
+		{"deleting with timestamp", "Deleting", completed, "Current generation", "Running", 2},
+		{"stale verifying", "Verifying", "", "Stale or unavailable", "Completion unconfirmed", 1},
+		{"stale deleting", "Deleting", "", "Stale or unavailable", "Completion unconfirmed", 1},
+		{"stale failure", "Failed", completed, "Stale or unavailable", "Completion unconfirmed", 1},
+		{"stale cancellation", "Cancelled", completed, "Stale or unavailable", "Completion unconfirmed", 1},
 	}
 	for _, test := range tests {
-		t.Run(test.phase, func(t *testing.T) {
+		t.Run(test.name, func(t *testing.T) {
 			_, doc := renderDetailPage(t, adminv1.Operation{
 				OperationID: receiptIDForTest("7"), Phase: test.phase,
 				Generation: 2, ObservedGeneration: test.observed,
-				StartedAt: "2026-11-23T12:00:00Z", CompletedAt: "2026-11-23T12:00:01Z",
+				StartedAt: "2026-11-23T12:00:00Z", CompletedAt: test.completion,
 			})
 			fields := detailValues(t, doc)
 			if fields["Reported phase"] != test.phase || fields["Currentness"] != test.currentness || fields["Status"] != test.status {

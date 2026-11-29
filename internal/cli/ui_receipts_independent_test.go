@@ -22,7 +22,8 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	const privateUID = "private-receipt-uid"
 	const safeGuidance = "verification_failed; retryable; Continue polling this exact receipt; do not submit a replacement key."
 	const receiptETag = `"operation:` + privateUID + `:1"`
-	notFoundBody := fmt.Sprintf(`{"version":"v1","code":"not_found","suggestedAction":%q}`, privatePath)
+	missingID := "ao-" + strings.Repeat("2", 52)
+	missingPath := "/operations/" + missingID
 	otherID := "ao-" + strings.Repeat("z", 52)
 	matchingPath := "/operations/" + otherID
 	receipt := adminv1.Operation{
@@ -41,6 +42,9 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			t.Fatal(err)
 		}
 		return string(body)
+	}
+	notFoundBody := func(id string) string {
+		return encode(adminv1.Error{Version: "v1", Code: "not_found", OperationID: id, SuggestedAction: privatePath})
 	}
 	receiptJSON := encode(receipt)
 	validList := encode(adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{receipt}})
@@ -63,22 +67,32 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		wantCode     string
 	}{
 		{
-			name: "missing receipt", path: "/operations/ao-" + strings.Repeat("2", 52),
-			wireStatus: http.StatusNotFound, wireBody: notFoundBody,
+			name: "missing receipt", path: missingPath,
+			wireStatus: http.StatusNotFound, wireBody: notFoundBody(""),
 			wantStatus: http.StatusNotFound, wantCode: "not_found",
 		},
 		{
-			name: "conflict claiming a missing receipt", path: "/operations/ao-" + strings.Repeat("2", 52),
-			wireStatus: http.StatusConflict, wireBody: notFoundBody,
+			name: "missing receipt with matching identity", path: missingPath,
+			wireStatus: http.StatusNotFound, wireBody: notFoundBody(missingID),
+			wantStatus: http.StatusNotFound, wantCode: "not_found",
+		},
+		{
+			name: "missing receipt with conflicting identity", path: missingPath,
+			wireStatus: http.StatusNotFound, wireBody: notFoundBody(otherReceipt.OperationID),
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
-			name: "server error claiming a missing receipt", path: "/operations/ao-" + strings.Repeat("2", 52),
-			wireStatus: http.StatusInternalServerError, wireBody: notFoundBody,
+			name: "conflict claiming a missing receipt", path: missingPath,
+			wireStatus: http.StatusConflict, wireBody: notFoundBody(""),
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
-			name: "receipt HTTP 404 with a different error code", path: "/operations/ao-" + strings.Repeat("2", 52),
+			name: "server error claiming a missing receipt", path: missingPath,
+			wireStatus: http.StatusInternalServerError, wireBody: notFoundBody(""),
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt HTTP 404 with a different error code", path: missingPath,
 			wireStatus: http.StatusNotFound,
 			wireBody:   fmt.Sprintf(`{"version":"v1","code":"unavailable","suggestedAction":%q}`, privatePath),
 			wantStatus: http.StatusBadGateway, wantCode: "unavailable",
@@ -122,7 +136,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		},
 		{
 			name: "missing operations list", path: "/operations",
-			wireStatus: http.StatusNotFound, wireBody: notFoundBody,
+			wireStatus: http.StatusNotFound, wireBody: notFoundBody(""),
 			wantStatus: http.StatusBadGateway, wantCode: "not_found",
 		},
 	}
