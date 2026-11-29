@@ -66,7 +66,8 @@ func TestUIHandlerWithTLSReadDependency(t *testing.T) {
 	defer upstream.Close()
 	fixture := &uiTLSReadFixture{server: upstream}
 	local := httptest.NewUnstartedServer(nil)
-	local.Config.Handler = &uiHandler{client: fixture, host: local.Listener.Addr().String(), timeout: time.Second}
+	handler := &uiHandler{client: fixture, host: local.Listener.Addr().String(), timeout: time.Second}
+	local.Config.Handler = handler
 	local.Start()
 	defer local.Close()
 	for _, test := range []struct {
@@ -144,7 +145,32 @@ func TestUIHandlerWithTLSReadDependency(t *testing.T) {
 		if response.StatusCode != 502 || !strings.Contains(string(body), "Error: "+test.code) || !strings.Contains(string(body), "arcadectl server status") || strings.Contains(string(body), "RAW-PRIVATE-CANARY") {
 			t.Fatal("error response lost stable guidance or redaction")
 		}
+		if test.code == "credential_expired" && !strings.Contains(string(body), "restart the UI") {
+			t.Fatal("expired credential guidance omitted the restart required to load a renewed credential")
+		}
 		assertUIErrorStructure(t, string(body))
+	}
+	for _, test := range []struct {
+		name   string
+		err    error
+		status int
+	}{
+		{"success", nil, http.StatusOK},
+		{"API error", &adminclient.Error{Code: "internal"}, http.StatusBadGateway},
+	} {
+		t.Run("HEAD handler writes/"+test.name, func(t *testing.T) {
+			fixture.mu.Lock()
+			fixture.err = test.err
+			fixture.mu.Unlock()
+			request := httptest.NewRequest(http.MethodHead, "/", nil)
+			request.Host = handler.host
+			// A wire response would hide body writes because net/http suppresses them for HEAD.
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != test.status || response.Body.Len() != 0 {
+				t.Fatalf("HEAD handler status = %d, want %d with zero body bytes; wrote %d bytes", response.Code, test.status, response.Body.Len())
+			}
+		})
 	}
 }
 
@@ -189,7 +215,7 @@ func assertUIErrorStructure(t *testing.T, body string) {
 }
 
 func TestUIAddressAndStableErrorAllowlist(t *testing.T) {
-	for _, address := range []string{"127.0.0.1:0", "127.0.0.2:65535", "[::1]:0"} {
+	for _, address := range []string{"127.0.0.1:0", "127.0.0.1:79", "127.0.0.1:81", "127.0.0.2:65535", "[::1]:0"} {
 		if !validUIAddress(address) {
 			t.Errorf("literal loopback rejected: %s", address)
 		}
@@ -199,7 +225,7 @@ func TestUIAddressAndStableErrorAllowlist(t *testing.T) {
 			t.Errorf("unsafe address accepted: %s", address)
 		}
 	}
-	for _, code := range []string{"credential_expired", "credential_unavailable", "context_changed", "tls_unavailable", "request_timeout", "interrupted", "response_too_large", "invalid_response", "unauthenticated", "forbidden", "unavailable", "not_found"} {
+	for _, code := range []string{"credential_expired", "credential_unavailable", "context_changed", "tls_unavailable", "request_timeout", "interrupted", "response_too_large", "invalid_response", "unauthenticated", "forbidden", "unavailable", "internal", "not_found"} {
 		if got := uiReadError(&adminclient.Error{Code: code}); got != code {
 			t.Errorf("stable read code %s mapped to %s", code, got)
 		}

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
 	"github.com/gobha-me/arcadectl/internal/cli"
 	"golang.org/x/net/html"
 )
@@ -45,9 +46,9 @@ func (out *uiOutput) text() string {
 
 type uiFixture struct {
 	*integrationFixture
-	mu       sync.Mutex
-	requests []string
-	fail     bool
+	mu                 sync.Mutex
+	requests           []string
+	serverListResponse http.HandlerFunc
 }
 
 func newUIFixture(t *testing.T) *uiFixture {
@@ -58,12 +59,10 @@ func newUIFixture(t *testing.T) *uiFixture {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fixture.mu.Lock()
 		fixture.requests = append(fixture.requests, r.Method+" "+r.URL.Path)
-		fail := fixture.fail
+		serverListResponse := fixture.serverListResponse
 		fixture.mu.Unlock()
-		if fail && r.URL.Path == "/v1/servers" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = fmt.Fprintf(w, `{"version":"v1","code":"unavailable","suggestedAction":%q}`, integrationRawCanary+fixture.credentialFile)
+		if serverListResponse != nil && r.URL.Path == "/v1/servers" {
+			serverListResponse.ServeHTTP(w, r)
 			return
 		}
 		fixture.server.Config.Handler.ServeHTTP(w, r)
@@ -133,6 +132,11 @@ func uiRequest(t *testing.T, method, url, host string) (int, http.Header, string
 	if host != "" {
 		request.Host = host
 	}
+	return uiRoundTrip(t, request)
+}
+
+func uiRoundTrip(t *testing.T, request *http.Request) (int, http.Header, string) {
+	t.Helper()
 	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 5 * time.Second}
 	defer client.CloseIdleConnections()
 	response, err := client.Do(request)
@@ -216,6 +220,7 @@ func TestUIListenerGuardsBeforeAnyAPIRead(t *testing.T) {
 		{"GET", "v1/servers", "", 404}, {"GET", "x", "", 404},
 		{"GET", "?x=1", "", 404}, {"GET", "?", "", 404}, {"GET", "%2f", "", 404},
 		{"GET", "", "foreign.example:1234", 403}, {"HEAD", "", "foreign.example:1234", 403},
+		{"GET", "", "127.0.0.1", 403}, {"GET", "", "127.0.0.1:0", 403},
 	} {
 		t.Run(test.method+test.suffix+test.host, func(t *testing.T) {
 			before := len(fixture.snapshot())
@@ -233,23 +238,99 @@ func TestUIListenerGuardsBeforeAnyAPIRead(t *testing.T) {
 			}
 		})
 	}
+	t.Run("OPTIONS asterisk", func(t *testing.T) {
+		before := len(fixture.snapshot())
+		request, err := http.NewRequest(http.MethodOptions, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Exercise net/http's server-wide OPTIONS handling on the actual UI listener.
+		request.URL.Path = "*"
+		status, headers, body := uiRoundTrip(t, request)
+		if status != http.StatusMethodNotAllowed {
+			t.Fatalf("OPTIONS * status = %d, want 405", status)
+		}
+		if len(fixture.snapshot()) != before {
+			t.Fatal("OPTIONS * contacted the API")
+		}
+		fixture.assertSafe(t, body+fmt.Sprint(headers))
+		assertUIHeaders(t, headers)
+		if headers.Get("Allow") != "GET, HEAD" {
+			t.Fatal("OPTIONS * refused without an Allow header")
+		}
+	})
 }
 
 func TestUIAPIErrorIsAccessibleAndRedacted(t *testing.T) {
 	fixture := newUIFixture(t)
 	url := fixture.start(t, false)
-	fixture.mu.Lock()
-	fixture.fail = true
-	fixture.mu.Unlock()
-	status, headers, body := uiRequest(t, "GET", url, "")
-	if status != 502 || !strings.Contains(body, "Error: unavailable") || !strings.Contains(body, "arcadectl server status") {
-		t.Fatal("API failure lost stable code or recovery guidance")
+	fixture.auth.mu.Lock()
+	wantBearer := fixture.auth.credential.Token
+	fixture.auth.mu.Unlock()
+	for _, test := range []struct {
+		name          string
+		upstreamCode  string
+		wantCode      string
+		status        int
+		reflectBearer bool
+	}{
+		{"unavailable", "unavailable", "unavailable", http.StatusServiceUnavailable, false},
+		{"internal", "internal", "internal", http.StatusInternalServerError, false},
+		{"credential reflected in error body", "unavailable", "invalid_response", http.StatusServiceUnavailable, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture.mu.Lock()
+			fixture.serverListResponse = func(w http.ResponseWriter, r *http.Request) {
+				bearer, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+				if bearer == "" || bearer != wantBearer {
+					t.Error("UI read omitted the saved fixture credential")
+				}
+				diagnostic := integrationRawCanary + " " + fixture.credentialFile
+				if test.reflectBearer {
+					diagnostic += " " + bearer
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Upstream-Fixture-Token", bearer)
+				w.WriteHeader(test.status)
+				_ = json.NewEncoder(w).Encode(adminv1.Error{
+					Version: "v1", Code: test.upstreamCode, SuggestedAction: diagnostic,
+				})
+			}
+			fixture.mu.Unlock()
+
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				before := len(fixture.snapshot())
+				status, headers, body := uiRequest(t, method, url, "")
+				if status != http.StatusBadGateway {
+					t.Fatalf("%s returned %d, want 502", method, status)
+				}
+				requests := fixture.snapshot()[before:]
+				if len(requests) != 1 || requests[0] != "GET /v1/servers" {
+					t.Fatalf("%s did not make exactly one GET /v1/servers request", method)
+				}
+				response := body + fmt.Sprint(headers)
+				fixture.assertSafe(t, response)
+				if strings.Contains(response, fixture.credentialFile) {
+					t.Fatal("UI error response exposed the credential file path")
+				}
+				assertUIHeaders(t, headers)
+				if method == http.MethodHead {
+					if body != "" {
+						t.Fatal("HEAD error wrote a body")
+					}
+					continue
+				}
+				if !strings.Contains(body, "Error: "+test.wantCode+"</p>") || !strings.Contains(body, "arcadectl server status") {
+					t.Fatalf("API failure lost code %q or recovery guidance", test.wantCode)
+				}
+				assertUIErrorDocument(t, body)
+			}
+		})
 	}
-	assertUIHeaders(t, headers)
-	fixture.assertSafe(t, body+fmt.Sprint(headers))
-	if strings.Contains(body, fixture.credentialFile) {
-		t.Fatal("raw API error path reached HTML")
-	}
+}
+
+func assertUIErrorDocument(t *testing.T, body string) {
+	t.Helper()
 	document, err := html.Parse(strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -279,14 +360,10 @@ func TestUIAPIErrorIsAccessibleAndRedacted(t *testing.T) {
 	if h1 != 1 || !main || !skip || !alert || !english {
 		t.Fatal("error page lost accessible structure")
 	}
-	status, _, body = uiRequest(t, "HEAD", url, "")
-	if status != 502 || body != "" {
-		t.Fatal("HEAD failure drift")
-	}
 }
 
 func TestUIRejectsNonLiteralOrNonLoopbackAddressesBeforeContextAccess(t *testing.T) {
-	for _, address := range []string{"0.0.0.0:0", "[::]:0", "192.0.2.1:0", "localhost:0", ":0", "127.0.0.1", "127.0.0.1:-1", "127.0.0.1:65536", "127.0.0.1:http", "127.0.0.1:", "[::1%lo]:0"} {
+	for _, address := range []string{"0.0.0.0:0", "[::]:0", "192.0.2.1:0", "localhost:0", ":0", "127.0.0.1", "127.0.0.1:-1", "127.0.0.1:65536", "127.0.0.1:http", "127.0.0.1:", "[::1%lo]:0", "127.0.0.1:80", "127.0.0.1:080", "[::1]:80"} {
 		t.Run(address, func(t *testing.T) {
 			var out, stderr bytes.Buffer
 			code := cli.Run(context.Background(), []string{"--output", "json", "ui", "--listen", address}, cli.Options{Out: &out, Err: &stderr, ConfigDir: "/unavailable", StateDir: "/unavailable"})
