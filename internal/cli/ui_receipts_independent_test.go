@@ -66,6 +66,12 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	currentSuccess.Failure = nil
 	// A last-value-wins decoder would classify this ambiguous receipt as current success.
 	ambiguousSuccess := strings.Replace(encode(currentSuccess), `"observedGeneration":1`, `"observedGeneration":0,"observedGeneration":1`, 1)
+	newlyAdmitted := receipt
+	newlyAdmitted.Phase, newlyAdmitted.ObservedGeneration, newlyAdmitted.Failure = "Accepted", 0, nil
+	// The API requires an integer here. Only an explicit zero describes a receipt awaiting observation.
+	admittedJSON := encode(newlyAdmitted)
+	missingObservation := strings.Replace(admittedJSON, `"observedGeneration":0,`, "", 1)
+	nullObservation := strings.Replace(admittedJSON, `"observedGeneration":0`, `"observedGeneration":null`, 1)
 	missingRetryability := strings.Replace(receiptJSON, `"retryable":true,`, "", 1)
 	nullRetryability := strings.Replace(receiptJSON, `"retryable":true`, `"retryable":null`, 1)
 	malformedCompletion := receipt
@@ -210,6 +216,28 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			name: "list with conflicting observed generations after a valid row", path: "/operations",
 			wireStatus: http.StatusOK,
 			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + ambiguousSuccess + "]}",
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "accepted receipt without a reported observed generation", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: missingObservation, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "accepted receipt with a null observed generation", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: nullObservation, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with an absent observed generation after a valid row", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + missingObservation + "]}",
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with a null observed generation after a valid row", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + nullObservation + "]}",
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
