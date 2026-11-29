@@ -502,6 +502,40 @@ func TestBuildSharedPortAcrossTCPAndUDP(t *testing.T) {
 		t.Fatalf("readiness = %#v, want named TCP player port %q", container.ReadinessProbe, tcpName)
 	}
 
+	t.Run("another shared port keeps both transports", func(t *testing.T) {
+		const (
+			secondPort = 65535
+			secondTCP  = "fallback-tcp"
+			secondUDP  = "fallback-udp"
+		)
+		withSecondPort := definition.Clone()
+		withSecondPort.Endpoints = append(withSecondPort.Endpoints,
+			game.Endpoint{Name: secondTCP, Protocol: game.ProtocolTCP, ContainerPort: secondPort, Scope: game.ScopePlayer},
+			game.Endpoint{Name: secondUDP, Protocol: game.ProtocolUDP, ContainerPort: secondPort, Scope: game.ScopePlayer},
+		)
+		plan, err := Build(server, withSecondPort)
+		if err != nil {
+			t.Fatalf("Build() rejected two shared TCP/UDP ports: %v", err)
+		}
+		if plan.Workload == nil || plan.PlayerService == nil || len(plan.Workload.Spec.Template.Spec.Containers) != 1 {
+			t.Fatal("Build() did not return a single-container workload and player Service")
+		}
+		wantContainerPorts := append(wantContainer,
+			corev1.ContainerPort{Name: secondTCP, ContainerPort: secondPort, Protocol: corev1.ProtocolTCP},
+			corev1.ContainerPort{Name: secondUDP, ContainerPort: secondPort, Protocol: corev1.ProtocolUDP},
+		)
+		if got := plan.Workload.Spec.Template.Spec.Containers[0].Ports; !reflect.DeepEqual(got, wantContainerPorts) {
+			t.Errorf("container ports = %#v, want %#v", got, wantContainerPorts)
+		}
+		wantServicePorts := append(wantService,
+			corev1.ServicePort{Name: secondTCP, Port: secondPort, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromString(secondTCP)},
+			corev1.ServicePort{Name: secondUDP, Port: secondPort, Protocol: corev1.ProtocolUDP, TargetPort: intstr.FromString(secondUDP)},
+		)
+		if got := plan.PlayerService.Spec.Ports; !reflect.DeepEqual(got, wantServicePorts) {
+			t.Errorf("Service ports = %#v, want %#v", got, wantServicePorts)
+		}
+	})
+
 	t.Run("TCP on the same port does not mask a UDP collision", func(t *testing.T) {
 		const duplicateName = "internal-udp"
 		invalid := definition.Clone()
