@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 const testDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -443,6 +444,65 @@ func TestBuildRejectsInvalidIntent(t *testing.T) {
 			validationErr := &ValidationError{}
 			if !errors.As(err, &validationErr) || validationErr.Category != test.category {
 				t.Fatalf("Build() validation error = %#v, want category %q", validationErr, test.category)
+			}
+		})
+	}
+}
+
+func TestBuildSharedPortWithPrivateEndpoint(t *testing.T) {
+	t.Parallel()
+
+	const (
+		port        = 65535
+		playerName  = "player-port-1ab"
+		privateName = "control-port-1a"
+	)
+	for _, test := range []struct {
+		scope           game.EndpointScope
+		playerProtocol  game.Protocol
+		privateProtocol game.Protocol
+	}{
+		{game.ScopeAdmin, game.ProtocolUDP, game.ProtocolTCP},
+		{game.ScopeInternal, game.ProtocolTCP, game.ProtocolUDP},
+	} {
+		t.Run(string(test.scope), func(t *testing.T) {
+			definition := synthetic.Definition()
+			definition.ReadinessEndpoint, definition.ReadinessMode = "", ""
+			definition.Endpoints = []game.Endpoint{
+				{Name: privateName, Protocol: test.privateProtocol, ContainerPort: port, Scope: test.scope},
+				{Name: playerName, Protocol: test.playerProtocol, ContainerPort: port, Scope: game.ScopePlayer},
+			}
+			server := testServer("echo", definition.ID, arcadev1alpha1.DesiredStateRunning)
+			server.Spec.Settings = structJSON(`{}`)
+
+			plan, err := Build(server, definition)
+			if err != nil {
+				t.Fatalf("Build() rejected a shared port across transports: %v", err)
+			}
+			if plan.Workload == nil || plan.PlayerService == nil || len(plan.Workload.Spec.Template.Spec.Containers) != 1 {
+				t.Fatalf("Build() plan = %#v, want a single-container workload and player service", plan)
+			}
+			protocol := corev1.Protocol(test.playerProtocol)
+			wantContainerPorts := []corev1.ContainerPort{{Name: playerName, ContainerPort: port, Protocol: protocol}}
+			if got := plan.Workload.Spec.Template.Spec.Containers[0].Ports; !reflect.DeepEqual(got, wantContainerPorts) {
+				t.Errorf("container ports = %#v, want %#v", got, wantContainerPorts)
+			}
+			wantServicePorts := []corev1.ServicePort{{Name: playerName, Port: port, Protocol: protocol, TargetPort: intstr.FromString(playerName)}}
+			if got := plan.PlayerService.Spec.Ports; !reflect.DeepEqual(got, wantServicePorts) {
+				t.Errorf("service ports = %#v, want %#v", got, wantServicePorts)
+			}
+
+			definition.Endpoints[0].Protocol = test.playerProtocol
+			plan, err = Build(server, definition)
+			var validationErr *ValidationError
+			if !errors.As(err, &validationErr) || validationErr.Category != ValidationGame {
+				t.Fatalf("Build() with a duplicate protocol and port returned %v, want validation category %q", err, ValidationGame)
+			}
+			if !strings.Contains(err.Error(), playerName) || !strings.Contains(err.Error(), privateName) {
+				t.Errorf("Build() error = %q, want it to identify %q and %q", err, privateName, playerName)
+			}
+			if !reflect.DeepEqual(plan, Plan{}) {
+				t.Errorf("Build() plan = %#v, want an empty plan for a duplicate protocol and port", plan)
 			}
 		})
 	}
