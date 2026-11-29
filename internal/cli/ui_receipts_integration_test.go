@@ -150,6 +150,7 @@ func TestUIReceiptRefreshWaitsForCompletionEvidence(t *testing.T) {
 	// The final increment must remain distinguishable after JSON decoding.
 	const generation = math.MaxInt64 - 1
 	started := metav1.NewTime(time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC))
+	beforeStart := metav1.NewTime(started.Add(-time.Second))
 	completed := metav1.NewTime(started.Add(time.Second))
 	receipt := &arcade.ArcadeOperation{
 		ObjectMeta: metav1.ObjectMeta{Name: id, Namespace: integrationNamespace, UID: "fixture-completion-receipt-uid", Generation: generation},
@@ -186,6 +187,22 @@ func TestUIReceiptRefreshWaitsForCompletionEvidence(t *testing.T) {
 	assertReceiptField(t, initial, "Completed", "Not recorded")
 	assertReceiptStatus(t, initial, "Completion unconfirmed")
 	refresh := assertReceiptPageLinks(t, initial, "main", []receiptPageLink{{label: "Refresh receipt", path: path}})
+
+	// The presence of a timestamp alone cannot establish a completed timeline.
+	receipt.Status.CompletedAt = &beforeStart
+	if err := fixture.store.Client.Update(context.Background(), receipt); err != nil {
+		t.Fatal(err)
+	}
+	contradictory := read(refresh[0].path)
+	t.Run("completion precedes start", func(t *testing.T) {
+		assertReceiptField(t, contradictory, "Operation ID", id)
+		assertReceiptField(t, contradictory, "Reported phase", "Succeeded")
+		assertReceiptField(t, contradictory, "Currentness", "Current generation")
+		assertReceiptField(t, contradictory, "Started", started.Format(time.RFC3339))
+		assertReceiptField(t, contradictory, "Completed", beforeStart.Format(time.RFC3339))
+		assertReceiptStatus(t, contradictory, "Completion unconfirmed")
+	})
+	refresh = assertReceiptPageLinks(t, contradictory, "main", []receiptPageLink{{label: "Refresh receipt", path: path}})
 
 	receipt.Status.CompletedAt = &completed
 	if err := fixture.store.Client.Update(context.Background(), receipt); err != nil {
@@ -242,7 +259,7 @@ func TestUIReceiptRefreshWaitsForCompletionEvidence(t *testing.T) {
 	assertReceiptPageLinks(t, staleList, "tbody", wantRows)
 
 	want := []string{
-		"GET /v1/operations", "GET /v1" + path, "GET /v1" + path,
+		"GET /v1/operations", "GET /v1" + path, "GET /v1" + path, "GET /v1" + path,
 		"GET /v1/operations", "GET /v1/servers", "GET /v1" + path, "GET /v1/operations",
 	}
 	if got := fixture.snapshot()[before:]; !slices.Equal(got, want) || fixture.mutationCount() != 0 {
