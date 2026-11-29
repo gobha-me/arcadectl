@@ -574,6 +574,58 @@ func TestBuildSharedPortWithPrivateEndpoint(t *testing.T) {
 	}
 }
 
+func TestBuildSharedPortWithPrivateReadiness(t *testing.T) {
+	t.Parallel()
+
+	const (
+		port          = 8080
+		playerName    = "players"
+		readinessName = "private-ready-1"
+	)
+	for _, scope := range []game.EndpointScope{game.ScopeAdmin, game.ScopeInternal} {
+		t.Run(string(scope), func(t *testing.T) {
+			definition := synthetic.Definition()
+			definition.Endpoints = []game.Endpoint{
+				{Name: playerName, Protocol: game.ProtocolUDP, ContainerPort: port, Scope: game.ScopePlayer},
+				{Name: readinessName, Protocol: game.ProtocolTCP, ContainerPort: port, Scope: scope},
+			}
+			definition.ReadinessEndpoint = readinessName
+			definition.ReadinessMode = game.ReadinessPrivateExec
+			server := testServer("echo", definition.ID, arcadev1alpha1.DesiredStateRunning)
+			server.Spec.Settings = structJSON(`{}`)
+			plan, err := Build(server, definition)
+			if err != nil {
+				t.Fatalf("Build() with a shared UDP player and TCP readiness port: %v", err)
+			}
+			if plan.Workload == nil || plan.PlayerService == nil || len(plan.Workload.Spec.Template.Spec.Containers) != 1 {
+				t.Fatal("Build() did not return a single-container workload and player Service")
+			}
+			container := plan.Workload.Spec.Template.Spec.Containers[0]
+			wantProbe := corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{privateReadinessPath}}}
+			if container.ReadinessProbe == nil || !reflect.DeepEqual(container.ReadinessProbe.ProbeHandler, wantProbe) {
+				t.Errorf("readiness probe = %#v, want the private exec handler", container.ReadinessProbe)
+			}
+			wantContainer := []corev1.ContainerPort{{Name: playerName, ContainerPort: port, Protocol: corev1.ProtocolUDP}}
+			if !reflect.DeepEqual(container.Ports, wantContainer) {
+				t.Errorf("container ports = %#v, want %#v", container.Ports, wantContainer)
+			}
+			wantService := []corev1.ServicePort{{Name: playerName, Port: port, Protocol: corev1.ProtocolUDP, TargetPort: intstr.FromString(playerName)}}
+			if got := plan.PlayerService.Spec.Ports; !reflect.DeepEqual(got, wantService) {
+				t.Errorf("Service ports = %#v, want %#v", got, wantService)
+			}
+
+			overlongName := readinessName + "0"
+			definition.Endpoints[1].Name = overlongName
+			definition.ReadinessEndpoint = overlongName
+			_, err = Build(server, definition)
+			var validationErr *ValidationError
+			if !errors.As(err, &validationErr) || validationErr.Category != ValidationGame || !strings.Contains(err.Error(), overlongName) {
+				t.Fatalf("Build() error = %v, want a game validation error for overlong port name %q", err, overlongName)
+			}
+		})
+	}
+}
+
 func TestBuildRejectsInvalidEndpointDefinitions(t *testing.T) {
 	t.Parallel()
 
