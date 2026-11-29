@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -193,58 +194,94 @@ func TestConfirmRejectsRestoredProtectionWithEqualCTime(t *testing.T) {
 				t.Fatalf("confirm unchanged protected file: %v", err)
 			}
 
-			// Observe the regression fixture before either chmod. A setup
-			// fsync here can delay both chmod calls past the opening tick.
 			const name = "record"
-			path := filepath.Join(dir, name)
-			if err := os.WriteFile(path, body, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chmod(path, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			original, opening, err := store.Read(name, int64(len(body)))
-			if err != nil || !bytes.Equal(original, body) {
-				t.Fatalf("read original protected file: bytes = %q, error = %v", original, err)
-			}
-			if err := os.Chmod(path, 0o644); err != nil {
-				t.Fatal(err)
-			}
-			var exposed unix.Stat_t
-			if err := unix.Stat(path, &exposed); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chmod(path, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if exposed.Mode&0o777 != 0o644 || uint64(exposed.Dev) != opening.device || exposed.Ino != opening.inode {
-				t.Fatal("fixture did not expose the original file")
-			}
-
-			observed, restored, err := store.Read(name, int64(len(body)))
-			if err != nil {
-				t.Fatalf("read restored protected file: %v", err)
-			}
-			if restored.device != opening.device || restored.inode != opening.inode || !bytes.Equal(observed, body) {
-				t.Fatal("fixture changed the inode or contents")
-			}
-
-			expected := opening
-			if opening.changeTime == exposed.Ctim && opening.changeTime == restored.changeTime {
+			opening, restored, sameTick := observeRestoredProtection(t, store, filepath.Join(dir, name), body)
+			if sameTick {
 				t.Log("opening, exposed and restored ctime are equal")
 			} else {
 				// Model a coarse clock by equating only ctime. Keep the
 				// opening observation for every other identity signal.
-				expected.changeTime = restored.changeTime
+				opening.changeTime = restored.changeTime
 				t.Log("modeled equal ctime for the original observation")
 			}
-			err = method.confirm(store, name, expected, body)
-			if !errors.Is(err, ErrChanged) {
-				t.Errorf("bug #174: confirmation of pre-change identity = %v, want %v", err, ErrChanged)
-			}
-			if err := method.confirm(store, name, restored, observed); err != nil {
-				t.Errorf("confirm fresh identity of restored file: %v", err)
-			}
+			checkRestoredProtectionConfirmation(t, method.confirm, store, name, body, opening, restored)
 		})
+	}
+}
+
+func TestConfirmRejectsRestoredProtectionWithinSameCTimeTick(t *testing.T) {
+	store, dir := openProtectionFixture(t)
+	body := []byte("private fixture")
+	const attempts = 16
+	// Try fresh fixtures to account for a tick boundary between syscalls.
+	for attempt := 0; attempt < attempts; attempt++ {
+		name := "record-" + strconv.Itoa(attempt)
+		opening, restored, sameTick := observeRestoredProtection(t, store, filepath.Join(dir, name), body)
+		if !sameTick {
+			continue
+		}
+		for _, method := range protectionConfirmationMethods {
+			t.Run(method.name, func(t *testing.T) {
+				checkRestoredProtectionConfirmation(t, method.confirm, store, name, body, opening, restored)
+			})
+		}
+		return
+	}
+	t.Skipf("fixture did not observe equal opening, exposed and restored ctime in %d attempts", attempts)
+}
+
+func observeRestoredProtection(t *testing.T, store *Store, path string, body []byte) (opening, restored FileIdentity, sameTick bool) {
+	t.Helper()
+	// A setup fsync can delay the chmod calls past the opening tick.
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(path)
+	original, opening, err := store.Read(name, int64(len(body)))
+	if err != nil || !bytes.Equal(original, body) {
+		t.Fatalf("read original protected file: bytes = %q, error = %v", original, err)
+	}
+
+	var before, exposed, after unix.Stat_t
+	if err := unix.Stat(path, &before); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Stat(path, &exposed); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Stat(path, &after); err != nil {
+		t.Fatal(err)
+	}
+	if before.Mode&0o777 != 0o600 || exposed.Mode&0o777 != 0o644 || after.Mode&0o777 != 0o600 {
+		t.Fatal("fixture did not expose and restore the original file's permissions")
+	}
+	for _, stat := range []unix.Stat_t{exposed, after} {
+		if stat.Dev != before.Dev || stat.Ino != before.Ino || stat.Size != before.Size || stat.Nlink != 1 {
+			t.Fatal("fixture changed the file's device, inode, size or link count")
+		}
+	}
+	observed, restored, err := store.Read(name, int64(len(body)))
+	if err != nil || !bytes.Equal(observed, body) {
+		t.Fatalf("read restored protected file: bytes = %q, error = %v", observed, err)
+	}
+	return opening, restored, before.Ctim == exposed.Ctim && before.Ctim == after.Ctim
+}
+
+func checkRestoredProtectionConfirmation(t *testing.T, confirm func(*Store, string, FileIdentity, []byte) error, store *Store, name string, body []byte, opening, restored FileIdentity) {
+	t.Helper()
+	if err := confirm(store, name, opening, body); !errors.Is(err, ErrChanged) {
+		t.Errorf("bug #174: confirmation of pre-change identity = %v, want %v", err, ErrChanged)
+	}
+	if err := confirm(store, name, restored, body); err != nil {
+		t.Errorf("confirm fresh identity of restored file: %v", err)
 	}
 }
