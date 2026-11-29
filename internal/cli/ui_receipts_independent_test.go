@@ -20,18 +20,38 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	const privatePath = "/private/receipt-diagnostic-canary"
 	const privateHeader = "upstream-receipt-header-canary"
 	const privateUID = "private-receipt-uid"
+	const safeGuidance = "verification_failed; retryable; Continue polling this exact receipt; do not submit a replacement key."
 	const receiptETag = `"operation:` + privateUID + `:1"`
 	notFoundBody := fmt.Sprintf(`{"version":"v1","code":"not_found","suggestedAction":%q}`, privatePath)
 	otherID := "ao-" + strings.Repeat("z", 52)
 	matchingPath := "/operations/" + otherID
-	receiptJSON, err := json.Marshal(adminv1.Operation{
+	receipt := adminv1.Operation{
 		Version: "v1", OperationID: otherID, UID: privateUID,
 		Generation: 1, ObservedGeneration: 1, Action: "server.stop", Phase: "Running",
 		PollURL: "/v1/operations/" + otherID,
-	})
-	if err != nil {
-		t.Fatal(err)
+		Failure: &adminv1.Failure{
+			Code: "verification_failed", Retryable: true,
+			Message: "raw receipt failure " + privatePath, SuggestedAction: "upstream-only guidance " + privatePath,
+		},
 	}
+	encode := func(value any) string {
+		t.Helper()
+		body, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	receiptJSON := encode(receipt)
+	validList := encode(adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{receipt}})
+	otherReceipt := receipt
+	otherReceipt.OperationID = "ao-" + strings.Repeat("q", 52)
+	otherReceipt.UID = "second-private-receipt-uid"
+	// The second receipt still points at the first receipt's PollURL.
+	badList := encode(adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{receipt, otherReceipt}})
+	badPollReceipt := receipt
+	badPollReceipt.PollURL = "/v1/operations/" + otherReceipt.OperationID
+	canaries := []string{privatePath, privateHeader, privateUID, otherReceipt.UID, receipt.PollURL, badPollReceipt.PollURL}
 	cases := []struct {
 		name         string
 		path         string
@@ -75,7 +95,23 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		},
 		{
 			name: "valid receipt with wrong identity", path: "/operations/ao-" + strings.Repeat("a", 52),
-			wireStatus: http.StatusOK, wireBody: string(receiptJSON), wireETag: receiptETag,
+			wireStatus: http.StatusOK, wireBody: receiptJSON, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt names another receipt as its poll target", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: encode(badPollReceipt), wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with a valid row followed by a mismatched poll target", path: "/operations",
+			wireStatus: http.StatusOK, wireBody: badList,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with duplicate receipt identity", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   encode(adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{receipt, receipt}}),
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
@@ -102,17 +138,11 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			fixture.server.Config.Handler.ServeHTTP(w, r)
 			return
 		}
-		if r.URL.Path == "/v1"+matchingPath {
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("ETag", receiptETag)
-			_, _ = w.Write(receiptJSON)
-			return
-		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Private-Diagnostic", privateHeader)
 		if caseIndex >= 0 {
 			test := cases[caseIndex]
 			if r.URL.Path == "/v1"+test.path {
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("X-Private-Diagnostic", privateHeader)
 				if test.wireETag != "" {
 					w.Header().Set("ETag", test.wireETag)
 				}
@@ -124,6 +154,15 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 				return
 			}
 		}
+		switch r.URL.Path {
+		case "/v1" + matchingPath:
+			w.Header().Set("ETag", receiptETag)
+			_, _ = fmt.Fprint(w, receiptJSON)
+			return
+		case "/v1/operations":
+			_, _ = fmt.Fprint(w, validList)
+			return
+		}
 		http.NotFound(w, r)
 	}))
 	t.Cleanup(upstream.Close)
@@ -133,16 +172,30 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	}
 	localURL := strings.TrimSuffix(fixture.start(t, false), "/")
 
-	t.Run("same receipt body at its matching path", func(t *testing.T) {
-		status, headers, body := uiRequest(t, http.MethodGet, localURL+matchingPath, "")
-		if status != http.StatusOK || !strings.Contains(body, otherID) {
-			t.Fatalf("valid receipt control returned status %d or omitted its identity", status)
-		}
-		assertUIHeaders(t, headers)
-		if strings.Contains(body+fmt.Sprint(headers), privateUID) {
-			t.Fatal("UI exposed the receipt UID or upstream ETag")
-		}
-	})
+	canaries = append(canaries, fixture.credentialFile, fixture.caFile)
+	for _, path := range []string{"/operations", matchingPath} {
+		t.Run("valid control "+path, func(t *testing.T) {
+			before := len(fixture.snapshot())
+			status, headers, body := uiRequest(t, http.MethodGet, localURL+path, "")
+			if status != http.StatusOK {
+				t.Fatalf("valid receipt control returned status %d, want 200", status)
+			}
+			if calls := fixture.snapshot()[before:]; !slices.Equal(calls, []string{"GET /v1" + path}) {
+				t.Error("valid receipt control did not make one exact upstream GET")
+			}
+			assertUIHeaders(t, headers)
+			assertReceiptCanariesAbsent(t, fixture, body+fmt.Sprint(headers), canaries)
+			if path == matchingPath {
+				assertReceiptField(t, body, "Operation ID", otherID)
+				assertReceiptField(t, body, "Failure", safeGuidance)
+			} else {
+				assertReceiptPageLinks(t, body, "tbody", []receiptPageLink{{label: otherID, path: matchingPath}})
+				if !strings.Contains(body, safeGuidance) {
+					t.Error("list omitted safe failure guidance from the valid receipt")
+				}
+			}
+		})
+	}
 
 	for i, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -164,11 +217,9 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 					t.Error("UI forwarded an upstream redirect header")
 				}
 				output := body + fmt.Sprint(headers)
-				fixture.assertSafe(t, output)
-				for _, canary := range []string{privatePath, privateHeader, otherID, privateUID, fixture.credentialFile, fixture.caFile} {
-					if strings.Contains(output, canary) {
-						t.Fatal("UI error exposed upstream or private context data")
-					}
+				assertReceiptCanariesAbsent(t, fixture, output, canaries)
+				if strings.Contains(output, otherID) || strings.Contains(output, otherReceipt.OperationID) {
+					t.Error("UI error included a receipt from the invalid response")
 				}
 				if method == http.MethodHead {
 					if body != "" {
@@ -179,6 +230,16 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 				assertReceiptErrorRecovery(t, body, test.wantCode)
 			}
 		})
+	}
+}
+
+func assertReceiptCanariesAbsent(t *testing.T, fixture *uiFixture, output string, canaries []string) {
+	t.Helper()
+	fixture.assertSafe(t, output)
+	for i, canary := range canaries {
+		if strings.Contains(output, canary) {
+			t.Errorf("UI exposed upstream or private context canary %d", i)
+		}
 	}
 }
 
