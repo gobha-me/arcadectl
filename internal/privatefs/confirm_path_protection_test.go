@@ -21,6 +21,7 @@ func TestConfirmProtectionRechecksObservedPath(t *testing.T) {
 			}{
 				{name: "missing", want: ErrNotFound},
 				{name: "symlink", want: ErrUnsafe},
+				{name: "directory", want: ErrUnsafe},
 			} {
 				t.Run(method.name+"/"+phase+"/"+fault.name, func(t *testing.T) {
 					store, dir := openProtectionFixture(t)
@@ -40,10 +41,15 @@ func TestConfirmProtectionRechecksObservedPath(t *testing.T) {
 						if err := os.Rename(path, filepath.Join(dir, moved)); err != nil {
 							t.Fatalf("move observed file: %v", err)
 						}
-						if fault.name == "symlink" {
+						switch fault.name {
+						case "symlink":
 							// The target still has the original inode and bytes.
 							if err := os.Symlink(moved, path); err != nil {
 								t.Fatalf("install fixture symlink: %v", err)
+							}
+						case "directory":
+							if err := os.Mkdir(path, 0o700); err != nil {
+								t.Fatalf("install fixture directory: %v", err)
 							}
 						}
 						injected = true
