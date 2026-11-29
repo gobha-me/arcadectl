@@ -70,6 +70,39 @@ func TestConfirmRejectsReplacedInodeWithMatchingCTime(t *testing.T) {
 	}
 }
 
+func TestConfirmIdentitySurvivesReopeningStore(t *testing.T) {
+	writer, dir := openProtectionFixture(t)
+	const name = "record"
+	body := []byte("protected fixture")
+	opening, err := writer.CreateExclusive(name, body)
+	if err != nil {
+		t.Fatalf("create record: %v", err)
+	}
+	other, err := writer.CreateExclusive("other", body)
+	if err != nil {
+		t.Fatalf("create separate record with identical bytes: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close writing store: %v", err)
+	}
+
+	for _, method := range protectionConfirmationMethods {
+		t.Run(method.name, func(t *testing.T) {
+			reopened := openProtectionFixtureAt(t, dir)
+			if err := method.confirm(reopened, name, opening, body); err != nil {
+				t.Fatalf("confirm original observation on reopened store: %v", err)
+			}
+			if err := method.confirm(reopened, name, other, body); !errors.Is(err, ErrChanged) {
+				t.Errorf("confirm different file with identical bytes = %v, want %v", err, ErrChanged)
+			}
+			observed, fresh, err := reopened.Read(name, int64(len(body)))
+			if err != nil || !bytes.Equal(observed, body) || fresh != opening {
+				t.Fatalf("reopened record did not match the original observation: read error = %v", err)
+			}
+		})
+	}
+}
+
 func TestConfirmRequiresFreshObservationAfterProtectionRepair(t *testing.T) {
 	for _, method := range protectionConfirmationMethods {
 		t.Run(method.name, func(t *testing.T) {

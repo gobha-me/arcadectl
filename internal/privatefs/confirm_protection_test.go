@@ -31,6 +31,11 @@ var protectionConfirmationMethods = []struct {
 func openProtectionFixture(t *testing.T) (*Store, string) {
 	t.Helper()
 	dir := privateTemp(t)
+	return openProtectionFixtureAt(t, dir), dir
+}
+
+func openProtectionFixtureAt(t *testing.T, dir string) *Store {
+	t.Helper()
 	// Confirmation starts at a private directory descriptor. The test runner
 	// controls the ancestors of the temporary directory.
 	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
@@ -43,7 +48,7 @@ func openProtectionFixture(t *testing.T) (*Store, string) {
 			t.Error(err)
 		}
 	})
-	return store, dir
+	return store
 }
 
 func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
