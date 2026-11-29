@@ -19,6 +19,7 @@ var operationDetailSource string
 
 var operationDetailTemplate = template.Must(template.New("operation").Parse(operationDetailSource))
 var operationReceiptID = regexp.MustCompile(`^ao-[a-z2-7]{52}$`)
+var operationTimestamp = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`)
 
 func operationDetailURL(id string) string {
 	if !operationReceiptID.MatchString(id) {
@@ -71,13 +72,12 @@ func operationObservation(operation adminv1.Operation) (currentness, status, nex
 	switch operation.Phase {
 	case "Accepted", "Pending", "Planning":
 		return currentness, "Queued", next
-	case "Running":
+	case "Running", "Verifying", "Deleting":
 		return currentness, "Running", next
 	case "AwaitingConfirmation":
 		return currentness, "Awaiting confirmation", "This read-only page cannot confirm or cancel an operation."
 	case "Succeeded", "Failed", "Cancelled":
-		completedAt, err := time.Parse(time.RFC3339Nano, operation.CompletedAt)
-		if err != nil || completedAt.IsZero() {
+		if !hasOperationCompletion(operation.StartedAt, operation.CompletedAt) {
 			return currentness, "Completion unconfirmed", "Completion time is missing or invalid; refresh this receipt."
 		}
 		switch operation.Phase {
@@ -91,4 +91,25 @@ func operationObservation(operation adminv1.Operation) (currentness, status, nex
 	default:
 		return currentness, "Completion unconfirmed", next
 	}
+}
+
+func hasOperationCompletion(start, completion string) bool {
+	completedAt, valid := parseOperationTimestamp(completion)
+	if !valid || completedAt.IsZero() {
+		return false
+	}
+	if start == "" {
+		return true
+	}
+	startedAt, valid := parseOperationTimestamp(start)
+	return valid && !completedAt.Before(startedAt)
+}
+
+func parseOperationTimestamp(value string) (time.Time, bool) {
+	// time.Parse alone also accepts nonstandard hours, fractions and offsets.
+	if !operationTimestamp.MatchString(value) {
+		return time.Time{}, false
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	return parsed, err == nil
 }

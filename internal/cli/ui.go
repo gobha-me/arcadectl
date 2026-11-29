@@ -138,6 +138,7 @@ func (handler *uiHandler) ServeHTTP(w http.ResponseWriter, request *http.Request
 		writeUIError(w, request, http.StatusNotFound, "not_found")
 		return
 	}
+	operationID, isReceipt := strings.CutPrefix(path, "/operations/")
 	ctx, cancel := context.WithTimeout(request.Context(), handler.timeout)
 	defer cancel()
 	var page bytes.Buffer
@@ -158,7 +159,7 @@ func (handler *uiHandler) ServeHTTP(w http.ResponseWriter, request *http.Request
 	default:
 		var operation adminv1.Operation
 		_, readErr = handler.client.Read(ctx, apiPath, &operation)
-		if readErr == nil && operation.OperationID != strings.TrimPrefix(path, "/operations/") {
+		if readErr == nil && operation.OperationID != operationID {
 			readErr = &adminclient.Error{Code: "invalid_response"}
 		}
 		if readErr == nil {
@@ -167,9 +168,10 @@ func (handler *uiHandler) ServeHTTP(w http.ResponseWriter, request *http.Request
 	}
 	if readErr != nil {
 		code := uiReadError(readErr)
-		if strings.HasPrefix(path, "/operations/") && code == "not_found" {
+		if isReceipt && code == "not_found" {
 			var remote *adminclient.Error
-			if errors.As(readErr, &remote) && remote.HTTPStatus == http.StatusNotFound {
+			if errors.As(readErr, &remote) && remote.HTTPStatus == http.StatusNotFound &&
+				(remote.OperationID == "" || remote.OperationID == operationID) {
 				writeUIError(w, request, http.StatusNotFound, code)
 				return
 			}
