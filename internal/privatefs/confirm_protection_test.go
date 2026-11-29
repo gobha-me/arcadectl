@@ -34,11 +34,19 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 	}{
 		{name: "unchanged"},
 		{name: "stale-ctime", want: ErrChanged},
+		{name: "owner-read-removed", changeMode: 0o200, want: ErrUnsafe},
 		{name: "owner-write-removed", changeMode: 0o400, want: ErrUnsafe},
+		{name: "owner-execute-added", changeMode: 0o700, want: ErrUnsafe},
 		{name: "group-read-added", changeMode: 0o640, want: ErrUnsafe},
+		{name: "group-write-added", changeMode: 0o620, want: ErrUnsafe},
+		{name: "group-execute-added", changeMode: 0o610, want: ErrUnsafe},
 		{name: "other-read-added", changeMode: 0o604, want: ErrUnsafe},
+		{name: "other-write-added", changeMode: 0o602, want: ErrUnsafe},
+		{name: "other-execute-added", changeMode: 0o601, want: ErrUnsafe},
 		{name: "after-file-sync", changeMode: 0o640, want: ErrUnsafe},
 		{name: "after-directory-sync", changeMode: 0o640, want: ErrUnsafe},
+		{name: "file-sync-failure", want: ErrDurability},
+		{name: "directory-sync-failure", want: ErrDurability},
 	}
 
 	for _, method := range methods {
@@ -57,12 +65,16 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				changed := false
+				// Recheck the same observation after an initial successful confirmation.
+				if err := method.confirm(store, name, id, body); err != nil {
+					t.Fatalf("confirm the original protected file: %v", err)
+				}
+				faultInjected := false
 				changeMode := func() {
 					if err := os.Chmod(filepath.Join(dir, name), scenario.changeMode); err != nil {
 						t.Fatalf("set fixture mode to %#o: %v", scenario.changeMode, err)
 					}
-					changed = true
+					faultInjected = true
 				}
 				switch scenario.name {
 				case "unchanged":
@@ -84,13 +96,27 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 						changeMode()
 						return nil
 					}
+				case "file-sync-failure":
+					store.syncFile = func(*os.File) error {
+						faultInjected = true
+						return unix.EIO
+					}
+					store.syncDir = func(int) error {
+						t.Error("directory sync attempted after file sync failed")
+						return nil
+					}
+				case "directory-sync-failure":
+					store.syncDir = func(int) error {
+						faultInjected = true
+						return unix.EIO
+					}
 				default:
 					changeMode()
 				}
 
 				err = method.confirm(store, name, id, body)
-				if scenario.changeMode != 0 && !changed {
-					t.Fatalf("confirmation returned %v before the fixture mode changed", err)
+				if (scenario.changeMode != 0 || scenario.want == ErrDurability) && !faultInjected {
+					t.Fatalf("confirmation returned %v before the fixture fault occurred", err)
 				}
 				if !errors.Is(err, scenario.want) {
 					t.Fatalf("confirmation error = %v, want %v", err, scenario.want)
