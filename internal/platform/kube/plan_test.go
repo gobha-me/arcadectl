@@ -690,13 +690,20 @@ func TestBuildSharedPortWithPrivateReadiness(t *testing.T) {
 				t.Errorf("Service ports = %#v, want %#v", got, wantService)
 			}
 
-			overlongName := readinessName + "0"
-			definition.Endpoints[1].Name = overlongName
-			definition.ReadinessEndpoint = overlongName
-			_, err = Build(server, definition)
-			var validationErr *ValidationError
-			if !errors.As(err, &validationErr) || validationErr.Category != ValidationGame || !strings.Contains(err.Error(), overlongName) {
-				t.Fatalf("Build() error = %v, want a game validation error for overlong port name %q", err, overlongName)
+			for _, name := range []string{readinessName + "0", "private--ready"} {
+				t.Run(name, func(t *testing.T) {
+					invalid := definition.Clone()
+					invalid.Endpoints[1].Name = name
+					invalid.ReadinessEndpoint = name
+					plan, err := Build(server, invalid)
+					var validationErr *ValidationError
+					if !errors.As(err, &validationErr) || validationErr.Category != ValidationGame || !strings.Contains(err.Error(), strconv.Quote(name)) {
+						t.Fatalf("Build() error = %v, want a game validation error naming private port %q", err, name)
+					}
+					if !reflect.DeepEqual(plan, Plan{}) {
+						t.Errorf("Build() plan = %#v, want an empty plan for invalid private port %q", plan, name)
+					}
+				})
 			}
 		})
 	}
