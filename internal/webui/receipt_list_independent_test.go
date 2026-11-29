@@ -10,6 +10,31 @@ import (
 	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
 )
 
+func TestOperationListMarksStaleReportedSuccess(t *testing.T) {
+	staleID := receiptIDForTest("2")
+	currentID := receiptIDForTest("7")
+	const completed = "2026-11-23T12:00:01Z"
+	_, doc := renderOperationsPage(t, adminv1.OperationList{Items: []adminv1.Operation{
+		{OperationID: currentID, Phase: "Succeeded", Generation: 2, ObservedGeneration: 2, CompletedAt: completed},
+		{OperationID: staleID, Phase: "Succeeded", Generation: 2, ObservedGeneration: 1, CompletedAt: completed},
+	}})
+	rows := operationCells(t, doc)
+	if len(rows) != 2 {
+		t.Fatalf("receipt rows = %d, want 2", len(rows))
+	}
+	for i, want := range []struct{ id, phase string }{
+		{staleID, "Succeeded (stale generation)"},
+		{currentID, "Succeeded"},
+	} {
+		if len(rows[i]) < 3 {
+			t.Fatalf("row %d has %d cells, want at least 3", i, len(rows[i]))
+		}
+		if id, phase := rows[i][0], rows[i][2]; id != want.id || phase != want.phase {
+			t.Errorf("row %d shows %q in phase %q, want %q in phase %q", i, id, phase, want.id, want.phase)
+		}
+	}
+}
+
 func TestOperationListReceiptLinkBelongsToDisplayedOperation(t *testing.T) {
 	older := "ao-" + strings.Repeat("2", 51) + "a"
 	newer := "ao-" + strings.Repeat("7", 51) + "q"

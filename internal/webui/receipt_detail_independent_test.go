@@ -11,6 +11,32 @@ import (
 	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
 )
 
+func TestOperationDetailDistinguishesNewAdmissionFromStaleObservation(t *testing.T) {
+	tests := []struct {
+		name, phase, completed, status string
+		generation, observed           int64
+	}{
+		{"newly accepted", "Accepted", "", "Queued", 1, 0},
+		{"accepted with stale observation", "Accepted", "", "Completion unconfirmed", 2, 1},
+		{"success with no observation", "Succeeded", "2026-11-23T12:00:01Z", "Completion unconfirmed", 1, 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, doc := renderDetailPage(t, adminv1.Operation{
+				OperationID: receiptIDForTest("a"), Action: "server.start", Phase: test.phase,
+				Generation: test.generation, ObservedGeneration: test.observed, CompletedAt: test.completed,
+			})
+			fields := detailValues(t, doc)
+			if got := fields["Status"]; got != test.status {
+				t.Errorf("status = %q, want %q", got, test.status)
+			}
+			if got := fields["Currentness"]; got != "Stale or unavailable" {
+				t.Errorf("currentness = %q, want Stale or unavailable", got)
+			}
+		})
+	}
+}
+
 func TestOperationDetailCompletionTimeAloneDoesNotProveCompletion(t *testing.T) {
 	tests := []struct {
 		phase, currentness, status string

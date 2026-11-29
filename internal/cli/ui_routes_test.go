@@ -136,9 +136,18 @@ func TestUIReceiptRoutesKeepEveryAdmissionGuard(t *testing.T) {
 		t.Fatal("missing receipt lost safe not-found projection")
 	}
 	assertUIErrorStructure(t, string(body))
-	for _, code := range []string{"not_found", "invalid_response", "unavailable"} {
+	for _, test := range []struct {
+		code       string
+		upstream   int
+		wantStatus int
+	}{
+		{"not_found", http.StatusNotFound, http.StatusNotFound},
+		{"not_found", 0, http.StatusBadGateway},
+		{"invalid_response", 0, http.StatusBadGateway},
+		{"unavailable", 0, http.StatusBadGateway},
+	} {
 		fixture.mu.Lock()
-		fixture.err = &adminclient.Error{Code: code}
+		fixture.err = &adminclient.Error{Code: test.code, HTTPStatus: test.upstream}
 		fixture.mu.Unlock()
 		before := fixture.count()
 		request, err := http.NewRequest("HEAD", local.URL+"/operations/"+id, nil)
@@ -154,12 +163,9 @@ func TestUIReceiptRoutesKeepEveryAdmissionGuard(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := 502
-		if code == "not_found" {
-			want = 404
-		}
-		if response.StatusCode != want || len(body) != 0 || fixture.count()-before != 1 {
-			t.Fatal("HEAD error status/body/read mismatch")
+		if response.StatusCode != test.wantStatus || len(body) != 0 || fixture.count()-before != 1 {
+			t.Fatalf("HEAD upstream error %q with status %d: got status %d, body length %d, and %d reads, want %d, 0, and 1",
+				test.code, test.upstream, response.StatusCode, len(body), fixture.count()-before, test.wantStatus)
 		}
 	}
 }

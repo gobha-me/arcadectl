@@ -21,6 +21,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	const privateHeader = "upstream-receipt-header-canary"
 	const privateUID = "private-receipt-uid"
 	const receiptETag = `"operation:` + privateUID + `:1"`
+	notFoundBody := fmt.Sprintf(`{"version":"v1","code":"not_found","suggestedAction":%q}`, privatePath)
 	otherID := "ao-" + strings.Repeat("z", 52)
 	matchingPath := "/operations/" + otherID
 	receiptJSON, err := json.Marshal(adminv1.Operation{
@@ -42,9 +43,24 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	}{
 		{
 			name: "missing receipt", path: "/operations/ao-" + strings.Repeat("2", 52),
-			wireStatus: http.StatusNotFound,
-			wireBody:   fmt.Sprintf(`{"version":"v1","code":"not_found","suggestedAction":%q}`, privatePath),
+			wireStatus: http.StatusNotFound, wireBody: notFoundBody,
 			wantStatus: http.StatusNotFound, wantCode: "not_found",
+		},
+		{
+			name: "conflict claiming a missing receipt", path: "/operations/ao-" + strings.Repeat("2", 52),
+			wireStatus: http.StatusConflict, wireBody: notFoundBody,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "server error claiming a missing receipt", path: "/operations/ao-" + strings.Repeat("2", 52),
+			wireStatus: http.StatusInternalServerError, wireBody: notFoundBody,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt HTTP 404 with a different error code", path: "/operations/ao-" + strings.Repeat("2", 52),
+			wireStatus: http.StatusNotFound,
+			wireBody:   fmt.Sprintf(`{"version":"v1","code":"unavailable","suggestedAction":%q}`, privatePath),
+			wantStatus: http.StatusBadGateway, wantCode: "unavailable",
 		},
 		{
 			name: "malformed successful response", path: "/operations/ao-" + strings.Repeat("7", 52),
@@ -62,12 +78,19 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			wireBody:   fmt.Sprintf(`{"version":"v1","code":"internal","suggestedAction":%q}`, privatePath),
 			wantStatus: http.StatusBadGateway, wantCode: "api_unavailable",
 		},
+		{
+			name: "missing operations list", path: "/operations",
+			wireStatus: http.StatusNotFound, wireBody: notFoundBody,
+			wantStatus: http.StatusBadGateway, wantCode: "not_found",
+		},
 	}
 
 	fixture := &uiFixture{integrationFixture: newIntegrationFixture(t)}
+	activeCase := -1 // Protected by fixture.mu with the upstream request log.
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fixture.mu.Lock()
 		fixture.requests = append(fixture.requests, r.Method+" "+r.RequestURI)
+		caseIndex := activeCase
 		fixture.mu.Unlock()
 		if r.URL.Path == "/v1/auth/self" {
 			fixture.server.Config.Handler.ServeHTTP(w, r)
@@ -79,7 +102,8 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			_, _ = w.Write(receiptJSON)
 			return
 		}
-		for _, test := range cases {
+		if caseIndex >= 0 {
+			test := cases[caseIndex]
 			if r.URL.Path == "/v1"+test.path {
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("X-Private-Diagnostic", privateHeader)
@@ -111,8 +135,11 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		}
 	})
 
-	for _, test := range cases {
+	for i, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
+			fixture.mu.Lock()
+			activeCase = i
+			fixture.mu.Unlock()
 			for _, method := range []string{http.MethodGet, http.MethodHead} {
 				before := len(fixture.snapshot())
 				status, headers, body := uiRequest(t, method, localURL+test.path, "")
@@ -161,7 +188,7 @@ func assertReceiptErrorRecovery(t *testing.T, body, code string) {
 	for node := range doc.Descendants() {
 		if attribute(node, "role") == "alert" {
 			for text := range node.Descendants() {
-				alert = alert || text.Type == html.TextNode && strings.Contains(text.Data, code)
+				alert = alert || text.Type == html.TextNode && strings.TrimSpace(text.Data) == "Error: "+code
 			}
 		}
 		if node.Type != html.ElementNode || node.Data != "nav" || strings.TrimSpace(attribute(node, "aria-label")) == "" {
