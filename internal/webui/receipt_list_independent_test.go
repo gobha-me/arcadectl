@@ -35,6 +35,46 @@ func TestOperationListMarksStaleReportedSuccess(t *testing.T) {
 	}
 }
 
+func TestOperationListDistinguishesStaleFailureAndCancellation(t *testing.T) {
+	const completed = "2026-11-23T12:00:01Z"
+	staleID := receiptIDForTest("a")
+	currentID := receiptIDForTest("q")
+	for _, phase := range []string{"Failed", "Cancelled"} {
+		t.Run(phase, func(t *testing.T) {
+			_, doc := renderOperationsPage(t, adminv1.OperationList{Items: []adminv1.Operation{
+				{OperationID: currentID, Phase: phase, Generation: 2, ObservedGeneration: 2, CompletedAt: completed},
+				{OperationID: staleID, Phase: phase, Generation: 2, ObservedGeneration: 1, CompletedAt: completed},
+			}})
+			bodies := elements(doc, "tbody")
+			if len(bodies) != 1 {
+				t.Fatalf("table bodies = %d, want 1", len(bodies))
+			}
+			rows := elements(bodies[0], "tr")
+			want := []struct{ id, phase string }{
+				{id: staleID, phase: phase + " (stale generation)"},
+				{id: currentID, phase: phase},
+			}
+			if len(rows) != len(want) {
+				t.Fatalf("receipt rows = %d, want %d", len(rows), len(want))
+			}
+			for i, row := range rows {
+				expected := want[i]
+				cells := elements(row, "td")
+				if len(cells) < 3 {
+					t.Fatalf("row %d has %d cells, want at least 3", i, len(cells))
+				}
+				if got := nodeText(cells[2]); got != expected.phase {
+					t.Errorf("row %d phase = %q, want %q", i, got, expected.phase)
+				}
+				links := elements(cells[0], "a")
+				if len(links) != 1 || nodeText(links[0]) != expected.id || attribute(links[0], "href") != "/operations/"+expected.id {
+					t.Errorf("row %d ID cell must link to the exact receipt %s", i, expected.id)
+				}
+			}
+		})
+	}
+}
+
 func TestOperationListReceiptLinkBelongsToDisplayedOperation(t *testing.T) {
 	older := "ao-" + strings.Repeat("2", 51) + "a"
 	newer := "ao-" + strings.Repeat("7", 51) + "q"

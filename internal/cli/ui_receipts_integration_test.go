@@ -478,9 +478,24 @@ func TestUIReceiptRefreshAfterRemovalIsRedacted(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	assertReceiptErrorRecovery(t, read(refresh[0].path, http.StatusNotFound), "not_found")
+	missing := read(refresh[0].path, http.StatusNotFound)
+	assertReceiptErrorRecovery(t, missing, "not_found")
+	returnLinks := assertReceiptPageLinks(t, missing, "nav", []receiptPageLink{
+		{label: "Servers", path: "/"}, {label: "Operations", path: "/operations"},
+	})
+	assertEmptyList := func(page string) {
+		t.Helper()
+		assertReceiptPageLinks(t, page, "tbody", nil)
+		if !strings.Contains(page, "No operations yet.") || strings.Contains(page, id) {
+			t.Error("operations page did not show the empty list after receipt removal")
+		}
+	}
+	empty := read(returnLinks[1].path, http.StatusOK)
+	assertEmptyList(empty)
+	listRefresh := assertReceiptPageLinks(t, empty, "main", []receiptPageLink{{label: "Refresh operations", path: "/operations"}})
+	assertEmptyList(read(listRefresh[0].path, http.StatusOK))
 
-	want := []string{"GET /v1/operations", "GET /v1" + path, "GET /v1" + path}
+	want := []string{"GET /v1/operations", "GET /v1" + path, "GET /v1" + path, "GET /v1/operations", "GET /v1/operations"}
 	if got := fixture.snapshot()[before:]; !slices.Equal(got, want) || fixture.mutationCount() != 0 {
 		t.Fatalf("receipt navigation made %v upstream calls, want %v and no mutations", got, want)
 	}
