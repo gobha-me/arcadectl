@@ -119,13 +119,25 @@ func TestDefinitionRejectsDuplicatePortAcrossPrivateEndpoints(t *testing.T) {
 func TestDefinitionSharedPortRequiresDistinctNames(t *testing.T) {
 	t.Parallel()
 
-	definition := validDefinition()
-	udp := definition.Endpoints[0]
-	udp.Protocol = ProtocolUDP
-	definition.Endpoints = append(definition.Endpoints, udp)
-	err := definition.Validate()
-	if err == nil || !strings.Contains(err.Error(), strconv.Quote(udp.Name)) || !strings.Contains(err.Error(), "duplicat") {
-		t.Fatalf("Validate() error = %v, want duplicate name %q across TCP and UDP", err, udp.Name)
+	const tcpName, udpName = "game-endpoint-a", "game-endpoint-b"
+	for _, scope := range []EndpointScope{ScopePlayer, ScopeAdmin, ScopeInternal} {
+		t.Run(string(scope), func(t *testing.T) {
+			definition := validDefinition()
+			definition.Endpoints[0].Name = tcpName
+			definition.ReadinessEndpoint = tcpName
+			definition.Endpoints = append(definition.Endpoints, Endpoint{
+				Name: udpName, Protocol: ProtocolUDP, ContainerPort: definition.Endpoints[0].ContainerPort, Scope: scope,
+			})
+			if err := definition.Validate(); err != nil {
+				t.Fatalf("Validate() rejected distinct 15-character names on a shared port: %v", err)
+			}
+
+			definition.Endpoints[1].Name = tcpName
+			err := definition.Validate()
+			if err == nil || !strings.Contains(err.Error(), strconv.Quote(tcpName)) || !strings.Contains(err.Error(), "duplicat") {
+				t.Fatalf("Validate() error = %v, want duplicate name %q across TCP and UDP", err, tcpName)
+			}
+		})
 	}
 }
 

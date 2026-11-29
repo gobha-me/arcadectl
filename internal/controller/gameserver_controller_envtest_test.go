@@ -282,51 +282,72 @@ func testSharedPlayerPortApply(t *testing.T, ctx context.Context, kubeClient cli
 		{Name: udpName, Protocol: game.ProtocolUDP, ContainerPort: port, Scope: game.ScopePlayer},
 	}
 	definition.ReadinessEndpoint = tcpName
-	server := controllerTestServer(arcadev1alpha1.DesiredStateRunning)
-	server.Name, server.UID, server.Generation = "shared-player-port", "", 0
-	server.Spec.Game = definition.ID
-	server.Spec.Settings.Raw = []byte(`{}`)
-	if err := kubeClient.Create(ctx, server); err != nil {
-		t.Fatalf("create shared-port GameServer: %v", err)
+	createServer := func(name string) *arcadev1alpha1.GameServer {
+		t.Helper()
+		server := controllerTestServer(arcadev1alpha1.DesiredStateRunning)
+		server.Name, server.UID, server.Generation = name, "", 0
+		server.Spec.Game = definition.ID
+		server.Spec.Settings.Raw = []byte(`{}`)
+		if err := kubeClient.Create(ctx, server); err != nil {
+			t.Fatalf("create GameServer %q: %v", name, err)
+		}
+		return server
 	}
+	server := createServer("shared-player-port")
+	transitionServer := createServer("changing-player-port")
 
 	reconciler := &GameServerReconciler{Client: kubeClient, APIReader: kubeClient}
-	// Rename only UDP on the second pass to exercise applying the two port entries independently.
-	for _, currentUDPName := range []string{udpName, "player-data-udp"} {
-		definition.Endpoints[1].Name = currentUDPName
-		plan, err := platformkube.Build(server, definition)
-		if err != nil {
-			t.Fatalf("build shared-port plan for UDP endpoint %q: %v", currentUDPName, err)
-		}
-		deployment, err := reconciler.reconcileDeployment(ctx, server, plan.Workload)
-		if err != nil {
-			t.Fatalf("reconcile Deployment for UDP endpoint %q: %v", currentUDPName, err)
-		}
-		service, err := reconciler.reconcileService(ctx, plan.PlayerService)
-		if err != nil {
-			t.Fatalf("reconcile Service for UDP endpoint %q: %v", currentUDPName, err)
-		}
-		if len(deployment.Spec.Template.Spec.Containers) != 1 {
-			t.Fatalf("expected one game container, got %d", len(deployment.Spec.Template.Spec.Containers))
-		}
-		containerPorts := deployment.Spec.Template.Spec.Containers[0].Ports
-		if len(containerPorts) != 2 || len(service.Spec.Ports) != 2 {
-			t.Fatalf("expected two ports on the Deployment and Service, got %v and %v", containerPorts, service.Spec.Ports)
-		}
-		for _, want := range []corev1.ContainerPort{
-			{Name: tcpName, ContainerPort: port, Protocol: corev1.ProtocolTCP},
-			{Name: currentUDPName, ContainerPort: port, Protocol: corev1.ProtocolUDP},
-		} {
-			if !slices.Contains(containerPorts, want) {
-				t.Errorf("Deployment ports %v are missing %+v", containerPorts, want)
+	for _, step := range []struct {
+		name    string
+		server  *arcadev1alpha1.GameServer
+		udpName string
+	}{
+		{name: "create TCP and UDP", server: server, udpName: udpName},
+		{name: "rename UDP", server: server, udpName: "player-data-udp"},
+		{name: "create TCP", server: transitionServer},
+		{name: "add UDP", server: transitionServer, udpName: udpName},
+		{name: "remove UDP", server: transitionServer},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			desired := definition.Clone()
+			wantPorts := []corev1.ContainerPort{{Name: tcpName, ContainerPort: port, Protocol: corev1.ProtocolTCP}}
+			if step.udpName == "" {
+				desired.Endpoints = desired.Endpoints[:1]
+			} else {
+				desired.Endpoints[1].Name = step.udpName
+				wantPorts = append(wantPorts, corev1.ContainerPort{Name: step.udpName, ContainerPort: port, Protocol: corev1.ProtocolUDP})
 			}
-			if !slices.ContainsFunc(service.Spec.Ports, func(actual corev1.ServicePort) bool {
-				return actual.Name == want.Name && actual.Port == want.ContainerPort &&
-					actual.Protocol == want.Protocol && actual.TargetPort == intstr.FromString(want.Name)
-			}) {
-				t.Errorf("Service ports %v are missing %s port %d targeting %q", service.Spec.Ports, want.Protocol, want.ContainerPort, want.Name)
+			plan, err := platformkube.Build(step.server, desired)
+			if err != nil {
+				t.Fatalf("build shared-port plan: %v", err)
 			}
-		}
+			deployment, err := reconciler.reconcileDeployment(ctx, step.server, plan.Workload)
+			if err != nil {
+				t.Fatalf("reconcile Deployment: %v", err)
+			}
+			service, err := reconciler.reconcileService(ctx, plan.PlayerService)
+			if err != nil {
+				t.Fatalf("reconcile Service: %v", err)
+			}
+			if len(deployment.Spec.Template.Spec.Containers) != 1 {
+				t.Fatalf("expected one game container, got %d", len(deployment.Spec.Template.Spec.Containers))
+			}
+			containerPorts := deployment.Spec.Template.Spec.Containers[0].Ports
+			if len(containerPorts) != len(wantPorts) || len(service.Spec.Ports) != len(wantPorts) {
+				t.Fatalf("expected %d ports on the Deployment and Service, got %v and %v", len(wantPorts), containerPorts, service.Spec.Ports)
+			}
+			for _, want := range wantPorts {
+				if !slices.Contains(containerPorts, want) {
+					t.Errorf("Deployment ports %v are missing %+v", containerPorts, want)
+				}
+				if !slices.ContainsFunc(service.Spec.Ports, func(actual corev1.ServicePort) bool {
+					return actual.Name == want.Name && actual.Port == want.ContainerPort &&
+						actual.Protocol == want.Protocol && actual.TargetPort == intstr.FromString(want.Name)
+				}) {
+					t.Errorf("Service ports %v are missing %s port %d targeting %q", service.Spec.Ports, want.Protocol, want.ContainerPort, want.Name)
+				}
+			}
+		})
 	}
 
 	for _, endpoint := range []game.Endpoint{
