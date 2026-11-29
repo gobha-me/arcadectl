@@ -163,6 +163,11 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
+			name: "receipt with an ETag for another receipt at the same generation", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: receiptJSON, wireETag: `"operation:` + otherReceipt.UID + `:1"`,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
 			name: "receipt redirect", path: "/operations/ao-" + strings.Repeat("7", 52),
 			wireStatus: http.StatusTemporaryRedirect, wireLocation: privatePath,
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
