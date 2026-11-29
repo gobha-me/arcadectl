@@ -4,6 +4,7 @@
 package privatefs
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,21 +13,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var protectionConfirmationMethods = []struct {
+	name    string
+	confirm func(*Store, string, FileIdentity, []byte) error
+}{
+	{"ordinary", func(s *Store, name string, id FileIdentity, _ []byte) error {
+		return s.ConfirmDurable(name, id)
+	}},
+	{"evidence", func(s *Store, name string, id FileIdentity, _ []byte) error {
+		return s.ConfirmEvidenceDurable(name, id)
+	}},
+	{"ordinary-comparing", (*Store).ConfirmDurableComparing},
+	{"evidence-comparing", (*Store).ConfirmEvidenceDurableComparing},
+}
+
 func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
-	type confirmFunc func(*Store, string, FileIdentity, []byte) error
-	methods := []struct {
-		name    string
-		confirm confirmFunc
-	}{
-		{"ordinary", func(s *Store, name string, id FileIdentity, _ []byte) error {
-			return s.ConfirmDurable(name, id)
-		}},
-		{"evidence", func(s *Store, name string, id FileIdentity, _ []byte) error {
-			return s.ConfirmEvidenceDurable(name, id)
-		}},
-		{"ordinary-comparing", (*Store).ConfirmDurableComparing},
-		{"evidence-comparing", (*Store).ConfirmEvidenceDurableComparing},
-	}
 	scenarios := []struct {
 		name       string
 		changeMode os.FileMode
@@ -54,7 +55,7 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 		{name: "directory-sync-failure", want: ErrDurability},
 	}
 
-	for _, method := range methods {
+	for _, method := range protectionConfirmationMethods {
 		for _, scenario := range scenarios {
 			t.Run(method.name+"/"+scenario.name, func(t *testing.T) {
 				dir := privateTemp(t)
@@ -145,5 +146,88 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestConfirmRejectsRestoredProtectionWithEqualCTime(t *testing.T) {
+	for _, method := range protectionConfirmationMethods {
+		t.Run(method.name, func(t *testing.T) {
+			dir := privateTemp(t)
+			// These checks start at the private directory descriptor.
+			// The fixture's parent directories can vary by test runner.
+			fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := &Store{fd: fd, syncFile: (*os.File).Sync, syncDir: unix.Fsync}
+			t.Cleanup(func() {
+				if err := store.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+
+			body := []byte("private fixture")
+			const control = "unchanged"
+			controlIdentity, err := store.CreateExclusive(control, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := method.confirm(store, control, controlIdentity, body); err != nil {
+				t.Fatalf("confirm unchanged protected file: %v", err)
+			}
+
+			// Observe the regression fixture before either chmod. A setup
+			// fsync here can delay both chmod calls past the opening tick.
+			const name = "record"
+			path := filepath.Join(dir, name)
+			if err := os.WriteFile(path, body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			original, opening, err := store.Read(name, int64(len(body)))
+			if err != nil || !bytes.Equal(original, body) {
+				t.Fatalf("read original protected file: bytes = %q, error = %v", original, err)
+			}
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var exposed unix.Stat_t
+			if err := unix.Stat(path, &exposed); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if exposed.Mode&0o777 != 0o644 || uint64(exposed.Dev) != opening.device || exposed.Ino != opening.inode {
+				t.Fatal("fixture did not expose the original file")
+			}
+
+			observed, restored, err := store.Read(name, int64(len(body)))
+			if err != nil {
+				t.Fatalf("read restored protected file: %v", err)
+			}
+			if restored.device != opening.device || restored.inode != opening.inode || !bytes.Equal(observed, body) {
+				t.Fatal("fixture changed the inode or contents")
+			}
+
+			expected := opening
+			if opening.changeTime == exposed.Ctim && opening.changeTime == restored.changeTime {
+				t.Log("opening, exposed and restored ctime are equal")
+			} else {
+				// Model a coarse clock by equating only ctime. Keep the
+				// opening observation for every other identity signal.
+				expected.changeTime = restored.changeTime
+				t.Log("modeled equal ctime for the original observation")
+			}
+			err = method.confirm(store, name, expected, body)
+			if err == nil {
+				t.Fatal("bug #174: confirmation accepted an identity from before the protection change")
+			}
+			if !errors.Is(err, ErrChanged) {
+				t.Fatalf("confirmation error = %v, want %v", err, ErrChanged)
+			}
+		})
 	}
 }
