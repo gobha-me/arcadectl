@@ -78,6 +78,27 @@ func TestDefinitionSharedPortRequiresDistinctNames(t *testing.T) {
 	}
 }
 
+func TestDefinitionPortNameLimitPreservesPersistentPathNames(t *testing.T) {
+	t.Parallel()
+
+	const portName = "secondary-world"
+	const longName = portName + "s"
+	definition := validDefinition()
+	definition.PersistentPaths[0].Name = longName
+	definition.Endpoints = append(definition.Endpoints, Endpoint{
+		Name: portName, Protocol: ProtocolUDP, ContainerPort: definition.Endpoints[0].ContainerPort, Scope: ScopePlayer,
+	})
+	if err := definition.Validate(); err != nil {
+		t.Fatalf("Validate() rejected a 15-character port name or a 16-character persistent path name: %v", err)
+	}
+
+	definition.Endpoints[1].Name = longName
+	err := definition.Validate()
+	if err == nil || !strings.Contains(err.Error(), strconv.Quote(longName)) {
+		t.Fatalf("Validate() error = %v, want rejection naming the 16-character endpoint %q", err, longName)
+	}
+}
+
 func TestDefinitionEndpointPortNames(t *testing.T) {
 	for _, scope := range []EndpointScope{ScopePlayer, ScopeAdmin, ScopeInternal} {
 		for _, test := range []struct {
