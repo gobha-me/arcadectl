@@ -449,6 +449,72 @@ func TestBuildRejectsInvalidIntent(t *testing.T) {
 	}
 }
 
+func TestBuildSharedPortAcrossTCPAndUDP(t *testing.T) {
+	t.Parallel()
+
+	const (
+		port    = 26900
+		tcpName = "player-game-tcp"
+		udpName = "player-game-udp"
+	)
+	definition := game.Definition{
+		ID: "dual-transport", DisplayName: "Dual transport fixture", ImageRepository: "registry.example/fixtures/dual",
+		Endpoints: []game.Endpoint{
+			{Name: udpName, Protocol: game.ProtocolUDP, ContainerPort: port, Scope: game.ScopePlayer},
+			{Name: "admin", Protocol: game.ProtocolTCP, ContainerPort: port + 1, Scope: game.ScopeAdmin},
+			{Name: tcpName, Protocol: game.ProtocolTCP, ContainerPort: port, Scope: game.ScopePlayer},
+		},
+		PersistentPaths:   []game.PersistentPath{{Name: "world", MountPath: "/srv/world"}},
+		ReadinessEndpoint: tcpName, ReadinessMode: game.ReadinessTCP,
+		SettingsSchema:       []byte(`{"type":"object","additionalProperties":false}`),
+		ConfigurationTargets: []game.ConfigurationTarget{{Name: "config", MountPath: "/srv/world/server.conf"}},
+		RenderSettings: func(json.RawMessage) (map[string][]byte, error) {
+			return map[string][]byte{"config": []byte("enabled=true\n")}, nil
+		},
+		RuntimeIdentity: game.RuntimeIdentity{UserID: 1000, GroupID: 1000, FSGroup: 1000},
+	}
+
+	server := testServer("dual", definition.ID, arcadev1alpha1.DesiredStateRunning)
+	server.Spec.Settings = structJSON(`{}`)
+	plan, err := Build(server, definition)
+	if err != nil {
+		t.Fatalf("Build() refused shared TCP/UDP port: %v", err)
+	}
+	if plan.Workload == nil || plan.PlayerService == nil || len(plan.Workload.Spec.Template.Spec.Containers) != 1 {
+		t.Fatalf("missing single-container workload or player service: %#v", plan)
+	}
+	wantContainer := []corev1.ContainerPort{
+		{Name: udpName, ContainerPort: port, Protocol: corev1.ProtocolUDP},
+		{Name: tcpName, ContainerPort: port, Protocol: corev1.ProtocolTCP},
+	}
+	container := plan.Workload.Spec.Template.Spec.Containers[0]
+	if !reflect.DeepEqual(container.Ports, wantContainer) {
+		t.Fatalf("container ports = %#v, want %#v", container.Ports, wantContainer)
+	}
+	wantService := []corev1.ServicePort{
+		{Name: udpName, Port: port, Protocol: corev1.ProtocolUDP, TargetPort: intstr.FromString(udpName)},
+		{Name: tcpName, Port: port, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromString(tcpName)},
+	}
+	if !reflect.DeepEqual(plan.PlayerService.Spec.Ports, wantService) {
+		t.Fatalf("service ports = %#v, want %#v", plan.PlayerService.Spec.Ports, wantService)
+	}
+	if container.ReadinessProbe == nil || container.ReadinessProbe.TCPSocket == nil || container.ReadinessProbe.TCPSocket.Port != intstr.FromString(tcpName) {
+		t.Fatalf("readiness = %#v, want named TCP player port %q", container.ReadinessProbe, tcpName)
+	}
+
+	t.Run("UDP endpoint cannot supply TCP readiness", func(t *testing.T) {
+		definition.ReadinessEndpoint = udpName
+		_, err := Build(server, definition)
+		var validationErr *ValidationError
+		if !errors.As(err, &validationErr) || validationErr.Category != ValidationGame {
+			t.Fatalf("Build() error = %v, want validation category %q", err, ValidationGame)
+		}
+		if !strings.Contains(err.Error(), udpName) || !strings.Contains(err.Error(), "must use TCP") {
+			t.Errorf("Build() error = %q, want a TCP readiness error for %q", err, udpName)
+		}
+	})
+}
+
 func TestBuildSharedPortWithPrivateEndpoint(t *testing.T) {
 	t.Parallel()
 
