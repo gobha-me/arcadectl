@@ -4,14 +4,17 @@
 package cli_test
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	arcade "github.com/gobha-me/arcadectl/api/v1alpha1"
 	"golang.org/x/net/html"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestUIReceiptCommandUsesRealSavedContextAndAPI(t *testing.T) {
@@ -64,13 +67,18 @@ func TestUIReceiptCommandUsesRealSavedContextAndAPI(t *testing.T) {
 
 func assertReceiptStatus(t *testing.T, body, want string) {
 	t.Helper()
+	assertReceiptField(t, body, "Status", want)
+}
+
+func assertReceiptField(t *testing.T, body, label, want string) {
+	t.Helper()
 	doc, err := html.Parse(strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var statuses []string
+	var values []string
 	for node := range doc.Descendants() {
-		if node.Type != html.ElementNode || node.Data != "dt" || node.FirstChild == nil || node.FirstChild.Data != "Status" {
+		if node.Type != html.ElementNode || node.Data != "dt" || node.FirstChild == nil || node.FirstChild.Data != label {
 			continue
 		}
 		value := node.NextSibling
@@ -78,10 +86,132 @@ func assertReceiptStatus(t *testing.T, body, want string) {
 			value = value.NextSibling
 		}
 		if value != nil && value.Data == "dd" && value.FirstChild != nil {
-			statuses = append(statuses, strings.TrimSpace(value.FirstChild.Data))
+			values = append(values, strings.TrimSpace(value.FirstChild.Data))
 		}
 	}
-	if !slices.Equal(statuses, []string{want}) {
-		t.Errorf("receipt status fields = %q, want exactly one %q", statuses, want)
+	if !slices.Equal(values, []string{want}) {
+		t.Errorf("receipt %q fields = %q, want exactly one %q", label, values, want)
 	}
+}
+
+func TestUIReceiptNavigationFollowsRowsAndRefreshesExactReceipt(t *testing.T) {
+	fixture := newUIFixture(t)
+	olderID := "ao-" + strings.Repeat("a", 52)
+	newerID := "ao-" + strings.Repeat("z", 51) + "q"
+	olderStart := metav1.NewTime(time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC))
+	newerStart := metav1.NewTime(olderStart.Add(time.Minute))
+	for _, receipt := range []*arcade.ArcadeOperation{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: olderID, Namespace: integrationNamespace, UID: "fixture-older-receipt-uid", Generation: 1},
+			Spec:       arcade.ArcadeOperationSpec{Version: "v1", Action: arcade.OperationServerStop},
+			Status: arcade.ArcadeOperationStatus{
+				Phase: arcade.OperationPhaseFailed, ObservedGeneration: 1, StartedAt: &olderStart, CompletedAt: &newerStart,
+				Failure: &arcade.OperationFailure{Code: "verification_failed", Message: integrationRawCanary},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: newerID, Namespace: integrationNamespace, UID: "fixture-newer-receipt-uid", Generation: 1},
+			Spec:       arcade.ArcadeOperationSpec{Version: "v1", Action: arcade.OperationServerStart},
+			Status:     arcade.ArcadeOperationStatus{Phase: arcade.OperationPhaseRunning, ObservedGeneration: 1, StartedAt: &newerStart},
+		},
+	} {
+		if err := fixture.store.Client.Create(context.Background(), receipt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	origin := strings.TrimSuffix(fixture.start(t, false), "/")
+	before := len(fixture.snapshot())
+	readPage := func(path string) string {
+		t.Helper()
+		status, headers, body := uiRequest(t, http.MethodGet, origin+path, "")
+		if status != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, status)
+		}
+		assertUIHeaders(t, headers)
+		output := body + fmt.Sprint(headers)
+		fixture.assertSafe(t, output)
+		if strings.Contains(output, "fixture-older-receipt-uid") || strings.Contains(output, "fixture-newer-receipt-uid") {
+			t.Error("UI exposed a receipt UID or its upstream ETag")
+		}
+		return body
+	}
+	servers := readPage("/")
+	navigation := []receiptPageLink{
+		{label: "Servers", path: "/"}, {label: "Operations", path: "/operations"},
+	}
+	operations := readPage(assertReceiptPageLinks(t, servers, "nav", navigation)[1].path)
+	wantRows := []receiptPageLink{
+		{label: newerID, path: "/operations/" + newerID},
+		{label: olderID, path: "/operations/" + olderID},
+	}
+	rows := assertReceiptPageLinks(t, operations, "tbody", wantRows)
+	newer := readPage(rows[0].path)
+	assertReceiptField(t, newer, "Operation ID", newerID)
+	assertReceiptStatus(t, newer, "Running")
+	older := readPage(rows[1].path)
+	assertReceiptField(t, older, "Operation ID", olderID)
+	assertReceiptStatus(t, older, "Failed")
+	assertReceiptField(t, older, "Failure", "verification_failed; not retryable; Inspect this exact receipt and native child before another intent.")
+
+	fixture.publish(t, newerID, arcade.OperationPhaseCancelled, 1)
+	refresh := assertReceiptPageLinks(t, newer, "main", []receiptPageLink{{label: "Refresh receipt", path: wantRows[0].path}})
+	refreshed := readPage(refresh[0].path)
+	assertReceiptField(t, refreshed, "Operation ID", newerID)
+	assertReceiptStatus(t, refreshed, "Cancelled")
+	returned := readPage(assertReceiptPageLinks(t, refreshed, "nav", navigation)[1].path)
+	assertReceiptPageLinks(t, returned, "tbody", wantRows)
+
+	wantRequests := []string{
+		"GET /v1/servers", "GET /v1/operations", "GET /v1/operations/" + newerID,
+		"GET /v1/operations/" + olderID, "GET /v1/operations/" + newerID, "GET /v1/operations",
+	}
+	if got := fixture.snapshot()[before:]; !slices.Equal(got, wantRequests) || fixture.mutationCount() != 0 {
+		t.Fatalf("navigation made %v upstream requests, want %v and no mutations", got, wantRequests)
+	}
+}
+
+type receiptPageLink struct {
+	label string
+	path  string
+}
+
+func assertReceiptPageLinks(t *testing.T, body, container string, want []receiptPageLink) []receiptPageLink {
+	t.Helper()
+	doc, err := html.Parse(strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var links []receiptPageLink
+	for section := range doc.Descendants() {
+		if section.Type != html.ElementNode || section.Data != container {
+			continue
+		}
+		for node := range section.Descendants() {
+			if node.Type != html.ElementNode || node.Data != "a" {
+				continue
+			}
+			var link receiptPageLink
+			for _, attr := range node.Attr {
+				if attr.Key == "href" {
+					link.path = attr.Val
+				}
+				if attr.Key == "tabindex" && attr.Val == "-1" {
+					t.Error("navigation link is excluded from keyboard tab order")
+				}
+			}
+			var label strings.Builder
+			for text := range node.Descendants() {
+				if text.Type == html.TextNode {
+					label.WriteString(text.Data)
+				}
+			}
+			link.label = strings.TrimSpace(label.String())
+			links = append(links, link)
+		}
+	}
+	if !slices.Equal(links, want) {
+		t.Fatalf("links in <%s> = %v, want %v", container, links, want)
+	}
+	return links
 }

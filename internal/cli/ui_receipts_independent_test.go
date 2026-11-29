@@ -33,13 +33,14 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := []struct {
-		name       string
-		path       string
-		wireStatus int
-		wireBody   string
-		wireETag   string
-		wantStatus int
-		wantCode   string
+		name         string
+		path         string
+		wireStatus   int
+		wireBody     string
+		wireETag     string
+		wireLocation string
+		wantStatus   int
+		wantCode     string
 	}{
 		{
 			name: "missing receipt", path: "/operations/ao-" + strings.Repeat("2", 52),
@@ -65,6 +66,11 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		{
 			name: "malformed successful response", path: "/operations/ao-" + strings.Repeat("7", 52),
 			wireStatus: http.StatusOK, wireBody: `{"raw":"` + privatePath + `"`,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt redirect", path: "/operations/ao-" + strings.Repeat("7", 52),
+			wireStatus: http.StatusTemporaryRedirect, wireLocation: privatePath,
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
@@ -110,6 +116,9 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 				if test.wireETag != "" {
 					w.Header().Set("ETag", test.wireETag)
 				}
+				if test.wireLocation != "" {
+					w.Header().Set("Location", test.wireLocation)
+				}
 				w.WriteHeader(test.wireStatus)
 				_, _ = fmt.Fprint(w, test.wireBody)
 				return
@@ -151,6 +160,9 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 					t.Errorf("%s made %d upstream requests, want one GET for the exact path", method, len(calls))
 				}
 				assertUIHeaders(t, headers)
+				if test.wireLocation != "" && len(headers.Values("Location")) != 0 {
+					t.Error("UI forwarded an upstream redirect header")
+				}
 				output := body + fmt.Sprint(headers)
 				fixture.assertSafe(t, output)
 				for _, canary := range []string{privatePath, privateHeader, otherID, privateUID, fixture.credentialFile, fixture.caFile} {
