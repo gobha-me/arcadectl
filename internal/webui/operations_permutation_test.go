@@ -66,6 +66,38 @@ func TestOperationListChronologicalOrderAcrossEveryPermutation(t *testing.T) {
 	}
 }
 
+func TestOperationListSortsByStartAcrossMidnight(t *testing.T) {
+	t.Parallel()
+	list := adminv1.OperationList{Items: []adminv1.Operation{
+		{
+			OperationID: "finished-last",
+			StartedAt:   "2026-11-23T23:58:00Z",
+			CompletedAt: "2026-11-24T00:03:00Z",
+		},
+		{
+			OperationID: "started-after-midnight-utc",
+			StartedAt:   "2026-11-23T19:01:00-05:00",
+		},
+		{
+			OperationID: "started-before-midnight-utc",
+			StartedAt:   "2026-11-24T00:59:00+01:00",
+			CompletedAt: "2026-11-24T00:02:00Z",
+		},
+	}}
+	var output bytes.Buffer
+	if err := webui.RenderOperationList(&output, list); err != nil {
+		t.Fatal(err)
+	}
+	document, err := html.Parse(bytes.NewReader(output.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"started-after-midnight-utc", "started-before-midnight-utc", "finished-last"}
+	if got := permutationOperationIDs(document); !reflect.DeepEqual(got, want) {
+		t.Fatalf("row IDs in descending start time = %q, want %q", got, want)
+	}
+}
+
 func TestOperationListOrdersAndDisplaysUndatedReceipts(t *testing.T) {
 	t.Parallel()
 	const zeroInstant = "0001-01-01T00:00:00Z"
@@ -403,6 +435,46 @@ func TestOperationListReportsWriterFailureDuringRow(t *testing.T) {
 	}
 	if !bytes.Equal(retry.Bytes(), complete.Bytes()) {
 		t.Fatal("render retry after writer failure returned different HTML")
+	}
+}
+
+func TestOperationListPreservesCallerReceipts(t *testing.T) {
+	t.Parallel()
+	fixture := func() adminv1.OperationList {
+		return adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{
+			{
+				OperationID: "failed-backup",
+				StartedAt:   "2026-11-23T07:00:00-05:00",
+				Failure: &adminv1.Failure{
+					Code: "backup_unavailable", Retryable: true,
+					Message: "Backup target rejected the request.", SuggestedAction: "Check the backup target.",
+				},
+			},
+			{
+				OperationID: "destroy-preview",
+				StartedAt:   "2026-11-23T12:01:00Z",
+				DestroyPreview: &adminv1.DestroyPreview{
+					Challenge: "fixture-challenge",
+					Target: adminv1.DestroyTarget{
+						Claims: []adminv1.RetainedClaim{{Path: "fixture-world"}},
+					},
+				},
+			},
+		}}
+	}
+	list, original := fixture(), fixture()
+	wantErr := errors.New("writer unavailable before output")
+	if err := webui.RenderOperationList(operationListFailingWriter{err: wantErr}, list); !errors.Is(err, wantErr) {
+		t.Fatalf("render error = %v, want %v", err, wantErr)
+	}
+	if !reflect.DeepEqual(list, original) {
+		t.Fatal("failed render changed the caller's operation receipts")
+	}
+	if err := webui.RenderOperationList(&bytes.Buffer{}, list); err != nil {
+		t.Fatalf("retry render: %v", err)
+	}
+	if !reflect.DeepEqual(list, original) {
+		t.Fatal("successful render changed the caller's operation receipts")
 	}
 }
 
