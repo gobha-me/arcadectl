@@ -54,6 +54,12 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		return encode(adminv1.Error{Version: "v1", Code: "not_found", OperationID: id, SuggestedAction: privatePath})
 	}
 	receiptJSON := encode(receipt)
+	const privateSettings = "receipt-private-settings-canary"
+	receiptWithSettings := strings.TrimSuffix(receiptJSON, "}") + `,"settings":{"name":"` + privateSettings + `"}}`
+	futureReceipt := receipt
+	futureReceipt.Phase = "Succeeded"
+	futureReceipt.ObservedGeneration = receipt.Generation + 1
+	futureReceipt.CompletedAt = "2026-11-23T12:00:01Z"
 	// Trailing JSON whitespace changes the wire size without changing the receipt.
 	receiptAtLimit := receiptJSON + strings.Repeat(" ", receiptBodyLimit-len(receiptJSON))
 	listItems := []adminv1.Operation{receipt}
@@ -79,7 +85,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	badList := encode(adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{receipt, otherReceipt}})
 	badPollReceipt := receipt
 	badPollReceipt.PollURL = "/v1/operations/" + otherReceipt.OperationID
-	canaries := []string{privatePath, privateHeader, privateUID, privateListUIDPrefix, otherReceipt.UID, receipt.PollURL, badPollReceipt.PollURL}
+	canaries := []string{privatePath, privateHeader, privateUID, privateListUIDPrefix, privateSettings, otherReceipt.UID, receipt.PollURL, badPollReceipt.PollURL}
 	cases := []struct {
 		name         string
 		path         string
@@ -135,6 +141,26 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			name: "receipt one byte over the response limit", path: matchingPath,
 			wireStatus: http.StatusOK, wireBody: receiptAtLimit + " ", wireETag: receiptETag,
 			wantStatus: http.StatusBadGateway, wantCode: "response_too_large",
+		},
+		{
+			name: "receipt with an unexpected settings field", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: receiptWithSettings, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "successful receipt with a future observed generation", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: encode(futureReceipt), wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt without an ETag", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: receiptJSON,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt with an ETag for a different generation", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: receiptJSON, wireETag: `"operation:` + privateUID + `:2"`,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
 			name: "receipt redirect", path: "/operations/ao-" + strings.Repeat("7", 52),

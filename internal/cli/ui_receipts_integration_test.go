@@ -150,7 +150,10 @@ func TestUIReceiptRefreshWaitsForCompletionEvidence(t *testing.T) {
 	completed := metav1.NewTime(started.Add(time.Second))
 	receipt := &arcade.ArcadeOperation{
 		ObjectMeta: metav1.ObjectMeta{Name: id, Namespace: integrationNamespace, UID: "fixture-completion-receipt-uid", Generation: 1},
-		Spec:       arcade.ArcadeOperationSpec{Version: "v1", Action: arcade.OperationServerStop},
+		Spec: arcade.ArcadeOperationSpec{
+			Version: "v1", Action: arcade.OperationServerStart,
+			Request: arcade.OperationRequest{ServerName: "factory"},
+		},
 		Status: arcade.ArcadeOperationStatus{
 			Phase: arcade.OperationPhaseSucceeded, ObservedGeneration: 1, StartedAt: &started,
 		},
@@ -189,6 +192,31 @@ func TestUIReceiptRefreshWaitsForCompletionEvidence(t *testing.T) {
 	assertReceiptField(t, updated, "Completed", completed.Format(time.RFC3339))
 	assertReceiptStatus(t, updated, "Completed successfully")
 
+	navigation := assertReceiptPageLinks(t, updated, "nav", []receiptPageLink{
+		{label: "Servers", path: "/"}, {label: "Operations", path: "/operations"},
+	})
+	serverPage := read(navigation[0].path)
+	assertReceiptCanariesAbsent(t, fixture, serverPage, []string{"server-uid", "CLI world"})
+	doc, err := html.Parse(strings.NewReader(serverPage))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cells []string
+	for node := range doc.Descendants() {
+		if node.Type == html.ElementNode && node.Data == "td" {
+			var value strings.Builder
+			for text := range node.Descendants() {
+				if text.Type == html.TextNode {
+					value.WriteString(text.Data)
+				}
+			}
+			cells = append(cells, strings.TrimSpace(value.String()))
+		}
+	}
+	if len(cells) != 6 || cells[0] != "factory" || cells[2] != "Stopped" || cells[4] != "Ready: Unknown" {
+		t.Error("Servers did not show the factory server's independent stopped state and unknown readiness")
+	}
+
 	// A successful observation cannot be carried forward to a new generation.
 	receipt.Generation++
 	if err := fixture.store.Client.Update(context.Background(), receipt); err != nil {
@@ -201,7 +229,7 @@ func TestUIReceiptRefreshWaitsForCompletionEvidence(t *testing.T) {
 	assertReceiptField(t, stale, "Currentness", "Stale or unavailable")
 	assertReceiptStatus(t, stale, "Completion unconfirmed")
 
-	want := []string{"GET /v1/operations", "GET /v1" + path, "GET /v1" + path, "GET /v1" + path}
+	want := []string{"GET /v1/operations", "GET /v1" + path, "GET /v1" + path, "GET /v1/servers", "GET /v1" + path}
 	if got := fixture.snapshot()[before:]; !slices.Equal(got, want) || fixture.mutationCount() != 0 {
 		t.Fatalf("receipt refresh made %v upstream calls, want %v and no mutations", got, want)
 	}
