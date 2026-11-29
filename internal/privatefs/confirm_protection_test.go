@@ -291,8 +291,20 @@ func observeRestoredProtection(t *testing.T, store *Store, path string, body []b
 
 func checkRestoredProtectionConfirmation(t *testing.T, confirm func(*Store, string, FileIdentity, []byte) error, store *Store, name string, body []byte, opening, restored FileIdentity) {
 	t.Helper()
-	if err := confirm(store, name, opening, body); !errors.Is(err, ErrChanged) {
-		t.Errorf("bug #174: confirmation of pre-change identity = %v, want %v", err, ErrChanged)
+	syncFile, syncDir := store.syncFile, store.syncDir
+	var syncAttempts int
+	store.syncFile = func(file *os.File) error {
+		syncAttempts++
+		return syncFile(file)
+	}
+	store.syncDir = func(fd int) error {
+		syncAttempts++
+		return syncDir(fd)
+	}
+	err := confirm(store, name, opening, body)
+	store.syncFile, store.syncDir = syncFile, syncDir
+	if !errors.Is(err, ErrChanged) || syncAttempts != 0 {
+		t.Errorf("bug #174: confirmation of pre-change identity = %v with %d sync attempts, want %v before syncing", err, syncAttempts, ErrChanged)
 	}
 	if err := confirm(store, name, restored, body); err != nil {
 		t.Errorf("confirm fresh identity of restored file: %v", err)

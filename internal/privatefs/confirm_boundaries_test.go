@@ -138,12 +138,7 @@ func TestConfirmRequiresFreshObservationAfterProtectionRepair(t *testing.T) {
 			// Model equal ctime while preserving the other opening identity fields.
 			equalCTimeOpening := opening
 			equalCTimeOpening.changeTime = fresh.changeTime
-			if err := method.confirm(store, name, equalCTimeOpening, observed); !errors.Is(err, ErrChanged) {
-				t.Errorf("confirm opening identity after repair with equal ctime = %v, want %v", err, ErrChanged)
-			}
-			if err := method.confirm(store, name, fresh, observed); err != nil {
-				t.Fatalf("confirm fresh observation after repair: %v", err)
-			}
+			checkRestoredProtectionConfirmation(t, method.confirm, store, name, observed, equalCTimeOpening, fresh)
 		})
 	}
 }
