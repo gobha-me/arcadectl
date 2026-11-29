@@ -240,6 +240,21 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
+			name: "list with no items field", path: "/operations",
+			wireStatus: http.StatusOK, wireBody: `{"version":"v1"}`,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with null items", path: "/operations",
+			wireStatus: http.StatusOK, wireBody: `{"version":"v1","items":null}`,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with an empty items array", path: "/operations",
+			wireStatus: http.StatusOK, wireBody: `{"version":"v1","items":[]}`,
+			wantStatus: http.StatusOK,
+		},
+		{
 			name: "list service error", path: "/operations",
 			wireStatus: http.StatusInternalServerError,
 			wireBody:   fmt.Sprintf(`{"version":"v1","code":"internal","suggestedAction":%q}`, privatePath),
@@ -388,15 +403,26 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 				output := body + fmt.Sprint(headers)
 				assertReceiptCanariesAbsent(t, fixture, output, canaries)
 				if strings.Contains(output, otherID) || strings.Contains(output, otherReceipt.OperationID) || strings.Contains(output, listItems[1].OperationID) {
-					t.Error("UI error included a receipt from the invalid response")
+					t.Error("UI included a receipt from another response")
 				}
 				if method == http.MethodHead {
 					if body != "" {
-						t.Error("HEAD error returned a response body")
+						t.Error("HEAD returned a response body")
 					}
 					continue
 				}
-				assertReceiptErrorRecovery(t, body, test.wantCode)
+				if test.wantStatus == http.StatusOK {
+					assertReceiptPageLinks(t, body, "main", []receiptPageLink{{label: "Refresh operations", path: "/operations"}})
+					assertReceiptPageLinks(t, body, "tbody", nil)
+					if !strings.Contains(body, "No operations yet.") {
+						t.Error("empty operations list did not show the empty state")
+					}
+				} else {
+					assertReceiptErrorRecovery(t, body, test.wantCode)
+					if strings.Contains(body, "No operations yet.") {
+						t.Error("invalid response was presented as an empty operations list")
+					}
+				}
 			}
 		})
 	}

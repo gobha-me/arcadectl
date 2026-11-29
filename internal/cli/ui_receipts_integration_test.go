@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -146,16 +147,18 @@ func assertReceiptField(t *testing.T, body, label, want string) {
 func TestUIReceiptRefreshWaitsForCompletionEvidence(t *testing.T) {
 	fixture := newUIFixture(t)
 	id := "ao-" + strings.Repeat("q", 52)
+	// The final increment must remain distinguishable after JSON decoding.
+	const generation = math.MaxInt64 - 1
 	started := metav1.NewTime(time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC))
 	completed := metav1.NewTime(started.Add(time.Second))
 	receipt := &arcade.ArcadeOperation{
-		ObjectMeta: metav1.ObjectMeta{Name: id, Namespace: integrationNamespace, UID: "fixture-completion-receipt-uid", Generation: 1},
+		ObjectMeta: metav1.ObjectMeta{Name: id, Namespace: integrationNamespace, UID: "fixture-completion-receipt-uid", Generation: generation},
 		Spec: arcade.ArcadeOperationSpec{
 			Version: "v1", Action: arcade.OperationServerStart,
 			Request: arcade.OperationRequest{ServerName: "factory"},
 		},
 		Status: arcade.ArcadeOperationStatus{
-			Phase: arcade.OperationPhaseSucceeded, ObservedGeneration: 1, StartedAt: &started,
+			Phase: arcade.OperationPhaseSucceeded, ObservedGeneration: generation, StartedAt: &started,
 		},
 	}
 	if err := fixture.store.Client.Create(context.Background(), receipt); err != nil {
