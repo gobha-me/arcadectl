@@ -84,11 +84,16 @@ func (fixture *uiFixture) snapshot() []string {
 
 func (fixture *uiFixture) start(t *testing.T, jsonOutput bool) string {
 	t.Helper()
+	return fixture.startWithTimeout(t, jsonOutput, 5*time.Second)
+}
+
+func (fixture *uiFixture) startWithTimeout(t *testing.T, jsonOutput bool, timeout time.Duration) string {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	out := &uiOutput{ready: make(chan string, 2)}
 	var stderr bytes.Buffer
 	done := make(chan int, 1)
-	args := []string{"--context", "ui-fixture", "--timeout", "5s", "ui"}
+	args := []string{"--context", "ui-fixture", "--timeout", timeout.String(), "ui"}
 	if jsonOutput {
 		args = append([]string{"--output", "json"}, args...)
 	}

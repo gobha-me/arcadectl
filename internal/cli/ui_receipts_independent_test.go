@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
 	"golang.org/x/net/html"
@@ -23,6 +24,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	const privateUID = "private-receipt-uid"
 	const safeGuidance = "verification_failed; retryable; Continue polling this exact receipt; do not submit a replacement key."
 	const receiptETag = `"operation:` + privateUID + `:1"`
+	const receiptBodyLimit = 64 * 1024
 	missingID := "ao-" + strings.Repeat("2", 52)
 	missingPath := "/operations/" + missingID
 	otherID := "ao-" + strings.Repeat("z", 52)
@@ -48,6 +50,8 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		return encode(adminv1.Error{Version: "v1", Code: "not_found", OperationID: id, SuggestedAction: privatePath})
 	}
 	receiptJSON := encode(receipt)
+	// Trailing JSON whitespace changes the wire size without changing the receipt.
+	receiptAtLimit := receiptJSON + strings.Repeat(" ", receiptBodyLimit-len(receiptJSON))
 	validList := encode(adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{receipt}})
 	otherReceipt := receipt
 	otherReceipt.OperationID = "ao-" + strings.Repeat("q", 52)
@@ -102,6 +106,11 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			name: "malformed successful response", path: "/operations/ao-" + strings.Repeat("7", 52),
 			wireStatus: http.StatusOK, wireBody: `{"raw":"` + privatePath + `"`,
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt one byte over the response limit", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: receiptAtLimit + " ", wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "response_too_large",
 		},
 		{
 			name: "receipt redirect", path: "/operations/ao-" + strings.Repeat("7", 52),
@@ -172,7 +181,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1" + matchingPath:
 			w.Header().Set("ETag", receiptETag)
-			_, _ = fmt.Fprint(w, receiptJSON)
+			_, _ = fmt.Fprint(w, receiptAtLimit)
 			return
 		case "/v1/operations":
 			_, _ = fmt.Fprint(w, validList)
@@ -245,6 +254,84 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 				assertReceiptErrorRecovery(t, body, test.wantCode)
 			}
 		})
+	}
+}
+
+func TestUIReceiptCanRefreshAfterUpstreamDeadline(t *testing.T) {
+	const privateUID = "fixture-timeout-receipt-uid"
+	id := "ao-" + strings.Repeat("f", 52)
+	localPath := "/operations/" + id
+	upstreamPath := "/v1" + localPath
+	receipt := adminv1.Operation{
+		Version: "v1", OperationID: id, UID: privateUID, Generation: 1,
+		ObservedGeneration: 1, Action: "server.stop", Phase: "Running", PollURL: upstreamPath,
+	}
+	fixture := &uiFixture{integrationFixture: newIntegrationFixture(t)}
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	detailReads := 0 // Protected by fixture.mu with the request log.
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fixture.mu.Lock()
+		fixture.requests = append(fixture.requests, r.Method+" "+r.RequestURI)
+		if r.URL.Path == upstreamPath {
+			detailReads++
+		}
+		read := detailReads
+		fixture.mu.Unlock()
+
+		switch r.URL.Path {
+		case "/v1/auth/self":
+			fixture.server.Config.Handler.ServeHTTP(w, r)
+		case upstreamPath:
+			if read == 1 {
+				select {
+				case <-r.Context().Done():
+					close(canceled)
+				case <-release:
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"operation:`+privateUID+`:1"`)
+			_ = json.NewEncoder(w).Encode(receipt)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	t.Cleanup(func() { close(release) })
+	code, _, stderr := fixture.run(t, "login", "ui-fixture", "--api", upstream.URL, "--ca-file", fixture.caFile, "--credential-file", fixture.credentialFile)
+	if code != 0 || stderr != "" {
+		t.Fatal("receipt deadline fixture login failed")
+	}
+	origin := strings.TrimSuffix(fixture.startWithTimeout(t, false, 2*time.Second), "/")
+	before := len(fixture.snapshot())
+	readReceipt := func(wantStatus int) string {
+		t.Helper()
+		status, headers, body := uiRequest(t, http.MethodGet, origin+localPath, "")
+		if status != wantStatus {
+			t.Fatalf("receipt GET returned %d, want %d", status, wantStatus)
+		}
+		assertUIHeaders(t, headers)
+		assertReceiptCanariesAbsent(t, fixture, body+fmt.Sprint(headers), []string{upstream.URL, privateUID})
+		return body
+	}
+	assertReceiptErrorRecovery(t, readReceipt(http.StatusBadGateway), "request_timeout")
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream request was not canceled after the UI deadline")
+	}
+	wantGET := "GET " + upstreamPath
+	if got := fixture.snapshot()[before:]; !slices.Equal(got, []string{wantGET}) {
+		t.Fatalf("timed-out receipt made upstream requests %q, want one exact GET", got)
+	}
+
+	refreshed := readReceipt(http.StatusOK)
+	assertReceiptField(t, refreshed, "Operation ID", id)
+	assertReceiptStatus(t, refreshed, "Running")
+	if got := fixture.snapshot()[before:]; !slices.Equal(got, []string{wantGET, wantGET}) {
+		t.Fatalf("receipt refresh made upstream requests %q, want two exact GETs in total", got)
 	}
 }
 

@@ -188,7 +188,19 @@ func TestUIReceiptRefreshWaitsForCompletionEvidence(t *testing.T) {
 	assertReceiptField(t, updated, "Completed", completed.Format(time.RFC3339))
 	assertReceiptStatus(t, updated, "Completed successfully")
 
-	want := []string{"GET /v1/operations", "GET /v1" + path, "GET /v1" + path}
+	// A successful observation cannot be carried forward to a new generation.
+	receipt.Generation++
+	if err := fixture.store.Client.Update(context.Background(), receipt); err != nil {
+		t.Fatal(err)
+	}
+	refresh = assertReceiptPageLinks(t, updated, "main", []receiptPageLink{{label: "Refresh receipt", path: path}})
+	stale := read(refresh[0].path)
+	assertReceiptField(t, stale, "Reported phase", "Succeeded")
+	assertReceiptField(t, stale, "Completed", completed.Format(time.RFC3339))
+	assertReceiptField(t, stale, "Currentness", "Stale or unavailable")
+	assertReceiptStatus(t, stale, "Completion unconfirmed")
+
+	want := []string{"GET /v1/operations", "GET /v1" + path, "GET /v1" + path, "GET /v1" + path}
 	if got := fixture.snapshot()[before:]; !slices.Equal(got, want) || fixture.mutationCount() != 0 {
 		t.Fatalf("receipt refresh made %v upstream calls, want %v and no mutations", got, want)
 	}
