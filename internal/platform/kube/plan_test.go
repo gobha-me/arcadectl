@@ -468,23 +468,30 @@ func TestBuildRejectsInvalidEndpointDefinitions(t *testing.T) {
 			},
 		},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			definition := synthetic.Definition()
-			definition.Endpoints = append(definition.Endpoints, test.endpoint)
-			server := testServer("echo", definition.ID, arcadev1alpha1.DesiredStateRunning)
-			server.Spec.Settings = structJSON(`{}`)
-			plan, err := Build(server, definition)
-			var validationErr *ValidationError
-			if !errors.As(err, &validationErr) || validationErr.Category != ValidationGame {
-				t.Fatalf("Build() error = %v, want validation category %q", err, ValidationGame)
-			}
-			if !strings.Contains(err.Error(), test.endpoint.Name) {
-				t.Errorf("Build() error = %q, want offending endpoint %q", err, test.endpoint.Name)
-			}
-			if !reflect.DeepEqual(plan, Plan{}) {
-				t.Errorf("Build() plan = %#v, want an empty plan for an invalid definition", plan)
-			}
-		})
+		for _, desiredState := range []arcadev1alpha1.DesiredState{arcadev1alpha1.DesiredStateRunning, arcadev1alpha1.DesiredStateStopped} {
+			t.Run(string(desiredState)+"/"+test.name, func(t *testing.T) {
+				definition := synthetic.Definition()
+				definition.Endpoints = append(definition.Endpoints, test.endpoint)
+				renderSettings := definition.RenderSettings
+				definition.RenderSettings = func(settings json.RawMessage) (map[string][]byte, error) {
+					t.Error("Build() rendered settings for an invalid endpoint definition")
+					return renderSettings(settings)
+				}
+				server := testServer("echo", definition.ID, desiredState)
+				server.Spec.Settings = structJSON(`{}`)
+				plan, err := Build(server, definition)
+				var validationErr *ValidationError
+				if !errors.As(err, &validationErr) || validationErr.Category != ValidationGame {
+					t.Fatalf("Build() error = %v, want validation category %q", err, ValidationGame)
+				}
+				if !strings.Contains(err.Error(), test.endpoint.Name) {
+					t.Errorf("Build() error = %q, want offending endpoint %q", err, test.endpoint.Name)
+				}
+				if !reflect.DeepEqual(plan, Plan{}) {
+					t.Errorf("Build() plan = %#v, want an empty plan for an invalid definition", plan)
+				}
+			})
+		}
 	}
 }
 

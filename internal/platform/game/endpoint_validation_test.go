@@ -43,13 +43,48 @@ func TestDefinitionAllowsSamePortAcrossProtocols(t *testing.T) {
 	}
 }
 
+func TestDefinitionRejectsDuplicatePortWithinPrivateScope(t *testing.T) {
+	t.Parallel()
+
+	for _, scope := range []EndpointScope{ScopeAdmin, ScopeInternal} {
+		t.Run(string(scope), func(t *testing.T) {
+			definition := validDefinition()
+			first := Endpoint{Name: "private-first", Protocol: ProtocolTCP, ContainerPort: 8081, Scope: scope}
+			last := Endpoint{Name: "private-last", Protocol: ProtocolUDP, ContainerPort: 8081, Scope: scope}
+			definition.Endpoints = []Endpoint{first, definition.Endpoints[0], last}
+			if err := definition.Validate(); err != nil {
+				t.Fatalf("Validate() rejected distinct protocols on a shared %s port: %v", scope, err)
+			}
+
+			definition.Endpoints[2].Protocol = first.Protocol
+			err := definition.Validate()
+			if err == nil || !strings.Contains(err.Error(), strconv.Quote(last.Name)) {
+				t.Fatalf("Validate() error = %v, want duplicate %s port on %q", err, scope, last.Name)
+			}
+		})
+	}
+}
+
+func TestDefinitionSharedPortRequiresDistinctNames(t *testing.T) {
+	t.Parallel()
+
+	definition := validDefinition()
+	udp := definition.Endpoints[0]
+	udp.Protocol = ProtocolUDP
+	definition.Endpoints = append(definition.Endpoints, udp)
+	err := definition.Validate()
+	if err == nil || !strings.Contains(err.Error(), strconv.Quote(udp.Name)) || !strings.Contains(err.Error(), "duplicat") {
+		t.Fatalf("Validate() error = %v, want duplicate name %q across TCP and UDP", err, udp.Name)
+	}
+}
+
 func TestDefinitionEndpointPortNames(t *testing.T) {
 	for _, scope := range []EndpointScope{ScopePlayer, ScopeAdmin, ScopeInternal} {
 		for _, test := range []struct {
 			name  string
 			valid bool
 		}{
-			{"a", true}, {strings.Repeat("a", 15), true}, {"game-tcp", true},
+			{"a", true}, {strings.Repeat("a", 15), true}, {"a123456-7890123", true}, {"game-tcp", true},
 			{strings.Repeat("a", 16), false}, {strings.Repeat("a", 63), false},
 			{"123", false}, {"game--tcp", false}, {"-game", false}, {"game-", false},
 			{"Game", false}, {"game_tcp", false}, {"", false},
