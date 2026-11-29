@@ -39,6 +39,37 @@ func TestConfirmRejectsDigestMismatchWithMatchingCTime(t *testing.T) {
 	}
 }
 
+func TestConfirmRejectsReplacedInodeWithMatchingCTime(t *testing.T) {
+	for _, method := range protectionConfirmationMethods {
+		t.Run(method.name, func(t *testing.T) {
+			store, _ := openProtectionFixture(t)
+			const name = "record"
+			body := []byte("unchanged fixture bytes")
+			opening, err := store.CreateExclusive(name, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fresh, err := store.AtomicWrite(name, body, &opening)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fresh.inode == opening.inode {
+				t.Fatal("replacement fixture reused the opening inode")
+			}
+
+			// Keep all fields from the fresh identity except the inode.
+			staleInode := fresh
+			staleInode.inode = opening.inode
+			if err := method.confirm(store, name, staleInode, body); !errors.Is(err, ErrChanged) {
+				t.Errorf("confirm with opening inode and fresh ctime = %v, want %v", err, ErrChanged)
+			}
+			if err := method.confirm(store, name, fresh, body); err != nil {
+				t.Fatalf("confirm replacement's fresh identity: %v", err)
+			}
+		})
+	}
+}
+
 func TestConfirmRequiresFreshObservationAfterProtectionRepair(t *testing.T) {
 	for _, method := range protectionConfirmationMethods {
 		t.Run(method.name, func(t *testing.T) {
@@ -172,7 +203,7 @@ func TestConfirmRetryAfterSyncFailure(t *testing.T) {
 	}
 }
 
-func TestConfirmRetryRejectsFileThatLostProtection(t *testing.T) {
+func TestConfirmRetryRejectsStaleProtection(t *testing.T) {
 	for _, method := range protectionConfirmationMethods {
 		t.Run(method.name, func(t *testing.T) {
 			store, dir := openProtectionFixture(t)
@@ -192,19 +223,42 @@ func TestConfirmRetryRejectsFileThatLostProtection(t *testing.T) {
 					err, directorySyncAttempted, ErrDurability)
 			}
 
-			if err := os.Chmod(filepath.Join(dir, name), 0o400); err != nil {
+			path := filepath.Join(dir, name)
+			if err := os.Chmod(path, 0o400); err != nil {
 				t.Fatal(err)
 			}
-			store.syncFile = func(*os.File) error {
-				t.Error("file sync attempted on retry with unsafe permissions")
-				return unix.EIO
+			var syncs []string
+			store.syncFile = func(file *os.File) error {
+				syncs = append(syncs, "file")
+				return file.Sync()
 			}
-			store.syncDir = func(int) error {
-				t.Error("directory sync attempted on retry with unsafe permissions")
-				return unix.EIO
+			store.syncDir = func(fd int) error {
+				syncs = append(syncs, "directory")
+				return unix.Fsync(fd)
 			}
-			if err := method.confirm(store, name, id, body); !errors.Is(err, ErrUnsafe) {
-				t.Fatalf("retry after file protection changed = %v, want %v", err, ErrUnsafe)
+			if err := method.confirm(store, name, id, body); !errors.Is(err, ErrUnsafe) || len(syncs) != 0 {
+				t.Fatalf("retry with unsafe permissions = %v with syncs %v, want %v without syncing", err, syncs, ErrUnsafe)
+			}
+			if err := os.Chmod(path, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			observed, fresh, err := store.Read(name, int64(len(body)))
+			if err != nil {
+				t.Fatalf("read restored file: %v", err)
+			}
+			if !bytes.Equal(observed, body) || fresh.device != id.device || fresh.inode != id.inode {
+				t.Fatal("restoration changed the file's inode, device, or bytes")
+			}
+
+			// Model an unchanged ctime while retaining the opening observation.
+			stale := id
+			stale.changeTime = fresh.changeTime
+			if err := method.confirm(store, name, stale, observed); !errors.Is(err, ErrChanged) || len(syncs) != 0 {
+				t.Errorf("retry with stale restored-file identity = %v with syncs %v, want %v without syncing", err, syncs, ErrChanged)
+			}
+			syncs = nil
+			if err := method.confirm(store, name, fresh, observed); err != nil || !slices.Equal(syncs, []string{"file", "directory"}) {
+				t.Fatalf("retry with fresh identity = %v with syncs %v, want successful file and directory syncs", err, syncs)
 			}
 		})
 	}
