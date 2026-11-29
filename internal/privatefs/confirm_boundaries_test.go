@@ -7,11 +7,82 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
+
+func TestConfirmRejectsDigestMismatchWithMatchingCTime(t *testing.T) {
+	for _, method := range protectionConfirmationMethods {
+		t.Run(method.name, func(t *testing.T) {
+			store, _ := openProtectionFixture(t)
+			const name = "record"
+			body := []byte{'a'}
+			id, err := store.CreateExclusive(name, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Keep the current inode and ctime. The comparing APIs also
+			// receive current bytes, so only the identity digest differs.
+			staleDigest := id
+			staleDigest.digest[0] ^= 1
+			if err := method.confirm(store, name, staleDigest, body); !errors.Is(err, ErrChanged) {
+				t.Fatalf("confirm with mismatched identity digest = %v, want %v", err, ErrChanged)
+			}
+			if err := method.confirm(store, name, id, body); err != nil {
+				t.Fatalf("confirm with matching identity digest: %v", err)
+			}
+		})
+	}
+}
+
+func TestConfirmRequiresFreshObservationAfterProtectionRepair(t *testing.T) {
+	for _, method := range protectionConfirmationMethods {
+		t.Run(method.name, func(t *testing.T) {
+			store, dir := openProtectionFixture(t)
+			const name = "record"
+			body := []byte("protected fixture")
+			opening, err := store.CreateExclusive(name, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := method.confirm(store, name, opening, body); err != nil {
+				t.Fatalf("confirm opening observation: %v", err)
+			}
+
+			path := filepath.Join(dir, name)
+			if err := os.Chmod(path, 0o400); err != nil {
+				t.Fatal(err)
+			}
+			if err := method.confirm(store, name, opening, body); !errors.Is(err, ErrUnsafe) {
+				t.Fatalf("confirm while owner write permission is missing = %v, want %v", err, ErrUnsafe)
+			}
+			if err := os.Chmod(path, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			observed, fresh, err := store.Read(name, int64(len(body)))
+			if err != nil {
+				t.Fatalf("read repaired file: %v", err)
+			}
+			if !bytes.Equal(observed, body) || fresh.device != opening.device || fresh.inode != opening.inode {
+				t.Fatal("repair changed fixture bytes or replaced the file")
+			}
+			// Model equal ctime while preserving the other opening identity fields.
+			equalCTimeOpening := opening
+			equalCTimeOpening.changeTime = fresh.changeTime
+			if err := method.confirm(store, name, equalCTimeOpening, observed); !errors.Is(err, ErrChanged) {
+				t.Errorf("confirm opening identity after repair with equal ctime = %v, want %v", err, ErrChanged)
+			}
+			if err := method.confirm(store, name, fresh, observed); err != nil {
+				t.Fatalf("confirm fresh observation after repair: %v", err)
+			}
+		})
+	}
+}
 
 func TestConfirmOrdinarySizeBoundary(t *testing.T) {
 	for _, tc := range []struct {
