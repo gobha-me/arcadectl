@@ -36,6 +36,11 @@ func TestReceiptPagesKeepLocalNavigationKeyboardReachable(t *testing.T) {
 			if len(mains) != 1 || attribute(mains[0], "id") == "" {
 				t.Fatal("page needs a named main landmark")
 			}
+			headings := elements(page.doc, "h1")
+			mainHeadings := elements(mains[0], "h1")
+			if len(headings) != 1 || len(mainHeadings) != 1 || nodeText(mainHeadings[0]) == "" {
+				t.Error("the page heading must be inside the main landmark reached by the skip link")
+			}
 			mainID := attribute(mains[0], "id")
 			want := map[string]bool{"#" + mainID: false, "/": false, "/operations": false}
 			if page.hasReceipt {
@@ -56,7 +61,11 @@ func TestReceiptPagesKeepLocalNavigationKeyboardReachable(t *testing.T) {
 			if mainTargets != 1 {
 				t.Errorf("skip link resolves to %d elements, want exactly the main landmark", mainTargets)
 			}
-			for _, link := range elements(page.doc, "a") {
+			links := elements(page.doc, "a")
+			if len(links) == 0 || attribute(links[0], "href") != "#"+mainID {
+				t.Fatal("the first link must let keyboard users skip to main before the repeated navigation")
+			}
+			for _, link := range links {
 				href := attribute(link, "href")
 				if _, local := want[href]; !local {
 					t.Errorf("unexpected link destination %q", href)

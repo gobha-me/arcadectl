@@ -61,6 +61,13 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	futureReceipt.Phase = "Succeeded"
 	futureReceipt.ObservedGeneration = receipt.Generation + 1
 	futureReceipt.CompletedAt = "2026-11-23T12:00:01Z"
+	currentSuccess := futureReceipt
+	currentSuccess.ObservedGeneration = currentSuccess.Generation
+	currentSuccess.Failure = nil
+	// A last-value-wins decoder would classify this ambiguous receipt as current success.
+	ambiguousSuccess := strings.Replace(encode(currentSuccess), `"observedGeneration":1`, `"observedGeneration":0,"observedGeneration":1`, 1)
+	missingRetryability := strings.Replace(receiptJSON, `"retryable":true,`, "", 1)
+	nullRetryability := strings.Replace(receiptJSON, `"retryable":true`, `"retryable":null`, 1)
 	malformedCompletion := receipt
 	malformedCompletion.Phase = "Succeeded"
 	malformedCompletion.CompletedAt = "2026-11-23T12:00:01,5Z"
@@ -192,6 +199,28 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		{
 			name: "successful receipt with a future observed generation", path: matchingPath,
 			wireStatus: http.StatusOK, wireBody: encode(futureReceipt), wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "successful receipt with conflicting observed generations", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: ambiguousSuccess, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with conflicting observed generations after a valid row", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + ambiguousSuccess + "]}",
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt failure without retryability evidence", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: missingRetryability, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with null failure retryability after a valid row", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + nullRetryability + "]}",
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
