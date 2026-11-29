@@ -1,0 +1,70 @@
+// Copyright 2026 gobha-me
+// SPDX-License-Identifier: Apache-2.0
+
+package webui
+
+import (
+	"strings"
+	"testing"
+
+	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
+)
+
+func TestOperationDetailGuidanceReflectsCompletionEvidence(t *testing.T) {
+	const completed = "2026-11-23T12:00:01.123456789Z"
+	tests := []struct {
+		name, phase, completion, status, guidance string
+		observed                                  int64
+		failure                                   *adminv1.Failure
+	}{
+		{
+			name: "successful receipt with nanosecond evidence", phase: "Succeeded", observed: 2,
+			completion: completed, status: "Completed successfully",
+			guidance: "check server status for current runtime state",
+		},
+		{
+			name: "same receipt before the generation is observed", phase: "Succeeded", observed: 1,
+			completion: completed, status: "Completion unconfirmed",
+			guidance: "refresh this receipt for current-generation evidence",
+		},
+		{
+			name: "completion timestamp without a time zone", phase: "Succeeded", observed: 2,
+			completion: "2026-11-23T12:00:01.123456789", status: "Completion unconfirmed",
+			guidance: "completion time is missing or invalid; refresh this receipt",
+		},
+		{
+			name: "failure directs the operator to the failure evidence", phase: "Failed", observed: 2,
+			completion: completed, status: "Failed",
+			guidance: "review the stable failure code and guidance",
+			failure:  &adminv1.Failure{Code: "target_changed", SuggestedAction: "Inspect the exact server."},
+		},
+		{
+			name: "cancellation does not imply recovery", phase: "Cancelled", observed: 2,
+			completion: completed, status: "Cancelled",
+			guidance: "cancellation is not a rollback",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, doc := renderDetailPage(t, adminv1.Operation{
+				OperationID: receiptIDForTest("j"), Action: "server.start", Phase: tt.phase,
+				Generation: 2, ObservedGeneration: tt.observed,
+				StartedAt: "2026-11-23T12:00:00Z", CompletedAt: tt.completion, Failure: tt.failure,
+			})
+			mains := elements(doc, "main")
+			if len(mains) != 1 {
+				t.Fatalf("main landmarks = %d, want 1", len(mains))
+			}
+			fields := detailValues(t, mains[0])
+			if got := fields["Status"]; got != tt.status {
+				t.Errorf("status = %q, want %q", got, tt.status)
+			}
+			if got := fields["Completed"]; got != tt.completion {
+				t.Errorf("reported completion time = %q, want %q", got, tt.completion)
+			}
+			if !strings.Contains(strings.ToLower(nodeText(mains[0])), tt.guidance) {
+				t.Errorf("main landmark is missing guidance %q", tt.guidance)
+			}
+		})
+	}
+}

@@ -5,6 +5,7 @@ package cli_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
 	arcade "github.com/gobha-me/arcadectl/api/v1alpha1"
 	"golang.org/x/net/html"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -168,6 +170,66 @@ func TestUIReceiptNavigationFollowsRowsAndRefreshesExactReceipt(t *testing.T) {
 	}
 	if got := fixture.snapshot()[before:]; !slices.Equal(got, wantRequests) || fixture.mutationCount() != 0 {
 		t.Fatalf("navigation made %v upstream requests, want %v and no mutations", got, wantRequests)
+	}
+}
+
+func TestUIReceiptRefreshAfterRemovalIsRedacted(t *testing.T) {
+	fixture := newUIFixture(t)
+	id := fixture.destroyParent(t)
+	code, output, stderr := fixture.run(t, "--context", "ui-fixture", "--output", "json", "operation", "status", id)
+	var receipt adminv1.Operation
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(output), &receipt) != nil || receipt.OperationID != id ||
+		receipt.DestroyPreview == nil || receipt.Child == nil || receipt.DestroyPreview.Challenge == "" {
+		t.Fatal("fixture did not expose a destroy preview through the authenticated API")
+	}
+	canaries := []string{
+		receipt.UID, receipt.Child.UID, receipt.Child.Name, receipt.PollURL,
+		receipt.DestroyPreview.Challenge, receipt.DestroyPreview.BackupRef.UID,
+		receipt.DestroyPreview.Target.DataIdentity, fixture.credentialFile, fixture.caFile,
+	}
+	for _, canary := range canaries {
+		if canary == "" {
+			t.Fatal("receipt privacy fixture has an empty canary")
+		}
+	}
+
+	origin := strings.TrimSuffix(fixture.start(t, false), "/")
+	before := len(fixture.snapshot())
+	read := func(path string, wantStatus int) string {
+		t.Helper()
+		status, headers, body := uiRequest(t, http.MethodGet, origin+path, "")
+		if status != wantStatus {
+			t.Fatalf("GET %s = %d, want %d", path, status, wantStatus)
+		}
+		assertUIHeaders(t, headers)
+		output := body + fmt.Sprint(headers)
+		fixture.assertSafe(t, output)
+		for i, canary := range canaries {
+			if strings.Contains(output, canary) {
+				t.Errorf("receipt privacy canary %d appeared in the local response", i)
+			}
+		}
+		return body
+	}
+
+	list := read("/operations", http.StatusOK)
+	path := "/operations/" + id
+	rows := assertReceiptPageLinks(t, list, "tbody", []receiptPageLink{{label: id, path: path}})
+	detail := read(rows[0].path, http.StatusOK)
+	assertReceiptStatus(t, detail, "Awaiting confirmation")
+	refresh := assertReceiptPageLinks(t, detail, "main", []receiptPageLink{{label: "Refresh receipt", path: path}})
+
+	// Change the fixture store between reads without sending a mutation through the UI.
+	if err := fixture.store.Client.Delete(context.Background(), &arcade.ArcadeOperation{
+		ObjectMeta: metav1.ObjectMeta{Name: id, Namespace: integrationNamespace},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertReceiptErrorRecovery(t, read(refresh[0].path, http.StatusNotFound), "not_found")
+
+	want := []string{"GET /v1/operations", "GET /v1" + path, "GET /v1" + path}
+	if got := fixture.snapshot()[before:]; !slices.Equal(got, want) || fixture.mutationCount() != 0 {
+		t.Fatalf("receipt navigation made %v upstream calls, want %v and no mutations", got, want)
 	}
 }
 
