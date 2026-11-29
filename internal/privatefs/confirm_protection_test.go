@@ -30,6 +30,7 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 	scenarios := []struct {
 		name       string
 		changeMode os.FileMode
+		changeDir  bool
 		want       error
 	}{
 		{name: "unchanged"},
@@ -43,8 +44,12 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 		{name: "other-read-added", changeMode: 0o604, want: ErrUnsafe},
 		{name: "other-write-added", changeMode: 0o602, want: ErrUnsafe},
 		{name: "other-execute-added", changeMode: 0o601, want: ErrUnsafe},
+		{name: "group-and-other-read-added", changeMode: 0o644, want: ErrUnsafe},
+		{name: "directory-group-read-added", changeMode: 0o740, changeDir: true, want: ErrUnsafe},
 		{name: "after-file-sync", changeMode: 0o640, want: ErrUnsafe},
 		{name: "after-directory-sync", changeMode: 0o640, want: ErrUnsafe},
+		{name: "directory-mode-after-file-sync", changeMode: 0o740, changeDir: true, want: ErrUnsafe},
+		{name: "directory-mode-after-directory-sync", changeMode: 0o740, changeDir: true, want: ErrUnsafe},
 		{name: "file-sync-failure", want: ErrDurability},
 		{name: "directory-sync-failure", want: ErrDurability},
 	}
@@ -71,16 +76,22 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 				}
 				faultInjected := false
 				changeMode := func() {
-					if err := os.Chmod(filepath.Join(dir, name), scenario.changeMode); err != nil {
+					path := filepath.Join(dir, name)
+					if scenario.changeDir {
+						path = dir
+					}
+					if err := os.Chmod(path, scenario.changeMode); err != nil {
 						t.Fatalf("set fixture mode to %#o: %v", scenario.changeMode, err)
 					}
 					faultInjected = true
 				}
+				wantRefusalBeforeSync := false
 				switch scenario.name {
 				case "unchanged":
 				case "stale-ctime":
 					id.changeTime.Sec--
-				case "after-file-sync":
+					wantRefusalBeforeSync = true
+				case "after-file-sync", "directory-mode-after-file-sync":
 					store.syncFile = func(file *os.File) error {
 						if err := file.Sync(); err != nil {
 							return err
@@ -88,7 +99,7 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 						changeMode()
 						return nil
 					}
-				case "after-directory-sync":
+				case "after-directory-sync", "directory-mode-after-directory-sync":
 					store.syncDir = func(fd int) error {
 						if err := unix.Fsync(fd); err != nil {
 							return err
@@ -112,6 +123,17 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 					}
 				default:
 					changeMode()
+					wantRefusalBeforeSync = true
+				}
+				if wantRefusalBeforeSync {
+					store.syncFile = func(*os.File) error {
+						t.Error("file sync attempted despite an invalid opening observation")
+						return unix.EIO
+					}
+					store.syncDir = func(int) error {
+						t.Error("directory sync attempted despite an invalid opening observation")
+						return unix.EIO
+					}
 				}
 
 				err = method.confirm(store, name, id, body)
