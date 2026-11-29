@@ -173,6 +173,11 @@ func TestUICommandServesStatusThroughVerifiedAPI(t *testing.T) {
 	for _, jsonOutput := range []bool{false, true} {
 		t.Run(fmt.Sprint(jsonOutput), func(t *testing.T) {
 			fixture := newUIFixture(t)
+			// Make the default context point at the other TLS fixture. The UI
+			// must honor the explicitly selected context for both API requests.
+			if code, _, _ := fixture.run(t, "context", "use", "fixture"); code != 0 {
+				t.Fatalf("could not select the alternate context: exit %d", code)
+			}
 			beforeStart := len(fixture.snapshot())
 			url := fixture.start(t, jsonOutput)
 			if !strings.HasPrefix(url, "http://127.0.0.1:") {
@@ -297,6 +302,46 @@ func TestUICommandRefusesRevokedSavedCredential(t *testing.T) {
 	}
 	if !slices.Equal(fixture.snapshot()[before:], []string{"GET /v1/auth/self"}) {
 		t.Error("UI made requests beyond checking the saved context identity")
+	}
+}
+
+func TestUICommandHandlesCredentialRevokedAfterStartup(t *testing.T) {
+	fixture := newUIFixture(t)
+	url := fixture.start(t, false)
+
+	fixture.auth.mu.Lock()
+	acceptedToken := fixture.auth.credential.Token
+	fixture.auth.credential.Token = ""
+	fixture.auth.mu.Unlock()
+
+	before := len(fixture.snapshot())
+	status, headers, body := uiRequest(t, http.MethodGet, url, "")
+	fixture.assertSafe(t, body+fmt.Sprint(headers))
+	assertUIHeaders(t, headers)
+	if status != http.StatusBadGateway || !strings.Contains(body, "Error: unauthenticated</p>") || !strings.Contains(body, "arcadectl server status") {
+		t.Errorf("revoked credential returned %d, want 502 with unauthenticated and recovery guidance", status)
+	}
+	assertUIErrorDocument(t, body)
+	if headers.Get("WWW-Authenticate") != "" {
+		t.Error("UI forwarded the upstream authentication challenge")
+	}
+	if !slices.Equal(fixture.snapshot()[before:], []string{"GET /v1/servers"}) {
+		t.Error("revoked credential request did not make exactly one GET /v1/servers request")
+	}
+
+	fixture.auth.mu.Lock()
+	fixture.auth.credential.Token = acceptedToken
+	fixture.auth.mu.Unlock()
+
+	before = len(fixture.snapshot())
+	status, headers, body = uiRequest(t, http.MethodGet, url, "")
+	fixture.assertSafe(t, body+fmt.Sprint(headers))
+	assertUIHeaders(t, headers)
+	if status != http.StatusOK || !strings.Contains(body, "factory") {
+		t.Errorf("restored credential returned %d, want 200 with the current server list", status)
+	}
+	if !slices.Equal(fixture.snapshot()[before:], []string{"GET /v1/servers"}) {
+		t.Error("recovery request did not make exactly one GET /v1/servers request")
 	}
 }
 
