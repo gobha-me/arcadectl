@@ -47,8 +47,9 @@ func (app *application) uiCommand() *cobra.Command {
 			defer func() { _ = listener.Close() }()
 			host := listener.Addr().String()
 			server := &http.Server{
-				Handler:           &uiHandler{client: client, host: host, timeout: app.timeout},
-				ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
+				Handler:                      &uiHandler{client: client, host: host, timeout: app.timeout},
+				DisableGeneralOptionsHandler: true,
+				ReadHeaderTimeout:            5 * time.Second, ReadTimeout: 10 * time.Second,
 				WriteTimeout: app.timeout + 5*time.Second, IdleTimeout: 30 * time.Second,
 				MaxHeaderBytes: 16 * 1024, ErrorLog: log.New(io.Discard, "", 0),
 				BaseContext: func(net.Listener) context.Context { return cmd.Context() },
@@ -100,8 +101,9 @@ func validUIAddress(address string) bool {
 			return false
 		}
 	}
-	_, err = strconv.ParseUint(port, 10, 16)
-	return err == nil
+	portNumber, err := strconv.ParseUint(port, 10, 16)
+	// Browsers omit the default HTTP port from the Host header.
+	return err == nil && portNumber != 80
 }
 
 type uiHandler struct {
@@ -158,7 +160,9 @@ func uiReadError(err error) string {
 	var remote *adminclient.Error
 	if errors.As(err, &remote) {
 		switch remote.Code {
-		case "credential_expired", "credential_unavailable", "context_changed", "tls_unavailable", "request_timeout", "interrupted", "response_too_large", "invalid_response", "unauthenticated", "forbidden", "unavailable", "not_found":
+		case "credential_expired", "credential_unavailable", "context_changed", "tls_unavailable",
+			"request_timeout", "interrupted", "response_too_large", "invalid_response",
+			"unauthenticated", "forbidden", "unavailable", "internal", "not_found":
 			return remote.Code
 		}
 	}
@@ -167,7 +171,11 @@ func uiReadError(err error) string {
 
 var uiErrorTemplate = template.Must(template.New("error").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Arcadectl status unavailable</title></head>
-<body><a href="#main-content">Skip to status error</a><main id="main-content"><h1>Status unavailable</h1><p role="alert">Error: {{.}}</p><p>Check the trusted administrator context with <code>arcadectl server status</code>, then reload this page. This page cannot submit changes.</p></main></body></html>`))
+<body><a href="#main-content">Skip to status error</a><main id="main-content"><h1>Status unavailable</h1>
+<p role="alert">Error: {{.}}</p>
+<p>Run <code>arcadectl server status</code> with <code>--context</code> set to the saved administrator context used to start this UI.</p>
+<p>After renewing an expired credential, restart the UI with that context and open the URL it prints. For a temporary API failure, reload this page once the API recovers.</p>
+<p>This page cannot submit changes.</p></main></body></html>`))
 
 func writeUIError(w http.ResponseWriter, request *http.Request, status int, code string) {
 	w.WriteHeader(status)
