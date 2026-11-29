@@ -274,6 +274,84 @@ func TestOperationListEscapesPublicFieldsAndExcludesPrivateFields(t *testing.T) 
 	}
 }
 
+func TestOperationListKeepsDestroyReceiptReadOnly(t *testing.T) {
+	t.Parallel()
+	const operationID = "destroy-preview-receipt"
+	public := adminv1.Operation{
+		OperationID: operationID,
+		Action:      "world.destroy.preview",
+		Phase:       "AwaitingConfirmation",
+		StartedAt:   "2026-11-23T12:00:00Z",
+	}
+	var baseline bytes.Buffer
+	if err := webui.RenderOperationList(&baseline, adminv1.OperationList{Items: []adminv1.Operation{public}}); err != nil {
+		t.Fatal(err)
+	}
+	receipt := public
+	receipt.Version = "v1"
+	receipt.UID = "private-receipt-uid"
+	receipt.Generation = 91837
+	receipt.ObservedGeneration = 91836
+	receipt.PollURL = "/v1/operations/" + operationID
+	receipt.Child = &adminv1.OperationChild{
+		Kind: "GameDestroy", Name: "private-child", UID: "private-child-uid", Generation: 61249,
+	}
+	receipt.DestroyPreview = &adminv1.DestroyPreview{
+		Target: adminv1.DestroyTarget{
+			Namespace:      "private-namespace",
+			OriginalServer: adminv1.ExactReference{Name: "private-server", UID: "private-server-uid"},
+			Game:           "private-game",
+			DataIdentity:   "private-data-identity",
+			Claims: []adminv1.RetainedClaim{{
+				Path:     "private-claim-path",
+				ClaimRef: adminv1.ExactReference{Name: "private-claim", UID: "private-claim-uid"},
+			}},
+		},
+		BackupRef:       adminv1.ExactReference{Name: "private-backup", UID: "private-backup-uid"},
+		Challenge:       "private-confirmation-challenge",
+		ExpiresAt:       "2026-11-23T13:00:00Z",
+		RestoreGuidance: "private-restore-guidance",
+	}
+	var output bytes.Buffer
+	if err := webui.RenderOperationList(&output, adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{receipt}}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(output.Bytes(), baseline.Bytes()) {
+		t.Error("populating private receipt fields changed the rendered page")
+	}
+	document, err := html.Parse(bytes.NewReader(output.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cells []string
+	operationWalk(document, func(node *html.Node) {
+		switch node.Data {
+		case "td":
+			cells = append(cells, operationText(node))
+		case "button", "form", "input", "script", "select", "textarea":
+			t.Errorf("read-only operations page contains <%s>", node.Data)
+		case "meta":
+			if strings.EqualFold(strings.TrimSpace(operationAttr(node, "http-equiv")), "refresh") {
+				t.Error("operations page declares automatic refresh")
+			}
+		case "a":
+			for parent := node.Parent; parent != nil; parent = parent.Parent {
+				if parent.Data == "td" && operationAttr(node, "href") != "" {
+					t.Error("operations table cell contains an action link")
+					break
+				}
+			}
+		}
+		if strings.EqualFold(operationAttr(node, "role"), "button") {
+			t.Error("operations page contains a button role")
+		}
+	})
+	want := []string{operationID, public.Action, public.Phase, public.StartedAt, "Not recorded", "None"}
+	if !reflect.DeepEqual(cells, want) {
+		t.Fatalf("public destroy receipt cells = %q, want %q", cells, want)
+	}
+}
+
 func TestOperationListEmptyCollections(t *testing.T) {
 	t.Parallel()
 	for _, items := range [][]adminv1.Operation{nil, {}} {
@@ -318,6 +396,13 @@ func TestOperationListReportsWriterFailureDuringRow(t *testing.T) {
 	}
 	if !bytes.Equal(writer.output, complete.Bytes()[:writer.limit]) {
 		t.Fatalf("output before writer failure = %q, want %q", writer.output, complete.Bytes()[:writer.limit])
+	}
+	var retry bytes.Buffer
+	if err := webui.RenderOperationList(&retry, list); err != nil {
+		t.Fatalf("render retry after writer failure: %v", err)
+	}
+	if !bytes.Equal(retry.Bytes(), complete.Bytes()) {
+		t.Fatal("render retry after writer failure returned different HTML")
 	}
 }
 
