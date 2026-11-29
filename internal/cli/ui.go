@@ -79,10 +79,15 @@ func (app *application) uiCommand() *cobra.Command {
 			if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				return failure("local_io", 1)
 			}
-			return cmd.Context().Err()
+			if err := cmd.Context().Err(); err != nil {
+				result := classify(err)
+				result.suggestedAction = "The local status listener stopped. Run arcadectl ui again with the same context to restart it."
+				return result
+			}
+			return nil
 		},
 	}
-	command.Flags().StringVar(&address, "listen", address, "Literal loopback IP and port; port 0 selects an available port")
+	command.Flags().StringVar(&address, "listen", address, "Literal loopback IP and port. Port 0 selects an available port. Port 80 is unsupported.")
 	return command
 }
 

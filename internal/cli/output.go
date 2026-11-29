@@ -21,6 +21,7 @@ type cliFailure struct {
 	code                           string
 	exit                           int
 	operationID, attemptID, reason string
+	suggestedAction                string
 }
 
 func (e *cliFailure) Error() string             { return "Arcadectl command did not complete" }
@@ -136,6 +137,10 @@ func guidance(code string) string {
 }
 
 func writeFailure(out io.Writer, jsonOutput bool, e *cliFailure) error {
+	suggestedAction := e.suggestedAction
+	if suggestedAction == "" {
+		suggestedAction = guidance(e.code)
+	}
 	if jsonOutput {
 		return json.NewEncoder(out).Encode(struct {
 			Version         string `json:"version"`
@@ -144,7 +149,7 @@ func writeFailure(out io.Writer, jsonOutput bool, e *cliFailure) error {
 			AttemptID       string `json:"attemptID,omitempty"`
 			Reason          string `json:"reason,omitempty"`
 			SuggestedAction string `json:"suggestedAction"`
-		}{"v1", e.code, e.operationID, e.attemptID, e.reason, guidance(e.code)})
+		}{"v1", e.code, e.operationID, e.attemptID, e.reason, suggestedAction})
 	}
 	if _, err := fmt.Fprintf(out, "%s", e.code); err != nil {
 		return err
@@ -164,7 +169,7 @@ func writeFailure(out io.Writer, jsonOutput bool, e *cliFailure) error {
 			return err
 		}
 	}
-	_, err := fmt.Fprintf(out, "\n%s\n", guidance(e.code))
+	_, err := fmt.Fprintf(out, "\n%s\n", suggestedAction)
 	return err
 }
 

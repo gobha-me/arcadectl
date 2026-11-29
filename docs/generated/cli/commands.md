@@ -691,7 +691,7 @@ Usage:
   arcadectl ui [flags]
 
 Flags:
-      --listen string   Literal loopback IP and port; port 0 selects an available port (default "127.0.0.1:0")
+      --listen string   Literal loopback IP and port. Port 0 selects an available port. Port 80 is unsupported. (default "127.0.0.1:0")
 
 Global Flags:
       --context string     Use a saved administrator context
