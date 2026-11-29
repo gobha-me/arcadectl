@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -271,25 +272,89 @@ func assertReceiptErrorRecovery(t *testing.T, body, code string) {
 		}
 		return ""
 	}
-	var alert, returnLink bool
-	for node := range doc.Descendants() {
-		if attribute(node, "role") == "alert" {
-			for text := range node.Descendants() {
-				alert = alert || text.Type == html.TextNode && strings.TrimSpace(text.Data) == "Error: "+code
+	textContent := func(node *html.Node) string {
+		var text strings.Builder
+		for child := range node.Descendants() {
+			if child.Type == html.TextNode {
+				text.WriteString(child.Data)
 			}
 		}
+		return strings.TrimSpace(text.String())
+	}
+	keyboardLink := func(node *html.Node, href string) bool {
+		if node.Type != html.ElementNode || node.Data != "a" || attribute(node, "href") != href || textContent(node) == "" {
+			return false
+		}
+		index, err := strconv.Atoi(strings.TrimSpace(attribute(node, "tabindex")))
+		if err == nil && index < 0 {
+			return false
+		}
+		for ancestor := node; ancestor != nil; ancestor = ancestor.Parent {
+			for _, attr := range ancestor.Attr {
+				if attr.Key == "hidden" || attr.Key == "inert" || attr.Key == "aria-hidden" && strings.EqualFold(attr.Val, "true") {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	var titles, headings, mains []*html.Node
+	for node := range doc.Descendants() {
+		if node.Type != html.ElementNode {
+			continue
+		}
+		switch node.Data {
+		case "title":
+			titles = append(titles, node)
+		case "h1":
+			headings = append(headings, node)
+		case "main":
+			mains = append(mains, node)
+		}
+	}
+	if len(titles) != 1 || textContent(titles[0]) != "Arcadectl status unavailable" {
+		t.Error("error page needs a title that identifies the unavailable status")
+	}
+	if len(headings) != 1 || textContent(headings[0]) != "Status unavailable" {
+		t.Error("error page needs one heading that identifies the unavailable status")
+	}
+	if len(mains) != 1 || attribute(mains[0], "id") == "" {
+		t.Fatal("error page needs one main landmark with an ID")
+	}
+	main := mains[0]
+	mainID := attribute(main, "id")
+	var headingInMain, alert bool
+	for node := range main.Descendants() {
+		headingInMain = headingInMain || node.Type == html.ElementNode && node.Data == "h1"
+		if attribute(node, "role") == "alert" && textContent(node) == "Error: "+code {
+			alert = true
+		}
+	}
+	if !headingInMain {
+		t.Error("error heading must appear in the main landmark")
+	}
+	if !alert {
+		t.Errorf("main landmark needs an alert with %q", code)
+	}
+
+	var skipLink, returnLink bool
+	mainTargets := 0
+	for node := range doc.Descendants() {
+		if attribute(node, "id") == mainID {
+			mainTargets++
+		}
+		skipLink = skipLink || keyboardLink(node, "#"+mainID)
 		if node.Type != html.ElementNode || node.Data != "nav" || strings.TrimSpace(attribute(node, "aria-label")) == "" {
 			continue
 		}
 		for link := range node.Descendants() {
-			if link.Type == html.ElementNode && link.Data == "a" && attribute(link, "href") == "/operations" && attribute(link, "tabindex") != "-1" {
-				for label := range link.Descendants() {
-					returnLink = returnLink || label.Type == html.TextNode && strings.TrimSpace(label.Data) != ""
-				}
-			}
+			returnLink = returnLink || keyboardLink(link, "/operations")
 		}
 	}
-	if !alert || !returnLink {
-		t.Errorf("error page needs an alert with %q and a keyboard-reachable operations link in labelled navigation", code)
+	if !skipLink || mainTargets != 1 {
+		t.Error("error page needs a keyboard-reachable skip link that resolves uniquely to the main landmark")
+	}
+	if !returnLink {
+		t.Error("error page needs a keyboard-reachable operations link in labelled navigation")
 	}
 }

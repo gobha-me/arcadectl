@@ -142,6 +142,58 @@ func assertReceiptField(t *testing.T, body, label, want string) {
 	}
 }
 
+func TestUIReceiptRefreshWaitsForCompletionEvidence(t *testing.T) {
+	fixture := newUIFixture(t)
+	id := "ao-" + strings.Repeat("q", 52)
+	started := metav1.NewTime(time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC))
+	completed := metav1.NewTime(started.Add(time.Second))
+	receipt := &arcade.ArcadeOperation{
+		ObjectMeta: metav1.ObjectMeta{Name: id, Namespace: integrationNamespace, UID: "fixture-completion-receipt-uid", Generation: 1},
+		Spec:       arcade.ArcadeOperationSpec{Version: "v1", Action: arcade.OperationServerStop},
+		Status: arcade.ArcadeOperationStatus{
+			Phase: arcade.OperationPhaseSucceeded, ObservedGeneration: 1, StartedAt: &started,
+		},
+	}
+	if err := fixture.store.Client.Create(context.Background(), receipt); err != nil {
+		t.Fatal(err)
+	}
+
+	origin := strings.TrimSuffix(fixture.start(t, false), "/")
+	before := len(fixture.snapshot())
+	read := func(path string) string {
+		t.Helper()
+		status, headers, body := uiRequest(t, http.MethodGet, origin+path, "")
+		if status != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, status)
+		}
+		assertUIHeaders(t, headers)
+		assertReceiptCanariesAbsent(t, fixture, body+fmt.Sprint(headers), []string{string(receipt.UID)})
+		return body
+	}
+	path := "/operations/" + id
+	links := assertReceiptPageLinks(t, read("/operations"), "tbody", []receiptPageLink{{label: id, path: path}})
+	initial := read(links[0].path)
+	assertReceiptField(t, initial, "Reported phase", "Succeeded")
+	assertReceiptField(t, initial, "Currentness", "Current generation")
+	assertReceiptField(t, initial, "Completed", "Not recorded")
+	assertReceiptStatus(t, initial, "Completion unconfirmed")
+	refresh := assertReceiptPageLinks(t, initial, "main", []receiptPageLink{{label: "Refresh receipt", path: path}})
+
+	receipt.Status.CompletedAt = &completed
+	if err := fixture.store.Client.Update(context.Background(), receipt); err != nil {
+		t.Fatal(err)
+	}
+	updated := read(refresh[0].path)
+	assertReceiptField(t, updated, "Operation ID", id)
+	assertReceiptField(t, updated, "Completed", completed.Format(time.RFC3339))
+	assertReceiptStatus(t, updated, "Completed successfully")
+
+	want := []string{"GET /v1/operations", "GET /v1" + path, "GET /v1" + path}
+	if got := fixture.snapshot()[before:]; !slices.Equal(got, want) || fixture.mutationCount() != 0 {
+		t.Fatalf("receipt refresh made %v upstream calls, want %v and no mutations", got, want)
+	}
+}
+
 func TestUIReceiptNavigationFollowsRowsAndRefreshesExactReceipt(t *testing.T) {
 	fixture := newUIFixture(t)
 	olderID := "ao-" + strings.Repeat("a", 52)
