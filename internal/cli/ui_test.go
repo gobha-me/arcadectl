@@ -7,14 +7,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -83,13 +87,14 @@ func (fixture *uiFixture) snapshot() []string {
 	return append([]string(nil), fixture.requests...)
 }
 
-func (fixture *uiFixture) start(t *testing.T, jsonOutput bool) string {
+func (fixture *uiFixture) start(t *testing.T, jsonOutput bool, uiFlags ...string) string {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	out := &uiOutput{ready: make(chan string, 2)}
 	var stderr bytes.Buffer
 	done := make(chan int, 1)
 	args := []string{"--context", "ui-fixture", "--timeout", "5s", "ui"}
+	args = append(args, uiFlags...)
 	if jsonOutput {
 		args = append([]string{"--output", "json"}, args...)
 	}
@@ -371,6 +376,49 @@ func TestUICommandReportsOccupiedListenAddress(t *testing.T) {
 		if request != "GET /v1/auth/self" {
 			t.Error("failed bind contacted the API beyond the identity check")
 		}
+	}
+}
+
+func TestUICommandServesOnIPv6Loopback(t *testing.T) {
+	probe, err := net.Listen("tcp6", "[::1]:0")
+	if errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EADDRNOTAVAIL) {
+		t.Skip("IPv6 loopback is unavailable")
+	}
+	if err != nil {
+		t.Fatalf("check IPv6 loopback: %v", err)
+	}
+	if err := probe.Close(); err != nil {
+		t.Fatalf("close IPv6 probe: %v", err)
+	}
+
+	fixture := newUIFixture(t)
+	listenerURL := fixture.start(t, false, "--listen", "[::1]:0")
+	endpoint, err := url.Parse(listenerURL)
+	if err != nil || endpoint.Scheme != "http" || endpoint.Path != "/" {
+		t.Fatal("UI did not announce an HTTP root URL")
+	}
+	address, err := netip.ParseAddrPort(endpoint.Host)
+	if err != nil || address.Addr() != netip.IPv6Loopback() || address.Port() == 0 {
+		t.Fatal("UI did not announce a bound IPv6 loopback address")
+	}
+
+	before := len(fixture.snapshot())
+	alternateHost := "[0:0:0:0:0:0:0:1]:" + endpoint.Port()
+	status, headers, body := uiRequest(t, http.MethodGet, listenerURL, alternateHost)
+	fixture.assertSafe(t, body+fmt.Sprint(headers))
+	assertUIHeaders(t, headers)
+	if status != http.StatusForbidden || len(fixture.snapshot()) != before {
+		t.Fatalf("alternate IPv6 Host returned %d or reached the API, want 403 without an API call", status)
+	}
+
+	status, headers, body = uiRequest(t, http.MethodGet, listenerURL, "")
+	fixture.assertSafe(t, body+fmt.Sprint(headers))
+	assertUIHeaders(t, headers)
+	if status != http.StatusOK || !strings.Contains(body, "factory") {
+		t.Fatalf("IPv6 status page returned %d, want 200 with the fixture server", status)
+	}
+	if !slices.Equal(fixture.snapshot()[before:], []string{"GET /v1/servers"}) {
+		t.Error("IPv6 listener did not make exactly one GET /v1/servers request")
 	}
 }
 
