@@ -645,6 +645,12 @@ func TestBuildRejectsInvalidEndpointDefinitions(t *testing.T) {
 				Name: "internal-control", Protocol: game.ProtocolUDP, ContainerPort: 8081, Scope: game.ScopeInternal,
 			},
 		},
+		{
+			name: "consecutive hyphens in shared UDP port name",
+			endpoint: game.Endpoint{
+				Name: "players--udp", Protocol: game.ProtocolUDP, ContainerPort: 8080, Scope: game.ScopePlayer,
+			},
+		},
 	} {
 		for _, desiredState := range []arcadev1alpha1.DesiredState{arcadev1alpha1.DesiredStateRunning, arcadev1alpha1.DesiredStateStopped} {
 			t.Run(string(desiredState)+"/"+test.name, func(t *testing.T) {
