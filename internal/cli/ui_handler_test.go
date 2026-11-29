@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
@@ -54,6 +55,64 @@ func (fixture *uiTLSReadFixture) count() int {
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
 	return len(fixture.paths)
+}
+
+type uiReadFunc func(context.Context, string, any) (string, error)
+
+func (read uiReadFunc) Read(ctx context.Context, path string, out any) (string, error) {
+	return read(ctx, path, out)
+}
+
+func TestUIReadDeadlineDoesNotCancelParentRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = time.Second
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+		handler := &uiHandler{
+			host:    request.Host,
+			timeout: timeout,
+			client: uiReadFunc(func(ctx context.Context, _ string, _ any) (string, error) {
+				deadline, ok := ctx.Deadline()
+				if !ok || !deadline.Equal(time.Now().Add(timeout)) {
+					t.Fatal("status read did not inherit the configured read deadline")
+				}
+				<-ctx.Done()
+				if ctx.Err() != context.DeadlineExceeded {
+					t.Fatalf("read context ended with %v, want deadline exceeded", ctx.Err())
+				}
+				return "", &adminclient.Error{Code: "request_timeout"}
+			}),
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusBadGateway || !strings.Contains(response.Body.String(), "Error: request_timeout</p>") {
+			t.Errorf("timed-out read status = %d, want 502 with request_timeout", response.Code)
+		}
+		if err := request.Context().Err(); err != nil {
+			t.Errorf("read deadline canceled parent request: %v", err)
+		}
+	})
+}
+
+func TestUIReadStopsWhenRequestIsCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	request := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+	handler := &uiHandler{
+		host:    request.Host,
+		timeout: time.Minute,
+		client: uiReadFunc(func(readContext context.Context, _ string, _ any) (string, error) {
+			cancel()
+			if readContext.Err() != context.Canceled {
+				t.Fatal("canceling the request did not cancel its upstream read")
+			}
+			return "", &adminclient.Error{Code: "interrupted"}
+		}),
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadGateway || !strings.Contains(response.Body.String(), "Error: interrupted</p>") {
+		t.Errorf("canceled read status = %d, want 502 with interrupted", response.Code)
+	}
 }
 
 func TestUIHandlerWithTLSReadDependency(t *testing.T) {

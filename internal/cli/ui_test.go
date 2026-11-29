@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -58,7 +60,7 @@ func newUIFixture(t *testing.T) *uiFixture {
 	// verified TLS client, listener, guards and renderer are production code.
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fixture.mu.Lock()
-		fixture.requests = append(fixture.requests, r.Method+" "+r.URL.Path)
+		fixture.requests = append(fixture.requests, r.Method+" "+r.URL.RequestURI())
 		serverListResponse := fixture.serverListResponse
 		fixture.mu.Unlock()
 		if serverListResponse != nil && r.URL.Path == "/v1/servers" {
@@ -110,11 +112,11 @@ func (fixture *uiFixture) start(t *testing.T, jsonOutput bool) string {
 	select {
 	case output := <-out.ready:
 		if jsonOutput {
-			var result struct{ Version, URL string }
-			if json.Unmarshal([]byte(output), &result) != nil || result.Version != "v1" {
-				t.Fatal("UI did not print versioned listener metadata")
+			var result map[string]string
+			if json.Unmarshal([]byte(output), &result) != nil || len(result) != 2 || result["version"] != "v1" || result["url"] == "" {
+				t.Fatal("UI JSON announcement must contain only the version and listener URL")
 			}
-			return result.URL
+			return result["url"]
 		}
 		return strings.TrimSpace(output)
 	case <-time.After(5 * time.Second):
@@ -171,11 +173,15 @@ func TestUICommandServesStatusThroughVerifiedAPI(t *testing.T) {
 	for _, jsonOutput := range []bool{false, true} {
 		t.Run(fmt.Sprint(jsonOutput), func(t *testing.T) {
 			fixture := newUIFixture(t)
+			beforeStart := len(fixture.snapshot())
 			url := fixture.start(t, jsonOutput)
 			if !strings.HasPrefix(url, "http://127.0.0.1:") {
 				t.Fatal("default listener is not IPv4 loopback")
 			}
-			before := len(fixture.snapshot())
+			started := fixture.snapshot()
+			if !slices.Equal(started[beforeStart:], []string{"GET /v1/auth/self"}) {
+				t.Fatal("UI startup must make only the saved-context identity check")
+			}
 			status, headers, body := uiRequest(t, http.MethodGet, url, "")
 			if status != 200 || !strings.Contains(body, "factory") || !strings.Contains(body, "Stopped") {
 				t.Fatalf("status page = %d without expected server projection", status)
@@ -187,24 +193,52 @@ func TestUICommandServesStatusThroughVerifiedAPI(t *testing.T) {
 					t.Fatal("UI leaked private context, identity, or settings")
 				}
 			}
+			afterGet := fixture.snapshot()
+			if !slices.Equal(afterGet[len(started):], []string{"GET /v1/servers"}) {
+				t.Fatal("GET must make exactly one GET /v1/servers upstream request")
+			}
 			status, headers, body = uiRequest(t, http.MethodHead, url, "")
 			if status != 200 || body != "" {
 				t.Fatal("HEAD did not preserve status without a body")
 			}
 			assertUIHeaders(t, headers)
-			requests := fixture.snapshot()[before:]
-			if len(requests) != 2 {
-				t.Fatalf("upstream read count = %d, want 2", len(requests))
-			}
-			for _, request := range requests {
-				if request != "GET /v1/servers" {
-					t.Fatal("UI contacted an unapproved upstream method or route")
-				}
+			fixture.assertSafe(t, fmt.Sprint(headers))
+			if requests := fixture.snapshot()[len(afterGet):]; !slices.Equal(requests, []string{"GET /v1/servers"}) {
+				t.Fatal("HEAD must make exactly one GET /v1/servers upstream request")
 			}
 			if fixture.mutationCount() != 0 {
 				t.Fatal("status page mutated the API")
 			}
 		})
+	}
+}
+
+func TestUICommandReportsOccupiedListenAddress(t *testing.T) {
+	fixture := newUIFixture(t)
+	occupied, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = occupied.Close() }()
+
+	before := len(fixture.snapshot())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var out, stderr bytes.Buffer
+	code := cli.Run(ctx, []string{"--context", "ui-fixture", "--output", "json", "ui", "--listen", occupied.Addr().String()}, cli.Options{
+		Out: &out, Err: &stderr, ConfigDir: fixture.config, StateDir: fixture.state,
+	})
+	fixture.assertSafe(t, out.String()+stderr.String())
+	if code != 1 || !strings.Contains(stderr.String(), `"code":"local_io"`) {
+		t.Fatalf("occupied listen address exit = %d, want 1 with local_io", code)
+	}
+	if out.Len() != 0 {
+		t.Error("failed bind announced a listener")
+	}
+	for _, request := range fixture.snapshot()[before:] {
+		if request != "GET /v1/auth/self" {
+			t.Error("failed bind contacted the API beyond the identity check")
+		}
 	}
 }
 
