@@ -27,15 +27,35 @@ var protectionConfirmationMethods = []struct {
 	{"evidence-comparing", (*Store).ConfirmEvidenceDurableComparing},
 }
 
+func openProtectionFixture(t *testing.T) (*Store, string) {
+	t.Helper()
+	dir := privateTemp(t)
+	// Confirmation starts at a private directory descriptor. The test runner
+	// controls the ancestors of the temporary directory.
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &Store{fd: fd, syncFile: (*os.File).Sync, syncDir: unix.Fsync}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return store, dir
+}
+
 func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 	scenarios := []struct {
 		name       string
 		changeMode os.FileMode
 		changeDir  bool
+		addLink    bool
 		want       error
 	}{
 		{name: "unchanged"},
 		{name: "stale-ctime", want: ErrChanged},
+		{name: "stale-ctime-nanosecond", want: ErrChanged},
 		{name: "owner-read-removed", changeMode: 0o200, want: ErrUnsafe},
 		{name: "owner-write-removed", changeMode: 0o400, want: ErrUnsafe},
 		{name: "owner-execute-added", changeMode: 0o700, want: ErrUnsafe},
@@ -46,9 +66,12 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 		{name: "other-write-added", changeMode: 0o602, want: ErrUnsafe},
 		{name: "other-execute-added", changeMode: 0o601, want: ErrUnsafe},
 		{name: "group-and-other-read-added", changeMode: 0o644, want: ErrUnsafe},
+		{name: "additional-hard-link", addLink: true, want: ErrUnsafe},
 		{name: "directory-group-read-added", changeMode: 0o740, changeDir: true, want: ErrUnsafe},
 		{name: "after-file-sync", changeMode: 0o640, want: ErrUnsafe},
 		{name: "after-directory-sync", changeMode: 0o640, want: ErrUnsafe},
+		{name: "hard-link-after-file-sync", addLink: true, want: ErrUnsafe},
+		{name: "hard-link-after-directory-sync", addLink: true, want: ErrUnsafe},
 		{name: "directory-mode-after-file-sync", changeMode: 0o740, changeDir: true, want: ErrUnsafe},
 		{name: "directory-mode-after-directory-sync", changeMode: 0o740, changeDir: true, want: ErrUnsafe},
 		{name: "file-sync-failure", want: ErrDurability},
@@ -58,12 +81,7 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 	for _, method := range protectionConfirmationMethods {
 		for _, scenario := range scenarios {
 			t.Run(method.name+"/"+scenario.name, func(t *testing.T) {
-				dir := privateTemp(t)
-				store, err := Open(dir, false)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer store.Close()
+				store, dir := openProtectionFixture(t)
 
 				const name = "record"
 				body := []byte("private fixture")
@@ -76,15 +94,21 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 					t.Fatalf("confirm the original protected file: %v", err)
 				}
 				faultInjected := false
-				changeMode := func() {
+				changeProtection := func() {
+					faultInjected = true
 					path := filepath.Join(dir, name)
+					if scenario.addLink {
+						if err := os.Link(path, filepath.Join(dir, "alias")); err != nil {
+							t.Fatalf("add fixture hard link: %v", err)
+						}
+						return
+					}
 					if scenario.changeDir {
 						path = dir
 					}
 					if err := os.Chmod(path, scenario.changeMode); err != nil {
 						t.Fatalf("set fixture mode to %#o: %v", scenario.changeMode, err)
 					}
-					faultInjected = true
 				}
 				wantRefusalBeforeSync := false
 				switch scenario.name {
@@ -92,20 +116,25 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 				case "stale-ctime":
 					id.changeTime.Sec--
 					wantRefusalBeforeSync = true
-				case "after-file-sync", "directory-mode-after-file-sync":
+				case "stale-ctime-nanosecond":
+					// Shift one nanosecond while keeping the seconds field and
+					// the valid nanosecond range intact.
+					id.changeTime.Nsec ^= 1
+					wantRefusalBeforeSync = true
+				case "after-file-sync", "directory-mode-after-file-sync", "hard-link-after-file-sync":
 					store.syncFile = func(file *os.File) error {
 						if err := file.Sync(); err != nil {
 							return err
 						}
-						changeMode()
+						changeProtection()
 						return nil
 					}
-				case "after-directory-sync", "directory-mode-after-directory-sync":
+				case "after-directory-sync", "directory-mode-after-directory-sync", "hard-link-after-directory-sync":
 					store.syncDir = func(fd int) error {
 						if err := unix.Fsync(fd); err != nil {
 							return err
 						}
-						changeMode()
+						changeProtection()
 						return nil
 					}
 				case "file-sync-failure":
@@ -123,7 +152,7 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 						return unix.EIO
 					}
 				default:
-					changeMode()
+					changeProtection()
 					wantRefusalBeforeSync = true
 				}
 				if wantRefusalBeforeSync {
@@ -138,7 +167,7 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 				}
 
 				err = method.confirm(store, name, id, body)
-				if (scenario.changeMode != 0 || scenario.want == ErrDurability) && !faultInjected {
+				if (scenario.changeMode != 0 || scenario.addLink || scenario.want == ErrDurability) && !faultInjected {
 					t.Fatalf("confirmation returned %v before the fixture fault occurred", err)
 				}
 				if !errors.Is(err, scenario.want) {
@@ -152,19 +181,7 @@ func TestConfirmDurabilityChecksFileProtection(t *testing.T) {
 func TestConfirmRejectsRestoredProtectionWithEqualCTime(t *testing.T) {
 	for _, method := range protectionConfirmationMethods {
 		t.Run(method.name, func(t *testing.T) {
-			dir := privateTemp(t)
-			// These checks start at the private directory descriptor.
-			// The fixture's parent directories can vary by test runner.
-			fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			store := &Store{fd: fd, syncFile: (*os.File).Sync, syncDir: unix.Fsync}
-			t.Cleanup(func() {
-				if err := store.Close(); err != nil {
-					t.Error(err)
-				}
-			})
+			store, dir := openProtectionFixture(t)
 
 			body := []byte("private fixture")
 			const control = "unchanged"
@@ -222,11 +239,11 @@ func TestConfirmRejectsRestoredProtectionWithEqualCTime(t *testing.T) {
 				t.Log("modeled equal ctime for the original observation")
 			}
 			err = method.confirm(store, name, expected, body)
-			if err == nil {
-				t.Fatal("bug #174: confirmation accepted an identity from before the protection change")
-			}
 			if !errors.Is(err, ErrChanged) {
-				t.Fatalf("confirmation error = %v, want %v", err, ErrChanged)
+				t.Errorf("bug #174: confirmation of pre-change identity = %v, want %v", err, ErrChanged)
+			}
+			if err := method.confirm(store, name, restored, observed); err != nil {
+				t.Errorf("confirm fresh identity of restored file: %v", err)
 			}
 		})
 	}
