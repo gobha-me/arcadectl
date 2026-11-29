@@ -43,6 +43,36 @@ func TestDefinitionAllowsSamePortAcrossProtocols(t *testing.T) {
 	}
 }
 
+func TestDefinitionRejectsUnsupportedSharedPortEndpoints(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name     string
+		protocol Protocol
+		scope    EndpointScope
+		want     string
+	}{
+		{"third transport", "SCTP", ScopePlayer, `unsupported protocol "SCTP"`},
+		{"lowercase transport", "udp", ScopePlayer, `unsupported protocol "udp"`},
+		{"unknown scope", ProtocolUDP, "public", `unsupported scope "public"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			definition := validDefinition()
+			endpoint := Endpoint{
+				Name:          "secondary",
+				Protocol:      test.protocol,
+				ContainerPort: definition.Endpoints[0].ContainerPort,
+				Scope:         test.scope,
+			}
+			definition.Endpoints = append(definition.Endpoints, endpoint)
+			err := definition.Validate()
+			if err == nil || !strings.Contains(err.Error(), strconv.Quote(endpoint.Name)) || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("Validate() error = %v, want endpoint %q and %q", err, endpoint.Name, test.want)
+			}
+		})
+	}
+}
+
 func TestDefinitionRejectsDuplicatePortAcrossPrivateEndpoints(t *testing.T) {
 	t.Parallel()
 
