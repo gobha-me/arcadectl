@@ -86,6 +86,46 @@ func TestReceiptPagesKeepLocalNavigationKeyboardReachable(t *testing.T) {
 	}
 }
 
+func TestReceiptActionAndFailureMarkupRemainText(t *testing.T) {
+	const action = `<a href="https://example.invalid/action">Operation action</a>`
+	const code = `<a href="https://example.invalid/failure">Failure code</a>`
+	const guidance = `<a href="https://example.invalid/guidance">Next step</a>`
+	id := receiptIDForTest("q")
+	receipt := adminv1.Operation{
+		OperationID: id, Action: action, Phase: "Failed", Generation: 1, ObservedGeneration: 1,
+		CompletedAt: "2026-11-23T12:00:01Z",
+		Failure:     &adminv1.Failure{Code: code, SuggestedAction: guidance},
+	}
+	_, list := renderOperationsPage(t, adminv1.OperationList{Items: []adminv1.Operation{receipt}})
+	_, detail := renderDetailPage(t, receipt)
+	for _, page := range []struct {
+		name string
+		doc  *html.Node
+	}{{"list", list}, {"detail", detail}} {
+		t.Run(page.name, func(t *testing.T) {
+			text := nodeText(page.doc)
+			for _, literal := range []string{action, code, guidance} {
+				if !strings.Contains(text, literal) {
+					t.Errorf("receipt field did not remain literal text: %q", literal)
+				}
+			}
+			receiptLinks := 0
+			for _, link := range elements(page.doc, "a") {
+				switch href := attribute(link, "href"); href {
+				case "/operations/" + id:
+					receiptLinks++
+				case "/", "/operations", "#main-content":
+				default:
+					t.Errorf("unexpected receipt page link %q", href)
+				}
+			}
+			if receiptLinks != 1 {
+				t.Errorf("links to the local receipt = %d, want 1", receiptLinks)
+			}
+		})
+	}
+}
+
 func TestReceiptDetailPairsFieldLabelsWithValuesInMain(t *testing.T) {
 	_, doc := renderDetailPage(t, adminv1.Operation{
 		OperationID: receiptIDForTest("a"), Action: "server.stop", Phase: "Running",

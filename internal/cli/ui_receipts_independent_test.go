@@ -28,6 +28,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	const safeGuidance = "verification_failed; retryable; Continue polling this exact receipt; do not submit a replacement key."
 	const receiptETag = `"operation:` + privateUID + `:1"`
 	const receiptBodyLimit = 64 * 1024
+	const listBodyLimit = 1024 * 1024
 	const receiptListLimit = 100
 	missingID := "ao-" + strings.Repeat("2", 52)
 	missingPath := "/operations/" + missingID
@@ -86,6 +87,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		listLinks = append(listLinks, receiptPageLink{label: id, path: "/operations/" + id})
 	}
 	validList := encode(adminv1.OperationList{Version: "v1", Items: listItems[:receiptListLimit]})
+	listAtLimit := validList + strings.Repeat(" ", listBodyLimit-len(validList))
 	oversizedList := encode(adminv1.OperationList{Version: "v1", Items: listItems})
 	// Undated receipts sort by ID. The over-limit receipt has no link in the valid list.
 	listLinks = append(listLinks[:receiptListLimit-1], receiptPageLink{label: otherID, path: matchingPath})
@@ -105,6 +107,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		path         string
 		wireStatus   int
 		wireBody     string
+		wireMedia    string
 		wireETag     string
 		wireLocation string
 		wantStatus   int
@@ -155,6 +158,21 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			name: "receipt one byte over the response limit", path: matchingPath,
 			wireStatus: http.StatusOK, wireBody: receiptAtLimit + " ", wireETag: receiptETag,
 			wantStatus: http.StatusBadGateway, wantCode: "response_too_large",
+		},
+		{
+			name: "list one byte over the response limit", path: "/operations",
+			wireStatus: http.StatusOK, wireBody: listAtLimit + " ",
+			wantStatus: http.StatusBadGateway, wantCode: "response_too_large",
+		},
+		{
+			name: "valid receipt JSON served as plain text", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: receiptJSON, wireMedia: "text/plain", wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "valid list JSON served as plain text", path: "/operations",
+			wireStatus: http.StatusOK, wireBody: validList, wireMedia: "text/plain",
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
 			name: "receipt with an unexpected settings field", path: matchingPath,
@@ -283,6 +301,9 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		if caseIndex >= 0 {
 			test := cases[caseIndex]
 			if r.URL.Path == "/v1"+test.path {
+				if test.wireMedia != "" {
+					w.Header().Set("Content-Type", test.wireMedia)
+				}
 				if test.wireETag != "" {
 					w.Header().Set("ETag", test.wireETag)
 				}
@@ -311,6 +332,8 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			w.Header().Set("Set-Cookie", "upstream="+privateHeader)
 			w.Header().Set("Access-Control-Allow-Origin", "https://fixture.invalid")
 			w.Header().Set("Location", privatePath)
+			w.Header().Set("Refresh", "0; url="+privatePath)
+			w.Header().Set("Link", "<"+privatePath+`>; rel="prefetch"`)
 		}
 		switch r.URL.Path {
 		case "/v1" + matchingPath:
@@ -318,7 +341,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			_, _ = fmt.Fprint(w, receiptAtLimit)
 			return
 		case "/v1/operations":
-			_, _ = fmt.Fprint(w, validList)
+			_, _ = fmt.Fprint(w, listAtLimit)
 			return
 		}
 		http.NotFound(w, r)
@@ -363,7 +386,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 				t.Error("valid receipt control did not make one exact upstream GET")
 			}
 			assertUIHeaders(t, headers)
-			for _, name := range []string{"ETag", "Location"} {
+			for _, name := range []string{"ETag", "Location", "Refresh", "Link"} {
 				if len(headers.Values(name)) != 0 {
 					t.Errorf("upstream %s header reached the browser", name)
 				}
