@@ -19,6 +19,7 @@ var rawJSONType = reflect.TypeOf(json.RawMessage{})
 // Check field presence before decoding can turn null or omission into a zero value.
 var requiredOperationFields = map[reflect.Type]string{
 	reflect.TypeFor[adminv1.Failure]():       "retryable",
+	reflect.TypeFor[adminv1.Operation]():     "observedGeneration",
 	reflect.TypeFor[adminv1.OperationList](): "items",
 }
 
