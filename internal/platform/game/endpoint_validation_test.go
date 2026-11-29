@@ -43,31 +43,42 @@ func TestDefinitionAllowsSamePortAcrossProtocols(t *testing.T) {
 	}
 }
 
-func TestDefinitionRejectsDuplicatePortWithinPrivateScope(t *testing.T) {
+func TestDefinitionRejectsDuplicatePortAcrossPrivateEndpoints(t *testing.T) {
 	t.Parallel()
 
-	for _, scope := range []EndpointScope{ScopeAdmin, ScopeInternal} {
+	for _, scopes := range [][2]EndpointScope{
+		{ScopeAdmin, ScopeAdmin},
+		{ScopeAdmin, ScopeInternal},
+		{ScopeInternal, ScopeAdmin},
+		{ScopeInternal, ScopeInternal},
+	} {
+		tcpScope, udpScope := scopes[0], scopes[1]
 		for _, duplicate := range []Protocol{ProtocolTCP, ProtocolUDP} {
-			t.Run(string(scope)+"/"+string(duplicate), func(t *testing.T) {
+			t.Run(string(tcpScope)+"/"+string(udpScope)+"/"+string(duplicate), func(t *testing.T) {
 				const port = 8081
 				definition := validDefinition()
-				tcp := Endpoint{Name: "private-tcp", Protocol: ProtocolTCP, ContainerPort: port, Scope: scope}
-				udp := Endpoint{Name: "private-udp", Protocol: ProtocolUDP, ContainerPort: port, Scope: scope}
+				tcp := Endpoint{Name: "private-tcp", Protocol: ProtocolTCP, ContainerPort: port, Scope: tcpScope}
+				udp := Endpoint{Name: "private-udp", Protocol: ProtocolUDP, ContainerPort: port, Scope: udpScope}
 				definition.Endpoints = []Endpoint{tcp, definition.Endpoints[0], udp}
 				if err := definition.Validate(); err != nil {
-					t.Fatalf("Validate() rejected distinct protocols on a shared %s port: %v", scope, err)
+					t.Fatalf("Validate() rejected distinct protocols on shared port %d: %v", port, err)
 				}
 
 				definition.Endpoints[0].Protocol = duplicate
 				definition.Endpoints[2].Protocol = duplicate
 				err := definition.Validate()
 				if err == nil {
-					t.Fatalf("Validate() accepted two %s endpoints on %s port %d", scope, duplicate, port)
+					t.Fatalf("Validate() accepted two %s endpoints on port %d", duplicate, port)
 				}
 				for _, detail := range []string{strconv.Quote(tcp.Name), strconv.Quote(udp.Name), string(duplicate), strconv.Itoa(port)} {
 					if !strings.Contains(err.Error(), detail) {
 						t.Errorf("Validate() error = %q, want it to identify %q", err, detail)
 					}
+				}
+
+				definition.Endpoints[2].ContainerPort = port + 1
+				if err := definition.Validate(); err != nil {
+					t.Fatalf("Validate() rejected adjacent %s ports: %v", duplicate, err)
 				}
 			})
 		}
@@ -118,7 +129,7 @@ func TestDefinitionEndpointPortNames(t *testing.T) {
 			{"a12-3456-789012", true}, {"game-tcp", true}, {"a-1-b-2-c-3-d-4", true},
 			{strings.Repeat("a", 16), false}, {strings.Repeat("a", 63), false},
 			{"123", false}, {"game--tcp", false}, {"a-1-b-2-c-3--d4", false}, {"-game", false}, {"game-", false},
-			{"Game", false}, {"game_tcp", false}, {"", false},
+			{"1-game", false}, {"Game", false}, {"game_tcp", false}, {"", false},
 		} {
 			t.Run(string(scope)+"/"+strconv.Quote(test.name), func(t *testing.T) {
 				definition := validDefinition()
