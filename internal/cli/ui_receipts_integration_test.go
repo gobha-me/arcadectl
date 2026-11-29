@@ -175,7 +175,8 @@ func TestUIReceiptRefreshWaitsForCompletionEvidence(t *testing.T) {
 		return body
 	}
 	path := "/operations/" + id
-	links := assertReceiptPageLinks(t, read("/operations"), "tbody", []receiptPageLink{{label: id, path: path}})
+	wantRows := []receiptPageLink{{label: id, path: path}}
+	links := assertReceiptPageLinks(t, read("/operations"), "tbody", wantRows)
 	initial := read(links[0].path)
 	assertReceiptField(t, initial, "Reported phase", "Succeeded")
 	assertReceiptField(t, initial, "Currentness", "Current generation")
@@ -195,6 +196,11 @@ func TestUIReceiptRefreshWaitsForCompletionEvidence(t *testing.T) {
 	navigation := assertReceiptPageLinks(t, updated, "nav", []receiptPageLink{
 		{label: "Servers", path: "/"}, {label: "Operations", path: "/operations"},
 	})
+	currentList := read(navigation[1].path)
+	assertReceiptListPhase(t, currentList, id, "Succeeded")
+	listRefresh := assertReceiptPageLinks(t, currentList, "main", []receiptPageLink{
+		{label: "Refresh operations", path: "/operations"}, wantRows[0],
+	})[0]
 	serverPage := read(navigation[0].path)
 	assertReceiptCanariesAbsent(t, fixture, serverPage, []string{"server-uid", "CLI world"})
 	doc, err := html.Parse(strings.NewReader(serverPage))
@@ -228,8 +234,14 @@ func TestUIReceiptRefreshWaitsForCompletionEvidence(t *testing.T) {
 	assertReceiptField(t, stale, "Completed", completed.Format(time.RFC3339))
 	assertReceiptField(t, stale, "Currentness", "Stale or unavailable")
 	assertReceiptStatus(t, stale, "Completion unconfirmed")
+	staleList := read(listRefresh.path)
+	assertReceiptListPhase(t, staleList, id, "Succeeded (stale generation)")
+	assertReceiptPageLinks(t, staleList, "tbody", wantRows)
 
-	want := []string{"GET /v1/operations", "GET /v1" + path, "GET /v1" + path, "GET /v1/servers", "GET /v1" + path}
+	want := []string{
+		"GET /v1/operations", "GET /v1" + path, "GET /v1" + path,
+		"GET /v1/operations", "GET /v1/servers", "GET /v1" + path, "GET /v1/operations",
+	}
 	if got := fixture.snapshot()[before:]; !slices.Equal(got, want) || fixture.mutationCount() != 0 {
 		t.Fatalf("receipt refresh made %v upstream calls, want %v and no mutations", got, want)
 	}
