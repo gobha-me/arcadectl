@@ -17,6 +17,7 @@ import (
 	arcade "github.com/gobha-me/arcadectl/api/v1alpha1"
 	"golang.org/x/net/html"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 func TestUIReceiptCommandUsesRealSavedContextAndAPI(t *testing.T) {
@@ -203,6 +204,79 @@ func TestUIReceiptRefreshWaitsForCompletionEvidence(t *testing.T) {
 	want := []string{"GET /v1/operations", "GET /v1" + path, "GET /v1" + path, "GET /v1" + path}
 	if got := fixture.snapshot()[before:]; !slices.Equal(got, want) || fixture.mutationCount() != 0 {
 		t.Fatalf("receipt refresh made %v upstream calls, want %v and no mutations", got, want)
+	}
+}
+
+func TestUIReceiptDistinguishesFailureFromCancellation(t *testing.T) {
+	fixture := newUIFixture(t)
+	started := metav1.NewTime(time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC))
+	completed := metav1.NewTime(started.Add(time.Second))
+	const rawFailure = "fixture-terminal-failure-message"
+	const rawGuidance = "fixture-terminal-upstream-guidance"
+	failed := &arcade.OperationFailure{
+		Code: "target_changed", Message: rawFailure, SuggestedAction: rawGuidance,
+	}
+	cases := []struct {
+		id, uid               string
+		phase                 arcade.ArcadeOperationPhase
+		failure               *arcade.OperationFailure
+		wantFailure, guidance string
+	}{
+		{
+			id: "ao-" + strings.Repeat("a", 52), uid: "fixture-failed-receipt-uid",
+			phase: arcade.OperationPhaseFailed, failure: failed,
+			wantFailure: "target_changed; not retryable; Inspect this exact receipt and native child before another intent.",
+			guidance:    "Review the stable failure code and guidance",
+		},
+		{
+			id: "ao-" + strings.Repeat("b", 52), uid: "fixture-cancelled-receipt-uid",
+			phase: arcade.OperationPhaseCancelled, wantFailure: "None",
+			guidance: "Cancellation is not a rollback",
+		},
+	}
+	for _, test := range cases {
+		receipt := &arcade.ArcadeOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: test.id, Namespace: integrationNamespace, UID: types.UID(test.uid), Generation: 1},
+			Spec:       arcade.ArcadeOperationSpec{Version: "v1", Action: arcade.OperationServerStop},
+			Status: arcade.ArcadeOperationStatus{
+				Phase: test.phase, ObservedGeneration: 1, StartedAt: &started, CompletedAt: &completed, Failure: test.failure,
+			},
+		}
+		// Seed terminal observations without running a controller or a workload.
+		if err := fixture.store.Client.Create(context.Background(), receipt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	origin := strings.TrimSuffix(fixture.start(t, false), "/")
+	for _, test := range cases {
+		t.Run(string(test.phase), func(t *testing.T) {
+			path := "/operations/" + test.id
+			before := len(fixture.snapshot())
+			status, headers, body := uiRequest(t, http.MethodGet, origin+path, "")
+			if status != http.StatusOK {
+				t.Fatalf("receipt status = %d, want 200", status)
+			}
+			assertUIHeaders(t, headers)
+			assertReceiptCanariesAbsent(t, fixture, body+fmt.Sprint(headers), []string{
+				cases[0].uid, cases[1].uid, rawFailure, rawGuidance,
+			})
+			assertReceiptField(t, body, "Operation ID", test.id)
+			assertReceiptField(t, body, "Reported phase", string(test.phase))
+			assertReceiptField(t, body, "Currentness", "Current generation")
+			assertReceiptField(t, body, "Completed", completed.Format(time.RFC3339))
+			assertReceiptStatus(t, body, string(test.phase))
+			assertReceiptField(t, body, "Failure", test.wantFailure)
+			if !strings.Contains(body, test.guidance) {
+				t.Error("receipt omitted status-specific guidance")
+			}
+			if reads := fixture.snapshot()[before:]; !slices.Equal(reads, []string{"GET /v1" + path}) {
+				t.Errorf("upstream reads = %q, want one GET for the exact receipt", reads)
+			}
+		})
+	}
+	if fixture.mutationCount() != 0 {
+		t.Error("reading terminal receipts sent an upstream mutation")
 	}
 }
 

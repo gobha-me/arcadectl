@@ -23,10 +23,12 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	const privatePath = "/private/receipt-diagnostic-canary"
 	const privateHeader = "upstream-receipt-header-canary"
 	const privateUID = "private-receipt-uid"
+	const privateListUIDPrefix = "private-list-receipt-uid-"
 	const browserCanary = "fixture-browser-only-value"
 	const safeGuidance = "verification_failed; retryable; Continue polling this exact receipt; do not submit a replacement key."
 	const receiptETag = `"operation:` + privateUID + `:1"`
 	const receiptBodyLimit = 64 * 1024
+	const receiptListLimit = 100
 	missingID := "ao-" + strings.Repeat("2", 52)
 	missingPath := "/operations/" + missingID
 	otherID := "ao-" + strings.Repeat("z", 52)
@@ -54,7 +56,22 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	receiptJSON := encode(receipt)
 	// Trailing JSON whitespace changes the wire size without changing the receipt.
 	receiptAtLimit := receiptJSON + strings.Repeat(" ", receiptBodyLimit-len(receiptJSON))
-	validList := encode(adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{receipt}})
+	listItems := []adminv1.Operation{receipt}
+	var listLinks []receiptPageLink
+	for i := 0; i < receiptListLimit; i++ {
+		const alphabet = "abcdefghijklmnopqrstuvwxyz"
+		id := "ao-" + strings.Repeat("a", 50) + string(alphabet[i/len(alphabet)]) + string(alphabet[i%len(alphabet)])
+		item := receipt
+		item.OperationID = id
+		item.UID = privateListUIDPrefix + strconv.Itoa(i)
+		item.PollURL = "/v1/operations/" + id
+		listItems = append(listItems, item)
+		listLinks = append(listLinks, receiptPageLink{label: id, path: "/operations/" + id})
+	}
+	validList := encode(adminv1.OperationList{Version: "v1", Items: listItems[:receiptListLimit]})
+	oversizedList := encode(adminv1.OperationList{Version: "v1", Items: listItems})
+	// Undated receipts sort by ID. The over-limit receipt has no link in the valid list.
+	listLinks = append(listLinks[:receiptListLimit-1], receiptPageLink{label: otherID, path: matchingPath})
 	otherReceipt := receipt
 	otherReceipt.OperationID = "ao-" + strings.Repeat("q", 52)
 	otherReceipt.UID = "second-private-receipt-uid"
@@ -62,7 +79,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	badList := encode(adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{receipt, otherReceipt}})
 	badPollReceipt := receipt
 	badPollReceipt.PollURL = "/v1/operations/" + otherReceipt.OperationID
-	canaries := []string{privatePath, privateHeader, privateUID, otherReceipt.UID, receipt.PollURL, badPollReceipt.PollURL}
+	canaries := []string{privatePath, privateHeader, privateUID, privateListUIDPrefix, otherReceipt.UID, receipt.PollURL, badPollReceipt.PollURL}
 	cases := []struct {
 		name         string
 		path         string
@@ -86,6 +103,11 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		{
 			name: "missing receipt with conflicting identity", path: missingPath,
 			wireStatus: http.StatusNotFound, wireBody: notFoundBody(otherReceipt.OperationID),
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "missing receipt with malformed supplied identity", path: missingPath,
+			wireStatus: http.StatusNotFound, wireBody: notFoundBody(privatePath),
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
@@ -138,6 +160,11 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			name: "list with duplicate receipt identity", path: "/operations",
 			wireStatus: http.StatusOK,
 			wireBody:   encode(adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{receipt, receipt}}),
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with one receipt over the item limit", path: "/operations",
+			wireStatus: http.StatusOK, wireBody: oversizedList,
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
@@ -259,7 +286,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 				assertReceiptField(t, body, "Operation ID", otherID)
 				assertReceiptField(t, body, "Failure", safeGuidance)
 			} else {
-				assertReceiptPageLinks(t, body, "tbody", []receiptPageLink{{label: otherID, path: matchingPath}})
+				assertReceiptPageLinks(t, body, "tbody", listLinks)
 				if !strings.Contains(body, safeGuidance) {
 					t.Error("list omitted safe failure guidance from the valid receipt")
 				}
@@ -288,7 +315,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 				}
 				output := body + fmt.Sprint(headers)
 				assertReceiptCanariesAbsent(t, fixture, output, canaries)
-				if strings.Contains(output, otherID) || strings.Contains(output, otherReceipt.OperationID) {
+				if strings.Contains(output, otherID) || strings.Contains(output, otherReceipt.OperationID) || strings.Contains(output, listItems[1].OperationID) {
 					t.Error("UI error included a receipt from the invalid response")
 				}
 				if method == http.MethodHead {
