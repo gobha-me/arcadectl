@@ -283,6 +283,47 @@ func TestUIReceiptNavigationFollowsRowsAndRefreshesExactReceipt(t *testing.T) {
 	}
 }
 
+func TestUIReceiptRefreshShowsActiveDestroyPhases(t *testing.T) {
+	fixture := newUIFixture(t)
+	id := fixture.destroyParent(t)
+	path := "/operations/" + id
+	origin := strings.TrimSuffix(fixture.start(t, false), "/")
+	before := len(fixture.snapshot())
+	read := func(path string) string {
+		t.Helper()
+		status, headers, body := uiRequest(t, http.MethodGet, origin+path, "")
+		if status != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, status)
+		}
+		assertUIHeaders(t, headers)
+		fixture.assertSafe(t, body+fmt.Sprint(headers))
+		return body
+	}
+
+	list := read("/operations")
+	row := assertReceiptPageLinks(t, list, "tbody", []receiptPageLink{{label: id, path: path}})[0]
+	detail := read(row.path)
+	assertReceiptStatus(t, detail, "Awaiting confirmation")
+	for _, phase := range []arcade.ArcadeOperationPhase{arcade.OperationPhaseVerifying, arcade.OperationPhaseDeleting} {
+		// Publish the phase the controller would journal without executing it.
+		fixture.publish(t, id, phase, 1)
+		refresh := assertReceiptPageLinks(t, detail, "main", []receiptPageLink{{label: "Refresh receipt", path: path}})[0]
+		detail = read(refresh.path)
+		t.Run(string(phase), func(t *testing.T) {
+			assertReceiptField(t, detail, "Operation ID", id)
+			assertReceiptField(t, detail, "Reported phase", string(phase))
+			assertReceiptField(t, detail, "Currentness", "Current generation")
+			assertReceiptField(t, detail, "Completed", "Not recorded")
+			assertReceiptStatus(t, detail, "Running")
+		})
+	}
+
+	want := []string{"GET /v1/operations", "GET /v1" + path, "GET /v1" + path, "GET /v1" + path}
+	if got := fixture.snapshot()[before:]; !slices.Equal(got, want) || fixture.mutationCount() != 0 {
+		t.Fatalf("receipt navigation made %v upstream calls, want %v and no mutations", got, want)
+	}
+}
+
 func TestUIReceiptRefreshAfterRemovalIsRedacted(t *testing.T) {
 	fixture := newUIFixture(t)
 	id := fixture.destroyParent(t)

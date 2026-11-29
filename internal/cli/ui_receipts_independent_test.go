@@ -6,6 +6,7 @@ package cli_test
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -22,6 +23,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	const privatePath = "/private/receipt-diagnostic-canary"
 	const privateHeader = "upstream-receipt-header-canary"
 	const privateUID = "private-receipt-uid"
+	const browserCanary = "fixture-browser-only-value"
 	const safeGuidance = "verification_failed; retryable; Continue polling this exact receipt; do not submit a replacement key."
 	const receiptETag = `"operation:` + privateUID + `:1"`
 	const receiptBodyLimit = 64 * 1024
@@ -177,6 +179,24 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 				_, _ = fmt.Fprint(w, test.wireBody)
 				return
 			}
+		} else {
+			authorization := r.Header.Values("Authorization")
+			if len(authorization) != 1 || !strings.HasPrefix(authorization[0], "Bearer ") {
+				t.Error("upstream did not receive exactly one bearer credential")
+			} else if _, err := fixture.auth.Authenticate(r.Context(), strings.TrimPrefix(authorization[0], "Bearer ")); err != nil {
+				t.Error("upstream bearer did not match the saved UI context")
+			}
+			for _, name := range []string{"Cookie", "If-Match", "If-None-Match", "Origin"} {
+				if len(r.Header.Values(name)) != 0 {
+					t.Errorf("browser %s header reached the upstream API", name)
+				}
+			}
+			if !slices.Equal(r.Header.Values("Accept"), []string{"application/json"}) || r.ContentLength != 0 {
+				t.Error("upstream did not receive a bodyless JSON request")
+			}
+			w.Header().Set("Set-Cookie", "upstream="+privateHeader)
+			w.Header().Set("Access-Control-Allow-Origin", "https://fixture.invalid")
+			w.Header().Set("Location", privatePath)
 		}
 		switch r.URL.Path {
 		case "/v1" + matchingPath:
@@ -196,18 +216,44 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	}
 	localURL := strings.TrimSuffix(fixture.start(t, false), "/")
 
-	canaries = append(canaries, fixture.credentialFile, fixture.caFile)
+	canaries = append(canaries, fixture.credentialFile, fixture.caFile, browserCanary)
+	browser := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 5 * time.Second}
+	t.Cleanup(browser.CloseIdleConnections)
 	for _, path := range []string{"/operations", matchingPath} {
 		t.Run("valid control "+path, func(t *testing.T) {
 			before := len(fixture.snapshot())
-			status, headers, body := uiRequest(t, http.MethodGet, localURL+path, "")
-			if status != http.StatusOK {
-				t.Fatalf("valid receipt control returned status %d, want 200", status)
+			request, err := http.NewRequest(http.MethodGet, localURL+path, strings.NewReader(browserCanary))
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("Authorization", "Bearer "+browserCanary)
+			request.Header.Set("Cookie", "browser="+browserCanary)
+			request.Header.Set("If-Match", `"`+browserCanary+`"`)
+			request.Header.Set("If-None-Match", `"`+browserCanary+`"`)
+			request.Header.Set("Origin", "https://fixture.invalid")
+			request.Header.Set("Accept", "text/html")
+			response, err := browser.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = response.Body.Close() }()
+			bodyBytes, err := io.ReadAll(response.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, headers := string(bodyBytes), response.Header
+			if response.StatusCode != http.StatusOK {
+				t.Fatalf("valid receipt control returned status %d, want 200", response.StatusCode)
 			}
 			if calls := fixture.snapshot()[before:]; !slices.Equal(calls, []string{"GET /v1" + path}) {
 				t.Error("valid receipt control did not make one exact upstream GET")
 			}
 			assertUIHeaders(t, headers)
+			for _, name := range []string{"ETag", "Location"} {
+				if len(headers.Values(name)) != 0 {
+					t.Errorf("upstream %s header reached the browser", name)
+				}
+			}
 			assertReceiptCanariesAbsent(t, fixture, body+fmt.Sprint(headers), canaries)
 			if path == matchingPath {
 				assertReceiptField(t, body, "Operation ID", otherID)
