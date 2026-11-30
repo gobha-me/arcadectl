@@ -119,15 +119,16 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		unknownAction, unknownFailureCode, malformedCompletion.CompletedAt,
 	}
 	cases := []struct {
-		name         string
-		path         string
-		wireStatus   int
-		wireBody     string
-		wireMedia    string
-		wireETag     string
-		wireLocation string
-		wantStatus   int
-		wantCode     string
+		name          string
+		path          string
+		wireStatus    int
+		wireBody      string
+		wireMedia     string
+		wireETag      string
+		wireExtraETag string
+		wireLocation  string
+		wantStatus    int
+		wantCode      string
 	}{
 		{
 			name: "missing receipt", path: missingPath,
@@ -324,6 +325,17 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
+			name: "receipt with two identical ETag headers", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: receiptJSON, wireETag: receiptETag, wireExtraETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with a receipt ETag", path: "/operations",
+			wireStatus: http.StatusOK, wireETag: receiptETag,
+			wireBody:   encode(adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{receipt}}),
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
 			name: "receipt redirect", path: "/operations/ao-" + strings.Repeat("7", 52),
 			wireStatus: http.StatusTemporaryRedirect, wireLocation: privatePath,
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
@@ -413,6 +425,9 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 				}
 				if test.wireETag != "" {
 					w.Header().Set("ETag", test.wireETag)
+				}
+				if test.wireExtraETag != "" {
+					w.Header().Add("ETag", test.wireExtraETag)
 				}
 				if test.wireLocation != "" {
 					w.Header().Set("Location", test.wireLocation)
