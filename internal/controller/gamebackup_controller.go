@@ -115,6 +115,16 @@ func (r *GameBackupReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 		if backup.Status.Fence != nil {
 			return r.abortActive(ctx, backup, issue.reason, issue.message)
 		}
+		if r.sourceSupersededBeforeStop(ctx, backup) {
+			// The operation never changed runtime, so it ends at the newer
+			// administrator generation and releases the retained world rather
+			// than blocking that intent behind its Lease indefinitely.
+			if pending, err := r.deleteWorkerAndWait(ctx, backup); err != nil || pending {
+				return ctrl.Result{RequeueAfter: backupRequeue}, err
+			}
+			return r.finishFailure(ctx, backup, nil, arcadev1alpha1.ReasonIdentityMismatch,
+				"the source GameServer changed before the cold stop; no data was read and the newer runtime intent was left in place; create a new operation from current state")
+		}
 		return r.reportBlocked(ctx, backup, issue.reason, issue.message)
 	}
 	if err := r.acquireLease(ctx, backup, plan.DataIdentity, server.Name); err != nil {
@@ -1194,6 +1204,11 @@ func (r *GameBackupReconciler) settlePreFenceRuntime(ctx context.Context, backup
 	if server.Generation == backup.Spec.Source.Generation && server.Spec.DesiredState == arcadev1alpha1.DesiredStateRunning {
 		return false, nil
 	}
+	if supersededBeforeStop(backup, server) {
+		// The operation's stop never applied; the newer runtime intent is not
+		// owned by this backup and must not be overridden.
+		return false, nil
+	}
 	stoppedGeneration := backup.Spec.Source.Generation + 1
 	if server.Generation != stoppedGeneration && server.Generation != stoppedGeneration+1 {
 		return false, errors.New("source GameServer generation changed during backup finalization")
@@ -1205,6 +1220,31 @@ func (r *GameBackupReconciler) settlePreFenceRuntime(ctx context.Context, backup
 	}}
 	_, pending, err := r.settleRuntime(ctx, synthetic)
 	return pending, err
+}
+
+// supersededBeforeStop reports whether an administrator updated a Running
+// source after this backup resolved it but before its cold-stop write applied.
+// The backup's stop is the only update that turns generation N into N+1 with
+// Stopped intent, so N+1 with Running intent proves that stop never applied.
+// Any other unfenced generation remains uncertain and keeps existing handling.
+func supersededBeforeStop(backup *arcadev1alpha1.GameBackup, server *arcadev1alpha1.GameServer) bool {
+	return backup.Status.Fence == nil && backup.Status.Source != nil &&
+		backup.Spec.Source.DesiredState == arcadev1alpha1.DesiredStateRunning &&
+		string(server.UID) == backup.Spec.Source.UID &&
+		server.Generation == backup.Spec.Source.Generation+1 &&
+		server.Spec.DesiredState == arcadev1alpha1.DesiredStateRunning
+}
+
+func (r *GameBackupReconciler) sourceSupersededBeforeStop(ctx context.Context, backup *arcadev1alpha1.GameBackup) bool {
+	if backup.Status.Fence != nil || backup.Status.Source == nil {
+		return false
+	}
+	server := &arcadev1alpha1.GameServer{}
+	key := types.NamespacedName{Namespace: backup.Namespace, Name: backup.Spec.Source.Name}
+	if err := r.directReader().Get(ctx, key, server); err != nil {
+		return false
+	}
+	return supersededBeforeStop(backup, server)
 }
 
 func (r *GameBackupReconciler) deleteWorkerAndWait(ctx context.Context, backup *arcadev1alpha1.GameBackup) (bool, error) {
