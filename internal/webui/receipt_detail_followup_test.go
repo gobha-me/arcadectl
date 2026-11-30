@@ -17,6 +17,8 @@ func TestOperationDetailRequiresWellFormedCompletionTimestamp(t *testing.T) {
 		{"single-digit hour", "2026-11-23T7:00:01Z", "Completion unconfirmed"},
 		{"decimal point", "2026-11-23T07:00:01.5Z", "Completed successfully"},
 		{"decimal comma", "2026-11-23T07:00:01,5Z", "Completion unconfirmed"},
+		{"nanosecond precision", "2026-11-23T07:00:01.123456789Z", "Completed successfully"},
+		{"subnanosecond precision", "2026-11-23T07:00:01.1234567891Z", "Completion unconfirmed"},
 		{"numeric offset", "2026-11-23T07:00:01+05:30", "Completed successfully"},
 		{"offset hour out of range", "2026-11-23T07:00:01+24:00", "Completion unconfirmed"},
 		{"offset minute out of range", "2026-11-23T07:00:01+00:60", "Completion unconfirmed"},

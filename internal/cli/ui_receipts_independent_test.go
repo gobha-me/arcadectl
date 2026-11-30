@@ -64,6 +64,9 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	currentSuccess := futureReceipt
 	currentSuccess.ObservedGeneration = currentSuccess.Generation
 	currentSuccess.Failure = nil
+	// The API allows omitted timestamps, but a timestamp field that is present must be a string.
+	nullStartedAt := strings.TrimSuffix(encode(currentSuccess), "}") + `,"startedAt":null}`
+	nullCompletedAt := strings.TrimSuffix(receiptJSON, "}") + `,"completedAt":null}`
 	// A last-value-wins decoder would classify this ambiguous receipt as current success.
 	ambiguousSuccess := strings.Replace(encode(currentSuccess), `"observedGeneration":1`, `"observedGeneration":0,"observedGeneration":1`, 1)
 	newlyAdmitted := receipt
@@ -254,6 +257,17 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		{
 			name: "successful receipt with a malformed completion timestamp", path: matchingPath,
 			wireStatus: http.StatusOK, wireBody: encode(malformedCompletion), wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "successful receipt with a null start timestamp", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: nullStartedAt, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with a null completion timestamp after a valid row", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + nullCompletedAt + "]}",
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
