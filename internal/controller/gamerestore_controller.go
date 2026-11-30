@@ -124,11 +124,6 @@ func (r *GameRestoreReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 		}
 		return ctrl.Result{}, r.releaseRestoreLeases(ctx, restore)
 	}
-	if restore.Status.Phase == "" {
-		return ctrl.Result{}, r.writeRestoreStatus(ctx, restore, arcadev1alpha1.DataPhasePending, func(updated *arcadev1alpha1.GameRestore) {
-			r.setRestoreCondition(updated, arcadev1alpha1.ConditionOperationAccepted, metav1.ConditionTrue, arcadev1alpha1.ReasonOperationAccepted, "the immutable restore request was accepted")
-		})
-	}
 	if restore.Spec.CancelRequested {
 		if restore.Status.ActivationStartedAt != nil {
 			if restore.Status.Phase != arcadev1alpha1.DataPhaseRollingBack {
@@ -141,6 +136,11 @@ func (r *GameRestoreReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 				r.setRestoreCondition(updated, arcadev1alpha1.ConditionOperationComplete, metav1.ConditionFalse, arcadev1alpha1.ReasonOperationCancelled, "cancellation is stopping workers before settling the previous world")
 			})
 		}
+	}
+	if restore.Status.Phase == "" {
+		return ctrl.Result{}, r.writeRestoreStatus(ctx, restore, arcadev1alpha1.DataPhasePending, func(updated *arcadev1alpha1.GameRestore) {
+			r.setRestoreCondition(updated, arcadev1alpha1.ConditionOperationAccepted, metav1.ConditionTrue, arcadev1alpha1.ReasonOperationAccepted, "the immutable restore request was accepted")
+		})
 	}
 	switch restore.Status.Phase {
 	case arcadev1alpha1.DataPhasePending, arcadev1alpha1.DataPhaseBlocked:
