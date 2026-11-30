@@ -7,15 +7,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
 	"github.com/gobha-me/arcadectl/internal/cli"
 	"golang.org/x/net/html"
 )
@@ -45,9 +52,9 @@ func (out *uiOutput) text() string {
 
 type uiFixture struct {
 	*integrationFixture
-	mu       sync.Mutex
-	requests []string
-	fail     bool
+	mu                 sync.Mutex
+	requests           []string
+	serverListResponse http.HandlerFunc
 }
 
 func newUIFixture(t *testing.T) *uiFixture {
@@ -57,13 +64,11 @@ func newUIFixture(t *testing.T) *uiFixture {
 	// verified TLS client, listener, guards and renderer are production code.
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fixture.mu.Lock()
-		fixture.requests = append(fixture.requests, r.Method+" "+r.URL.Path)
-		fail := fixture.fail
+		fixture.requests = append(fixture.requests, r.Method+" "+r.URL.RequestURI())
+		serverListResponse := fixture.serverListResponse
 		fixture.mu.Unlock()
-		if fail && r.URL.Path == "/v1/servers" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = fmt.Fprintf(w, `{"version":"v1","code":"unavailable","suggestedAction":%q}`, integrationRawCanary+fixture.credentialFile)
+		if serverListResponse != nil && r.URL.Path == "/v1/servers" {
+			serverListResponse.ServeHTTP(w, r)
 			return
 		}
 		fixture.server.Config.Handler.ServeHTTP(w, r)
@@ -82,18 +87,19 @@ func (fixture *uiFixture) snapshot() []string {
 	return append([]string(nil), fixture.requests...)
 }
 
-func (fixture *uiFixture) start(t *testing.T, jsonOutput bool) string {
+func (fixture *uiFixture) start(t *testing.T, jsonOutput bool, uiFlags ...string) string {
 	t.Helper()
-	return fixture.startWithTimeout(t, jsonOutput, 5*time.Second)
+	return fixture.startWithTimeout(t, jsonOutput, 5*time.Second, uiFlags...)
 }
 
-func (fixture *uiFixture) startWithTimeout(t *testing.T, jsonOutput bool, timeout time.Duration) string {
+func (fixture *uiFixture) startWithTimeout(t *testing.T, jsonOutput bool, timeout time.Duration, uiFlags ...string) string {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	out := &uiOutput{ready: make(chan string, 2)}
 	var stderr bytes.Buffer
 	done := make(chan int, 1)
 	args := []string{"--context", "ui-fixture", "--timeout", timeout.String(), "ui"}
+	args = append(args, uiFlags...)
 	if jsonOutput {
 		args = append([]string{"--output", "json"}, args...)
 	}
@@ -116,11 +122,11 @@ func (fixture *uiFixture) startWithTimeout(t *testing.T, jsonOutput bool, timeou
 	select {
 	case output := <-out.ready:
 		if jsonOutput {
-			var result struct{ Version, URL string }
-			if json.Unmarshal([]byte(output), &result) != nil || result.Version != "v1" {
-				t.Fatal("UI did not print versioned listener metadata")
+			var result map[string]string
+			if json.Unmarshal([]byte(output), &result) != nil || len(result) != 2 || result["version"] != "v1" || result["url"] == "" {
+				t.Fatal("UI JSON announcement must contain only the version and listener URL")
 			}
-			return result.URL
+			return result["url"]
 		}
 		return strings.TrimSpace(output)
 	case <-time.After(5 * time.Second):
@@ -138,6 +144,11 @@ func uiRequest(t *testing.T, method, url, host string) (int, http.Header, string
 	if host != "" {
 		request.Host = host
 	}
+	return uiRoundTrip(t, request)
+}
+
+func uiRoundTrip(t *testing.T, request *http.Request) (int, http.Header, string) {
+	t.Helper()
 	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 5 * time.Second}
 	defer client.CloseIdleConnections()
 	response, err := client.Do(request)
@@ -172,11 +183,20 @@ func TestUICommandServesStatusThroughVerifiedAPI(t *testing.T) {
 	for _, jsonOutput := range []bool{false, true} {
 		t.Run(fmt.Sprint(jsonOutput), func(t *testing.T) {
 			fixture := newUIFixture(t)
+			// Make the default context point at the other TLS fixture. The UI
+			// must honor the explicitly selected context for both API requests.
+			if code, _, _ := fixture.run(t, "context", "use", "fixture"); code != 0 {
+				t.Fatalf("could not select the alternate context: exit %d", code)
+			}
+			beforeStart := len(fixture.snapshot())
 			url := fixture.start(t, jsonOutput)
 			if !strings.HasPrefix(url, "http://127.0.0.1:") {
 				t.Fatal("default listener is not IPv4 loopback")
 			}
-			before := len(fixture.snapshot())
+			started := fixture.snapshot()
+			if !slices.Equal(started[beforeStart:], []string{"GET /v1/auth/self"}) {
+				t.Fatal("UI startup must make only the saved-context identity check")
+			}
 			status, headers, body := uiRequest(t, http.MethodGet, url, "")
 			if status != 200 || !strings.Contains(body, "factory") || !strings.Contains(body, "Stopped") {
 				t.Fatalf("status page = %d without expected server projection", status)
@@ -188,24 +208,222 @@ func TestUICommandServesStatusThroughVerifiedAPI(t *testing.T) {
 					t.Fatal("UI leaked private context, identity, or settings")
 				}
 			}
+			afterGet := fixture.snapshot()
+			if !slices.Equal(afterGet[len(started):], []string{"GET /v1/servers"}) {
+				t.Fatal("GET must make exactly one GET /v1/servers upstream request")
+			}
 			status, headers, body = uiRequest(t, http.MethodHead, url, "")
 			if status != 200 || body != "" {
 				t.Fatal("HEAD did not preserve status without a body")
 			}
 			assertUIHeaders(t, headers)
-			requests := fixture.snapshot()[before:]
-			if len(requests) != 2 {
-				t.Fatalf("upstream read count = %d, want 2", len(requests))
-			}
-			for _, request := range requests {
-				if request != "GET /v1/servers" {
-					t.Fatal("UI contacted an unapproved upstream method or route")
-				}
+			fixture.assertSafe(t, fmt.Sprint(headers))
+			if requests := fixture.snapshot()[len(afterGet):]; !slices.Equal(requests, []string{"GET /v1/servers"}) {
+				t.Fatal("HEAD must make exactly one GET /v1/servers upstream request")
 			}
 			if fixture.mutationCount() != 0 {
 				t.Fatal("status page mutated the API")
 			}
 		})
+	}
+}
+
+func TestUICommandKeepsUpstreamListResponsesPrivate(t *testing.T) {
+	fixture := newUIFixture(t)
+	url := fixture.start(t, false)
+	fixture.auth.mu.Lock()
+	wantBearer := fixture.auth.credential.Token
+	fixture.auth.mu.Unlock()
+
+	for _, test := range []struct {
+		name        string
+		readyReason string
+		reflectBody bool
+		wantStatus  int
+		wantText    string
+	}{
+		{"successful list with private headers", "AwaitingStart", false, http.StatusOK, "AwaitingStart"},
+		{"successful list with private body", "", true, http.StatusBadGateway, "Error: invalid_response</p>"},
+		{"fresh snapshot after rejection", "StartupScheduled", false, http.StatusOK, "StartupScheduled"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture.mu.Lock()
+			fixture.serverListResponse = func(w http.ResponseWriter, r *http.Request) {
+				bearer, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+				if bearer == "" || bearer != wantBearer {
+					t.Error("upstream list request omitted the saved fixture credential")
+				}
+				reason := test.readyReason
+				if test.reflectBody {
+					// The Ready reason is a field that the UI normally displays.
+					reason = bearer
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Upstream-Fixture-Token", bearer)
+				http.SetCookie(w, &http.Cookie{Name: "fixture-session", Value: bearer})
+				list := adminv1.ServerList{Version: "v1", Items: []adminv1.Server{{
+					Version: "v1", Name: "factory", UID: "server-uid", Generation: 1,
+					Game: "factorio", ImageDigest: "sha256:" + strings.Repeat("1", 64),
+					DesiredState: "Stopped", Phase: "Stopped",
+					Conditions: []adminv1.Condition{{Type: "Ready", Status: "False", Reason: reason}},
+				}}}
+				if err := json.NewEncoder(w).Encode(list); err != nil {
+					t.Error("could not write fixture server list")
+				}
+			}
+			fixture.mu.Unlock()
+
+			before := len(fixture.snapshot())
+			status, headers, body := uiRequest(t, http.MethodGet, url, "")
+			fixture.assertSafe(t, body+fmt.Sprint(headers))
+			assertUIHeaders(t, headers)
+			if headers.Get("X-Upstream-Fixture-Token") != "" {
+				t.Error("UI forwarded a private upstream header")
+			}
+			if status != test.wantStatus || !strings.Contains(body, test.wantText) {
+				t.Fatalf("UI returned %d, want %d with %q", status, test.wantStatus, test.wantText)
+			}
+			if !slices.Equal(fixture.snapshot()[before:], []string{"GET /v1/servers"}) {
+				t.Error("UI did not make exactly one GET /v1/servers request")
+			}
+		})
+	}
+}
+
+func TestUICommandRefusesRevokedSavedCredential(t *testing.T) {
+	fixture := newUIFixture(t)
+	fixture.auth.mu.Lock()
+	fixture.auth.credential.Token = ""
+	fixture.auth.mu.Unlock()
+
+	before := len(fixture.snapshot())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var out, stderr bytes.Buffer
+	code := cli.Run(ctx, []string{"--context", "ui-fixture", "--output", "json", "ui"}, cli.Options{
+		Out: &out, Err: &stderr, ConfigDir: fixture.config, StateDir: fixture.state,
+	})
+	fixture.assertSafe(t, out.String()+stderr.String())
+	if code != 3 || !strings.Contains(stderr.String(), `"reason":"unauthenticated"`) {
+		t.Errorf("revoked credential exit = %d, want 3 with unauthenticated reason", code)
+	}
+	if out.Len() != 0 {
+		t.Error("UI announced a listener after saved-context verification failed")
+	}
+	if !slices.Equal(fixture.snapshot()[before:], []string{"GET /v1/auth/self"}) {
+		t.Error("UI made requests beyond checking the saved context identity")
+	}
+}
+
+func TestUICommandHandlesCredentialRevokedAfterStartup(t *testing.T) {
+	fixture := newUIFixture(t)
+	url := fixture.start(t, false)
+
+	fixture.auth.mu.Lock()
+	acceptedToken := fixture.auth.credential.Token
+	fixture.auth.credential.Token = ""
+	fixture.auth.mu.Unlock()
+
+	before := len(fixture.snapshot())
+	status, headers, body := uiRequest(t, http.MethodGet, url, "")
+	fixture.assertSafe(t, body+fmt.Sprint(headers))
+	assertUIHeaders(t, headers)
+	if status != http.StatusBadGateway || !strings.Contains(body, "Error: unauthenticated</p>") || !strings.Contains(body, "arcadectl server status") {
+		t.Errorf("revoked credential returned %d, want 502 with unauthenticated and recovery guidance", status)
+	}
+	assertUIErrorDocument(t, body)
+	if headers.Get("WWW-Authenticate") != "" {
+		t.Error("UI forwarded the upstream authentication challenge")
+	}
+	if !slices.Equal(fixture.snapshot()[before:], []string{"GET /v1/servers"}) {
+		t.Error("revoked credential request did not make exactly one GET /v1/servers request")
+	}
+
+	fixture.auth.mu.Lock()
+	fixture.auth.credential.Token = acceptedToken
+	fixture.auth.mu.Unlock()
+
+	before = len(fixture.snapshot())
+	status, headers, body = uiRequest(t, http.MethodGet, url, "")
+	fixture.assertSafe(t, body+fmt.Sprint(headers))
+	assertUIHeaders(t, headers)
+	if status != http.StatusOK || !strings.Contains(body, "factory") {
+		t.Errorf("restored credential returned %d, want 200 with the current server list", status)
+	}
+	if !slices.Equal(fixture.snapshot()[before:], []string{"GET /v1/servers"}) {
+		t.Error("recovery request did not make exactly one GET /v1/servers request")
+	}
+}
+
+func TestUICommandReportsOccupiedListenAddress(t *testing.T) {
+	fixture := newUIFixture(t)
+	occupied, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = occupied.Close() }()
+
+	before := len(fixture.snapshot())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var out, stderr bytes.Buffer
+	code := cli.Run(ctx, []string{"--context", "ui-fixture", "--output", "json", "ui", "--listen", occupied.Addr().String()}, cli.Options{
+		Out: &out, Err: &stderr, ConfigDir: fixture.config, StateDir: fixture.state,
+	})
+	fixture.assertSafe(t, out.String()+stderr.String())
+	if code != 1 || !strings.Contains(stderr.String(), `"code":"local_io"`) {
+		t.Fatalf("occupied listen address exit = %d, want 1 with local_io", code)
+	}
+	if out.Len() != 0 {
+		t.Error("failed bind announced a listener")
+	}
+	for _, request := range fixture.snapshot()[before:] {
+		if request != "GET /v1/auth/self" {
+			t.Error("failed bind contacted the API beyond the identity check")
+		}
+	}
+}
+
+func TestUICommandServesOnIPv6Loopback(t *testing.T) {
+	probe, err := net.Listen("tcp6", "[::1]:0")
+	if errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EADDRNOTAVAIL) {
+		t.Skip("IPv6 loopback is unavailable")
+	}
+	if err != nil {
+		t.Fatalf("check IPv6 loopback: %v", err)
+	}
+	if err := probe.Close(); err != nil {
+		t.Fatalf("close IPv6 probe: %v", err)
+	}
+
+	fixture := newUIFixture(t)
+	listenerURL := fixture.start(t, false, "--listen", "[::1]:0")
+	endpoint, err := url.Parse(listenerURL)
+	if err != nil || endpoint.Scheme != "http" || endpoint.Path != "/" {
+		t.Fatal("UI did not announce an HTTP root URL")
+	}
+	address, err := netip.ParseAddrPort(endpoint.Host)
+	if err != nil || address.Addr() != netip.IPv6Loopback() || address.Port() == 0 {
+		t.Fatal("UI did not announce a bound IPv6 loopback address")
+	}
+
+	before := len(fixture.snapshot())
+	alternateHost := "[0:0:0:0:0:0:0:1]:" + endpoint.Port()
+	status, headers, body := uiRequest(t, http.MethodGet, listenerURL, alternateHost)
+	fixture.assertSafe(t, body+fmt.Sprint(headers))
+	assertUIHeaders(t, headers)
+	if status != http.StatusForbidden || len(fixture.snapshot()) != before {
+		t.Fatalf("alternate IPv6 Host returned %d or reached the API, want 403 without an API call", status)
+	}
+
+	status, headers, body = uiRequest(t, http.MethodGet, listenerURL, "")
+	fixture.assertSafe(t, body+fmt.Sprint(headers))
+	assertUIHeaders(t, headers)
+	if status != http.StatusOK || !strings.Contains(body, "factory") {
+		t.Fatalf("IPv6 status page returned %d, want 200 with the fixture server", status)
+	}
+	if !slices.Equal(fixture.snapshot()[before:], []string{"GET /v1/servers"}) {
+		t.Error("IPv6 listener did not make exactly one GET /v1/servers request")
 	}
 }
 
@@ -221,6 +439,7 @@ func TestUIListenerGuardsBeforeAnyAPIRead(t *testing.T) {
 		{"GET", "v1/servers", "", 404}, {"GET", "x", "", 404},
 		{"GET", "?x=1", "", 404}, {"GET", "?", "", 404}, {"GET", "%2f", "", 404},
 		{"GET", "", "foreign.example:1234", 403}, {"HEAD", "", "foreign.example:1234", 403},
+		{"GET", "", "127.0.0.1", 403}, {"GET", "", "127.0.0.1:0", 403},
 	} {
 		t.Run(test.method+test.suffix+test.host, func(t *testing.T) {
 			before := len(fixture.snapshot())
@@ -238,23 +457,99 @@ func TestUIListenerGuardsBeforeAnyAPIRead(t *testing.T) {
 			}
 		})
 	}
+	t.Run("OPTIONS asterisk", func(t *testing.T) {
+		before := len(fixture.snapshot())
+		request, err := http.NewRequest(http.MethodOptions, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Exercise net/http's server-wide OPTIONS handling on the actual UI listener.
+		request.URL.Path = "*"
+		status, headers, body := uiRoundTrip(t, request)
+		if status != http.StatusMethodNotAllowed {
+			t.Fatalf("OPTIONS * status = %d, want 405", status)
+		}
+		if len(fixture.snapshot()) != before {
+			t.Fatal("OPTIONS * contacted the API")
+		}
+		fixture.assertSafe(t, body+fmt.Sprint(headers))
+		assertUIHeaders(t, headers)
+		if headers.Get("Allow") != "GET, HEAD" {
+			t.Fatal("OPTIONS * refused without an Allow header")
+		}
+	})
 }
 
 func TestUIAPIErrorIsAccessibleAndRedacted(t *testing.T) {
 	fixture := newUIFixture(t)
 	url := fixture.start(t, false)
-	fixture.mu.Lock()
-	fixture.fail = true
-	fixture.mu.Unlock()
-	status, headers, body := uiRequest(t, "GET", url, "")
-	if status != 502 || !strings.Contains(body, "Error: unavailable") || !strings.Contains(body, "arcadectl server status") {
-		t.Fatal("API failure lost stable code or recovery guidance")
+	fixture.auth.mu.Lock()
+	wantBearer := fixture.auth.credential.Token
+	fixture.auth.mu.Unlock()
+	for _, test := range []struct {
+		name          string
+		upstreamCode  string
+		wantCode      string
+		status        int
+		reflectBearer bool
+	}{
+		{"unavailable", "unavailable", "unavailable", http.StatusServiceUnavailable, false},
+		{"internal", "internal", "internal", http.StatusInternalServerError, false},
+		{"credential reflected in error body", "unavailable", "invalid_response", http.StatusServiceUnavailable, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture.mu.Lock()
+			fixture.serverListResponse = func(w http.ResponseWriter, r *http.Request) {
+				bearer, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+				if bearer == "" || bearer != wantBearer {
+					t.Error("UI read omitted the saved fixture credential")
+				}
+				diagnostic := integrationRawCanary + " " + fixture.credentialFile
+				if test.reflectBearer {
+					diagnostic += " " + bearer
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Upstream-Fixture-Token", bearer)
+				w.WriteHeader(test.status)
+				_ = json.NewEncoder(w).Encode(adminv1.Error{
+					Version: "v1", Code: test.upstreamCode, SuggestedAction: diagnostic,
+				})
+			}
+			fixture.mu.Unlock()
+
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				before := len(fixture.snapshot())
+				status, headers, body := uiRequest(t, method, url, "")
+				if status != http.StatusBadGateway {
+					t.Fatalf("%s returned %d, want 502", method, status)
+				}
+				requests := fixture.snapshot()[before:]
+				if len(requests) != 1 || requests[0] != "GET /v1/servers" {
+					t.Fatalf("%s did not make exactly one GET /v1/servers request", method)
+				}
+				response := body + fmt.Sprint(headers)
+				fixture.assertSafe(t, response)
+				if strings.Contains(response, fixture.credentialFile) {
+					t.Fatal("UI error response exposed the credential file path")
+				}
+				assertUIHeaders(t, headers)
+				if method == http.MethodHead {
+					if body != "" {
+						t.Fatal("HEAD error wrote a body")
+					}
+					continue
+				}
+				if !strings.Contains(body, "Error: "+test.wantCode+"</p>") || !strings.Contains(body, "arcadectl server status") {
+					t.Fatalf("API failure lost code %q or recovery guidance", test.wantCode)
+				}
+				assertUIErrorDocument(t, body)
+			}
+		})
 	}
-	assertUIHeaders(t, headers)
-	fixture.assertSafe(t, body+fmt.Sprint(headers))
-	if strings.Contains(body, fixture.credentialFile) {
-		t.Fatal("raw API error path reached HTML")
-	}
+}
+
+func assertUIErrorDocument(t *testing.T, body string) {
+	t.Helper()
 	document, err := html.Parse(strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -284,14 +579,10 @@ func TestUIAPIErrorIsAccessibleAndRedacted(t *testing.T) {
 	if h1 != 1 || !main || !skip || !alert || !english {
 		t.Fatal("error page lost accessible structure")
 	}
-	status, _, body = uiRequest(t, "HEAD", url, "")
-	if status != 502 || body != "" {
-		t.Fatal("HEAD failure drift")
-	}
 }
 
 func TestUIRejectsNonLiteralOrNonLoopbackAddressesBeforeContextAccess(t *testing.T) {
-	for _, address := range []string{"0.0.0.0:0", "[::]:0", "192.0.2.1:0", "localhost:0", ":0", "127.0.0.1", "127.0.0.1:-1", "127.0.0.1:65536", "127.0.0.1:http", "127.0.0.1:", "[::1%lo]:0"} {
+	for _, address := range []string{"0.0.0.0:0", "[::]:0", "192.0.2.1:0", "localhost:0", ":0", "127.0.0.1", "127.0.0.1:-1", "127.0.0.1:65536", "127.0.0.1:http", "127.0.0.1:", "[::1%lo]:0", "127.0.0.1:80", "127.0.0.1:080", "[::1]:80"} {
 		t.Run(address, func(t *testing.T) {
 			var out, stderr bytes.Buffer
 			code := cli.Run(context.Background(), []string{"--output", "json", "ui", "--listen", address}, cli.Options{Out: &out, Err: &stderr, ConfigDir: "/unavailable", StateDir: "/unavailable"})

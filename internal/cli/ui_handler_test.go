@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
@@ -56,6 +57,64 @@ func (fixture *uiTLSReadFixture) count() int {
 	return len(fixture.paths)
 }
 
+type uiReadFunc func(context.Context, string, any) (string, error)
+
+func (read uiReadFunc) Read(ctx context.Context, path string, out any) (string, error) {
+	return read(ctx, path, out)
+}
+
+func TestUIReadDeadlineDoesNotCancelParentRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = time.Second
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+		handler := &uiHandler{
+			host:    request.Host,
+			timeout: timeout,
+			client: uiReadFunc(func(ctx context.Context, _ string, _ any) (string, error) {
+				deadline, ok := ctx.Deadline()
+				if !ok || !deadline.Equal(time.Now().Add(timeout)) {
+					t.Fatal("status read did not inherit the configured read deadline")
+				}
+				<-ctx.Done()
+				if ctx.Err() != context.DeadlineExceeded {
+					t.Fatalf("read context ended with %v, want deadline exceeded", ctx.Err())
+				}
+				return "", &adminclient.Error{Code: "request_timeout"}
+			}),
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusBadGateway || !strings.Contains(response.Body.String(), "Error: request_timeout</p>") {
+			t.Errorf("timed-out read status = %d, want 502 with request_timeout", response.Code)
+		}
+		if err := request.Context().Err(); err != nil {
+			t.Errorf("read deadline canceled parent request: %v", err)
+		}
+	})
+}
+
+func TestUIReadStopsWhenRequestIsCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	request := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+	handler := &uiHandler{
+		host:    request.Host,
+		timeout: time.Minute,
+		client: uiReadFunc(func(readContext context.Context, _ string, _ any) (string, error) {
+			cancel()
+			if readContext.Err() != context.Canceled {
+				t.Fatal("canceling the request did not cancel its upstream read")
+			}
+			return "", &adminclient.Error{Code: "interrupted"}
+		}),
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadGateway || !strings.Contains(response.Body.String(), "Error: interrupted</p>") {
+		t.Errorf("canceled read status = %d, want 502 with interrupted", response.Code)
+	}
+}
+
 func TestUIHandlerWithTLSReadDependency(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		if request.Method != "GET" || request.URL.Path != "/v1/servers" {
@@ -66,7 +125,8 @@ func TestUIHandlerWithTLSReadDependency(t *testing.T) {
 	defer upstream.Close()
 	fixture := &uiTLSReadFixture{server: upstream}
 	local := httptest.NewUnstartedServer(nil)
-	local.Config.Handler = &uiHandler{client: fixture, host: local.Listener.Addr().String(), timeout: time.Second}
+	handler := &uiHandler{client: fixture, host: local.Listener.Addr().String(), timeout: time.Second}
+	local.Config.Handler = handler
 	local.Start()
 	defer local.Close()
 	for _, test := range []struct {
@@ -144,7 +204,32 @@ func TestUIHandlerWithTLSReadDependency(t *testing.T) {
 		if response.StatusCode != 502 || !strings.Contains(string(body), "Error: "+test.code) || !strings.Contains(string(body), "arcadectl server status") || strings.Contains(string(body), "RAW-PRIVATE-CANARY") {
 			t.Fatal("error response lost stable guidance or redaction")
 		}
+		if test.code == "credential_expired" && !strings.Contains(string(body), "restart the UI") {
+			t.Fatal("expired credential guidance omitted the restart required to load a renewed credential")
+		}
 		assertUIErrorStructure(t, string(body))
+	}
+	for _, test := range []struct {
+		name   string
+		err    error
+		status int
+	}{
+		{"success", nil, http.StatusOK},
+		{"API error", &adminclient.Error{Code: "internal"}, http.StatusBadGateway},
+	} {
+		t.Run("HEAD handler writes/"+test.name, func(t *testing.T) {
+			fixture.mu.Lock()
+			fixture.err = test.err
+			fixture.mu.Unlock()
+			request := httptest.NewRequest(http.MethodHead, "/", nil)
+			request.Host = handler.host
+			// A wire response would hide body writes because net/http suppresses them for HEAD.
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != test.status || response.Body.Len() != 0 {
+				t.Fatalf("HEAD handler status = %d, want %d with zero body bytes; wrote %d bytes", response.Code, test.status, response.Body.Len())
+			}
+		})
 	}
 }
 
@@ -189,7 +274,7 @@ func assertUIErrorStructure(t *testing.T, body string) {
 }
 
 func TestUIAddressAndStableErrorAllowlist(t *testing.T) {
-	for _, address := range []string{"127.0.0.1:0", "127.0.0.2:65535", "[::1]:0"} {
+	for _, address := range []string{"127.0.0.1:0", "127.0.0.1:79", "127.0.0.1:81", "127.0.0.2:65535", "[::1]:0"} {
 		if !validUIAddress(address) {
 			t.Errorf("literal loopback rejected: %s", address)
 		}
@@ -199,7 +284,7 @@ func TestUIAddressAndStableErrorAllowlist(t *testing.T) {
 			t.Errorf("unsafe address accepted: %s", address)
 		}
 	}
-	for _, code := range []string{"credential_expired", "credential_unavailable", "context_changed", "tls_unavailable", "request_timeout", "interrupted", "response_too_large", "invalid_response", "unauthenticated", "forbidden", "unavailable", "not_found"} {
+	for _, code := range []string{"credential_expired", "credential_unavailable", "context_changed", "tls_unavailable", "request_timeout", "interrupted", "response_too_large", "invalid_response", "unauthenticated", "forbidden", "unavailable", "internal", "not_found"} {
 		if got := uiReadError(&adminclient.Error{Code: code}); got != code {
 			t.Errorf("stable read code %s mapped to %s", code, got)
 		}

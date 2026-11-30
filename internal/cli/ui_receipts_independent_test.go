@@ -353,7 +353,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			name: "list service error", path: "/operations",
 			wireStatus: http.StatusInternalServerError,
 			wireBody:   fmt.Sprintf(`{"version":"v1","code":"internal","suggestedAction":%q}`, privatePath),
-			wantStatus: http.StatusBadGateway, wantCode: "api_unavailable",
+			wantStatus: http.StatusBadGateway, wantCode: "internal",
 		},
 		{
 			name: "missing operations list", path: "/operations",

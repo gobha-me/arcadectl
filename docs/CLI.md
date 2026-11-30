@@ -165,6 +165,7 @@ After login, run `arcadectl --context evaluation ui` and open the printed local
 URL. The default `127.0.0.1:0` selects an available loopback port. To select one,
 use `arcadectl ui --listen 127.0.0.1:8080`; literal IPv6 loopback (`[::1]:0`) is
 also accepted. Hostnames, wildcard binds and non-loopback addresses are refused.
+Port 80 is unsupported because browsers omit the default HTTP port from `Host`.
 `--output json` prints a versioned object containing the URL. The command serves
 until interrupted; `--timeout` bounds each API read, not the listener lifetime.
 
