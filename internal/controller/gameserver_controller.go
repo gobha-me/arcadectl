@@ -847,7 +847,7 @@ func (r *GameServerReconciler) reconcileDeployment(ctx context.Context, server *
 func (r *GameServerReconciler) reconcileService(ctx context.Context, desired *corev1.Service) (*corev1.Service, error) {
 	existing := &corev1.Service{}
 	key := client.ObjectKeyFromObject(desired)
-	if err := r.Get(ctx, key, existing); err != nil {
+	if err := r.runtimeReader().Get(ctx, key, existing); err != nil {
 		if apierrors.IsNotFound(err) {
 			created := desired.DeepCopy()
 			if err := r.Create(ctx, created); err != nil {
@@ -862,13 +862,27 @@ func (r *GameServerReconciler) reconcileService(ctx context.Context, desired *co
 	}
 
 	updated := desired.DeepCopy()
+	// Apply must update this exact observed Service, not upsert a new identity
+	// if it disappears between observation and the write.
+	updated.UID = existing.UID
 	if err := r.Patch(ctx, updated, client.Apply, client.FieldOwner("arcadectl-controller"), client.ForceOwnership); err != nil {
 		return nil, fmt.Errorf("apply player service %s: %w", key, err)
 	}
+	// The manager cache may still hold a withdrawn LoadBalancer ingress after
+	// Apply. Player readiness requires a live observation of the exact applied
+	// Service; never borrow a cached address.
 	actual := &corev1.Service{}
-	if err := r.Get(ctx, key, actual); err != nil {
+	if err := r.runtimeReader().Get(ctx, key, actual); err != nil {
 		return nil, fmt.Errorf("read applied player service %s: %w", key, err)
 	}
+	if (updated.UID != "" && updated.UID != existing.UID) || actual.UID != existing.UID {
+		return nil, fmt.Errorf("applied player service %s changed identity", key)
+	}
+	if err := requireControlledBy(actual, desired.OwnerReferences[0]); err != nil {
+		return nil, fmt.Errorf("refuse applied player service %s: %w", key, err)
+	}
+	// A terminating Service is returned so endpoint observation reports the
+	// player endpoint pending with an empty endpoint list.
 	return actual, nil
 }
 
