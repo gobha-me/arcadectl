@@ -32,6 +32,14 @@ func TestOperationDetailGuidanceReflectsCompletionEvidence(t *testing.T) {
 			},
 		},
 		{
+			// The receipt writer clears failure evidence on success. A terminal
+			// failure code conflicts with success even when no retry is advised.
+			name: "reported success still carries a terminal failure", phase: "Succeeded", observed: 2,
+			completion: completed, status: "Completion unconfirmed",
+			guidance: "refresh this receipt",
+			failure:  &adminv1.Failure{Code: "verification_failed", SuggestedAction: "Preserve the original world."},
+		},
+		{
 			name: "same receipt before the generation is observed", phase: "Succeeded", observed: 1,
 			completion: completed, status: "Completion unconfirmed",
 			guidance: "refresh this receipt for current-generation evidence",

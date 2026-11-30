@@ -89,6 +89,20 @@ func TestOperationDetailTerminalStatusRequiresRecordedCompletion(t *testing.T) {
 				t.Errorf("status with zero completion time = %q, want Completion unconfirmed", got)
 			}
 		})
+		t.Run(terminal.phase+"/zero time without a start", func(t *testing.T) {
+			_, doc := renderDetailPage(t, adminv1.Operation{
+				OperationID: receiptIDForTest("z"), Phase: terminal.phase,
+				Generation: 1, ObservedGeneration: 1,
+				CompletedAt: unrecorded.Format(time.RFC3339Nano),
+			})
+			fields := detailValues(t, doc)
+			if got := fields["Started"]; got != "Not recorded" {
+				t.Errorf("start = %q, want Not recorded", got)
+			}
+			if got := fields["Status"]; got != "Completion unconfirmed" {
+				t.Errorf("status with zero completion and no recorded start = %q, want Completion unconfirmed", got)
+			}
+		})
 		t.Run(terminal.phase+"/same second", func(t *testing.T) {
 			_, doc := renderDetailPage(t, adminv1.Operation{
 				OperationID: receiptIDForTest("z"), Phase: terminal.phase,

@@ -77,6 +77,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	nullObservation := strings.Replace(admittedJSON, `"observedGeneration":0`, `"observedGeneration":null`, 1)
 	missingRetryability := strings.Replace(receiptJSON, `"retryable":true,`, "", 1)
 	nullRetryability := strings.Replace(receiptJSON, `"retryable":true`, `"retryable":null`, 1)
+	conflictingRetryability := strings.Replace(receiptJSON, `"retryable":true`, `"retryable":true,"retryable":false`, 1)
 	malformedCompletion := receipt
 	malformedCompletion.Phase = "Succeeded"
 	malformedCompletion.CompletedAt = "2026-11-23T12:00:01,5Z"
@@ -275,6 +276,17 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			name: "list with null failure retryability after a valid row", path: "/operations",
 			wireStatus: http.StatusOK,
 			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + nullRetryability + "]}",
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt with conflicting retryability", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: conflictingRetryability, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with a null receipt after a valid row", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + `,null]}`,
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
