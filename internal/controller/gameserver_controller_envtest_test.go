@@ -7,12 +7,18 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	arcadev1alpha1 "github.com/gobha-me/arcadectl/api/v1alpha1"
 	"github.com/gobha-me/arcadectl/internal/catalog"
+	"github.com/gobha-me/arcadectl/internal/games/synthetic"
+	"github.com/gobha-me/arcadectl/internal/platform/game"
+	platformkube "github.com/gobha-me/arcadectl/internal/platform/kube"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -21,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -256,6 +263,106 @@ func TestEnvtestLifecycleStatusCollisionAndRecovery(t *testing.T) {
 	}
 	if stopped.Generation != stopGeneration || stopped.Status.ObservedGeneration != stopGeneration || len(stopped.Status.Endpoints) != 0 {
 		t.Fatalf("stopped status = generation %d %#v", stopped.Generation, stopped.Status)
+	}
+	t.Run("shared player port admission and apply", func(t *testing.T) {
+		testSharedPlayerPortApply(t, ctx, kubeClient)
+	})
+}
+
+func testSharedPlayerPortApply(t *testing.T, ctx context.Context, kubeClient client.Client) {
+	t.Helper()
+	const (
+		port    = 65535
+		tcpName = "player-game-tcp"
+		udpName = "player-game-udp"
+	)
+	definition := synthetic.Definition()
+	definition.Endpoints = []game.Endpoint{
+		{Name: tcpName, Protocol: game.ProtocolTCP, ContainerPort: port, Scope: game.ScopePlayer},
+		{Name: udpName, Protocol: game.ProtocolUDP, ContainerPort: port, Scope: game.ScopePlayer},
+	}
+	definition.ReadinessEndpoint = tcpName
+	createServer := func(name string) *arcadev1alpha1.GameServer {
+		t.Helper()
+		server := controllerTestServer(arcadev1alpha1.DesiredStateRunning)
+		server.Name, server.UID, server.Generation = name, "", 0
+		server.Spec.Game = definition.ID
+		server.Spec.Settings.Raw = []byte(`{}`)
+		if err := kubeClient.Create(ctx, server); err != nil {
+			t.Fatalf("create GameServer %q: %v", name, err)
+		}
+		return server
+	}
+	server := createServer("shared-player-port")
+	transitionServer := createServer("changing-player-port")
+
+	reconciler := &GameServerReconciler{Client: kubeClient, APIReader: kubeClient}
+	for _, step := range []struct {
+		name    string
+		server  *arcadev1alpha1.GameServer
+		udpName string
+	}{
+		{name: "create TCP and UDP", server: server, udpName: udpName},
+		{name: "rename UDP", server: server, udpName: "player-data-udp"},
+		{name: "create TCP", server: transitionServer},
+		{name: "add UDP", server: transitionServer, udpName: udpName},
+		{name: "remove UDP", server: transitionServer},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			desired := definition.Clone()
+			wantPorts := []corev1.ContainerPort{{Name: tcpName, ContainerPort: port, Protocol: corev1.ProtocolTCP}}
+			if step.udpName == "" {
+				desired.Endpoints = desired.Endpoints[:1]
+			} else {
+				desired.Endpoints[1].Name = step.udpName
+				wantPorts = append(wantPorts, corev1.ContainerPort{Name: step.udpName, ContainerPort: port, Protocol: corev1.ProtocolUDP})
+			}
+			plan, err := platformkube.Build(step.server, desired)
+			if err != nil {
+				t.Fatalf("build shared-port plan: %v", err)
+			}
+			deployment, err := reconciler.reconcileDeployment(ctx, step.server, plan.Workload)
+			if err != nil {
+				t.Fatalf("reconcile Deployment: %v", err)
+			}
+			service, err := reconciler.reconcileService(ctx, plan.PlayerService)
+			if err != nil {
+				t.Fatalf("reconcile Service: %v", err)
+			}
+			if len(deployment.Spec.Template.Spec.Containers) != 1 {
+				t.Fatalf("expected one game container, got %d", len(deployment.Spec.Template.Spec.Containers))
+			}
+			containerPorts := deployment.Spec.Template.Spec.Containers[0].Ports
+			if len(containerPorts) != len(wantPorts) || len(service.Spec.Ports) != len(wantPorts) {
+				t.Fatalf("expected %d ports on the Deployment and Service, got %v and %v", len(wantPorts), containerPorts, service.Spec.Ports)
+			}
+			for _, want := range wantPorts {
+				if !slices.Contains(containerPorts, want) {
+					t.Errorf("Deployment ports %v are missing %+v", containerPorts, want)
+				}
+				if !slices.ContainsFunc(service.Spec.Ports, func(actual corev1.ServicePort) bool {
+					return actual.Name == want.Name && actual.Port == want.ContainerPort &&
+						actual.Protocol == want.Protocol && actual.TargetPort == intstr.FromString(want.Name)
+				}) {
+					t.Errorf("Service ports %v are missing %s port %d targeting %q", service.Spec.Ports, want.Protocol, want.ContainerPort, want.Name)
+				}
+			}
+		})
+	}
+
+	for _, endpoint := range []game.Endpoint{
+		{Name: "shadow-udp", Protocol: game.ProtocolUDP, ContainerPort: port, Scope: game.ScopeInternal},
+		{Name: "player-data-udpx", Protocol: game.ProtocolTCP, ContainerPort: port - 1, Scope: game.ScopeAdmin},
+	} {
+		t.Run(endpoint.Name, func(t *testing.T) {
+			invalid := definition.Clone()
+			invalid.Endpoints = append(invalid.Endpoints, endpoint)
+			_, err := platformkube.Build(server, invalid)
+			var validationErr *platformkube.ValidationError
+			if !errors.As(err, &validationErr) || validationErr.Category != platformkube.ValidationGame || !strings.Contains(err.Error(), endpoint.Name) {
+				t.Fatalf("Build() error = %v, want game validation error identifying %q", err, endpoint.Name)
+			}
+		})
 	}
 }
 
