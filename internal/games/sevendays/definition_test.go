@@ -177,6 +177,7 @@ func TestSettingsPlayerCountRendersExactIntegers(t *testing.T) {
 		want    string
 	}{
 		{"1.0", "1"},
+		{"1.00000000000000000000", "1"},
 		{"1E+1", "10"},
 		{"6.4e1", "64"},
 		{"640e-1", "64"},
@@ -189,7 +190,7 @@ func TestSettingsPlayerCountRendersExactIntegers(t *testing.T) {
 			}
 		})
 	}
-	for _, literal := range []string{"64.00000000000000000001", "6.5e1", "1e-1000", "1e1000", "1e9223372036854775808"} {
+	for _, literal := range []string{"0.99999999999999999999", "1.00000000000000000001", "64.00000000000000000001", "6.5e1", "1e-1000", "1e1000", "1e9223372036854775808"} {
 		t.Run(literal, func(t *testing.T) {
 			files, err := sevendays.Definition().RenderSettingsFiles(json.RawMessage(settingsPrefix + literal + `}`))
 			if err == nil || len(files) != 0 {
@@ -199,7 +200,8 @@ func TestSettingsPlayerCountRendersExactIntegers(t *testing.T) {
 	}
 }
 
-func TestSchemaAdmitsOnlyRuntimeSafeSettings(t *testing.T) {
+func compileSettingsSchema(t *testing.T) *jsonschema.Schema {
+	t.Helper()
 	document, err := jsonschema.UnmarshalJSON(bytes.NewReader(sevendays.Definition().SettingsSchema))
 	if err != nil {
 		t.Fatal(err)
@@ -212,6 +214,11 @@ func TestSchemaAdmitsOnlyRuntimeSafeSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return schema
+}
+
+func TestSchemaAdmitsOnlyRuntimeSafeSettings(t *testing.T) {
+	schema := compileSettingsSchema(t)
 	for _, test := range []struct {
 		raw   string
 		valid bool
@@ -224,6 +231,8 @@ func TestSchemaAdmitsOnlyRuntimeSafeSettings(t *testing.T) {
 		{`{"name":"` + strings.Repeat("a", 81) + `","visibility":"unlisted"}`, false},
 		{`{"name":"x","description":"` + strings.Repeat("a", 201) + `","visibility":"unlisted"}`, false},
 		{`{"name":"line\rbreak","visibility":"unlisted"}`, false},
+		{`{"name":"x\u007f","visibility":"unlisted"}`, false},
+		{`{"name":"x","description":"x\u009f","visibility":"unlisted"}`, false},
 		{`{"name":"line\u2028break","visibility":"unlisted"}`, false},
 		{`{"name":"x","description":"paragraph\u2029break","visibility":"unlisted"}`, false},
 		{`{"name":"x","description":"bad\ufffe","visibility":"unlisted"}`, false},
@@ -267,5 +276,44 @@ func TestSettingsXMLEscapingAndUnicodeBounds(t *testing.T) {
 	}
 	if renderedProperties(t, `{"name":"`+strings.Repeat("界", 80)+`","visibility":"unlisted"}`)["ServerName"] != strings.Repeat("界", 80) {
 		t.Fatal("valid Unicode name boundary rejected")
+	}
+}
+
+func TestSettingsSupplementaryUnicodeLengthLimits(t *testing.T) {
+	schema := compileSettingsSchema(t)
+	definition := sevendays.Definition()
+	for _, test := range []struct {
+		label             string
+		nameLength        int
+		descriptionLength int
+		valid             bool
+	}{
+		{label: "at both limits", nameLength: 80, descriptionLength: 200, valid: true},
+		{label: "name one over", nameLength: 81, descriptionLength: 200},
+		{label: "description one over", nameLength: 80, descriptionLength: 201},
+	} {
+		t.Run(test.label, func(t *testing.T) {
+			name := strings.Repeat("🧟", test.nameLength)
+			description := strings.Repeat("🌍", test.descriptionLength)
+			settings := map[string]any{"name": name, "description": description, "visibility": "unlisted"}
+			if err := schema.Validate(settings); (err == nil) != test.valid {
+				t.Errorf("schema validation error = %v, want validity %t", err, test.valid)
+			}
+			raw, err := json.Marshal(settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.valid {
+				properties := renderedProperties(t, string(raw))
+				if properties["ServerName"] != name || properties["ServerDescription"] != description {
+					t.Fatal("XML round trip changed supplementary Unicode characters")
+				}
+				return
+			}
+			files, err := definition.RenderSettingsFiles(raw)
+			if err == nil || len(files) != 0 {
+				t.Fatalf("rendered %d files with error %v, want an error and no files", len(files), err)
+			}
+		})
 	}
 }
