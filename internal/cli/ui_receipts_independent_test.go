@@ -151,6 +151,18 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
+			name: "missing receipt with null identity instead of omission", path: missingPath,
+			wireStatus: http.StatusNotFound,
+			wireBody:   fmt.Sprintf(`{"version":"v1","code":"not_found","operationID":null,"suggestedAction":%q}`, privatePath),
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "missing receipt with empty identity instead of omission", path: missingPath,
+			wireStatus: http.StatusNotFound,
+			wireBody:   fmt.Sprintf(`{"version":"v1","code":"not_found","operationID":"","suggestedAction":%q}`, privatePath),
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
 			name: "conflict claiming a missing receipt", path: missingPath,
 			wireStatus: http.StatusConflict, wireBody: notFoundBody(""),
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",

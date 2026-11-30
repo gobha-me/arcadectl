@@ -23,6 +23,15 @@ func TestOperationDetailGuidanceReflectsCompletionEvidence(t *testing.T) {
 			guidance: "check server status for current runtime state",
 		},
 		{
+			name: "reported success still carries an active failure", phase: "Succeeded", observed: 2,
+			completion: completed, status: "Completion unconfirmed",
+			guidance: "refresh this receipt",
+			failure: &adminv1.Failure{
+				Code: "api_unavailable", Retryable: true,
+				SuggestedAction: "The admitted intent remains active. Do not submit a replacement key.",
+			},
+		},
+		{
 			name: "same receipt before the generation is observed", phase: "Succeeded", observed: 1,
 			completion: completed, status: "Completion unconfirmed",
 			guidance: "refresh this receipt for current-generation evidence",

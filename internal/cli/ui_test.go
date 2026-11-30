@@ -425,6 +425,69 @@ func TestUICommandServesOnIPv6Loopback(t *testing.T) {
 	if !slices.Equal(fixture.snapshot()[before:], []string{"GET /v1/servers"}) {
 		t.Error("IPv6 listener did not make exactly one GET /v1/servers request")
 	}
+	t.Run("receipt routes", func(t *testing.T) {
+		assertUIReceiptRoutesOnIPv6Loopback(t, fixture, endpoint.Host, alternateHost)
+	})
+}
+
+func assertUIReceiptRoutesOnIPv6Loopback(t *testing.T, fixture *uiFixture, canonicalHost, alternateHost string) {
+	t.Helper()
+	request := func(t *testing.T, method, path, host string, wantStatus int) string {
+		t.Helper()
+		before := len(fixture.snapshot())
+		status, headers, body := sendReceiptRequestTarget(t, canonicalHost, method, path, host)
+		if status != wantStatus {
+			t.Errorf("%s %s with Host %s returned %d, want %d", method, path, host, status, wantStatus)
+		}
+		var wantReads []string
+		if wantStatus == http.StatusOK {
+			wantReads = []string{"GET /v1" + path}
+		}
+		if reads := fixture.snapshot()[before:]; !slices.Equal(reads, wantReads) {
+			t.Errorf("%s %s with Host %s made upstream requests %q, want %q", method, path, host, reads, wantReads)
+		}
+		assertUIHeaders(t, headers)
+		fixture.assertSafe(t, body+fmt.Sprint(headers))
+		if method == http.MethodHead && body != "" {
+			t.Error("HEAD returned a body")
+		}
+		return body
+	}
+
+	const listPath = "/operations"
+	empty := request(t, http.MethodGet, listPath, canonicalHost, http.StatusOK)
+	assertReceiptPageLinks(t, empty, "tbody", nil)
+	refresh := assertReceiptPageLinks(t, empty, "main", []receiptPageLink{{label: "Refresh operations", path: listPath}})[0]
+	if !strings.Contains(empty, "No operations yet.") {
+		t.Error("initial operations page did not display an empty state")
+	}
+
+	fixture.store.outcomes("", 0)
+	code, output, stderr := fixture.run(t, "--context", "ui-fixture", "--output", "json", "--no-wait", "server", "stop", "factory")
+	if code != 0 || stderr != "" {
+		t.Fatal("receipt setup failed")
+	}
+	id := integrationField(t, output, "operationID")
+	detailPath := listPath + "/" + id
+	mutations := fixture.mutationCount()
+
+	list := request(t, http.MethodGet, refresh.path, canonicalHost, http.StatusOK)
+	row := assertReceiptPageLinks(t, list, "tbody", []receiptPageLink{{label: id, path: detailPath}})[0]
+	detail := request(t, http.MethodGet, row.path, canonicalHost, http.StatusOK)
+	assertReceiptField(t, detail, "Operation ID", id)
+	assertReceiptStatus(t, detail, "Queued")
+
+	for _, path := range []string{listPath, detailPath} {
+		t.Run(path, func(t *testing.T) {
+			forbidden := request(t, http.MethodGet, path, alternateHost, http.StatusForbidden)
+			assertReceiptErrorRecovery(t, forbidden, "invalid_host")
+			request(t, http.MethodHead, path, alternateHost, http.StatusForbidden)
+			request(t, http.MethodHead, path, canonicalHost, http.StatusOK)
+		})
+	}
+	if fixture.mutationCount() != mutations {
+		t.Error("receipt navigation changed the upstream mutation count")
+	}
 }
 
 func TestUIListenerGuardsBeforeAnyAPIRead(t *testing.T) {
