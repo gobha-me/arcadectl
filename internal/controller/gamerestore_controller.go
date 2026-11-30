@@ -674,10 +674,19 @@ func (r *GameRestoreReconciler) reconcileRestoreCandidates(ctx context.Context, 
 				// storage while settling the existing retained world.
 				return nil, false, nil
 			}
-			if err := r.Create(ctx, desired); err != nil {
-				return nil, false, errors.New("create isolated restore candidate claim failed")
+			if err := r.Create(ctx, desired.DeepCopy()); err != nil {
+				// The create may have committed even though its response was
+				// lost. Re-read the deterministic name: an exact candidate
+				// continues through the identity and isolation checks below,
+				// while an absent or unreadable one stays pending within the
+				// cold-fence provisioning window.
+				actual = &corev1.PersistentVolumeClaim{}
+				if err := r.directRestoreReader().Get(ctx, key, actual); err != nil {
+					return nil, false, nil
+				}
+			} else {
+				return nil, false, nil
 			}
-			return nil, false, nil
 		}
 		if actual.Labels[platformkube.LabelRestoreUID] != string(restore.UID) ||
 			actual.Labels[platformkube.LabelDataIdentity] != subject.candidateIdentity ||
