@@ -78,13 +78,17 @@ func TestOperationListDistinguishesStaleFailureAndCancellation(t *testing.T) {
 func TestOperationListReceiptLinkBelongsToDisplayedOperation(t *testing.T) {
 	older := "ao-" + strings.Repeat("2", 51) + "a"
 	newer := "ao-" + strings.Repeat("7", 51) + "q"
+	tied := receiptIDForTest("a")
+	latest := receiptIDForTest("z")
 	invalid := older + "?view=status"
 	const pollCanary = "fixture-private-poll-route"
 	list := adminv1.OperationList{Items: []adminv1.Operation{
 		{OperationID: older, Action: "server.start", Phase: "Running", StartedAt: "2026-11-23T11:00:00Z",
 			PollURL: "/v1/operations/" + newer},
+		{OperationID: tied, Action: "world.backup", Phase: "Running", StartedAt: "2026-11-23T12:00:00Z"},
 		{OperationID: newer, Action: "server.stop", Phase: "Failed", StartedAt: "2026-11-23T07:00:00-05:00",
 			PollURL: "https://example.invalid/" + pollCanary},
+		{OperationID: latest, Action: "server.start", Phase: "Planning", StartedAt: "2026-11-23T06:30:00.000000001-05:30"},
 		{OperationID: invalid, Action: "server.restart", Phase: "Pending", StartedAt: "2026-11-23T13:00:00Z",
 			PollURL: "/v1/operations/" + older},
 	}}
@@ -101,7 +105,9 @@ func TestOperationListReceiptLinkBelongsToDisplayedOperation(t *testing.T) {
 		id, action, phase, href string
 	}{
 		{invalid, "server.restart", "Pending", ""},
+		{latest, "server.start", "Planning", "/operations/" + latest},
 		{newer, "server.stop", "Failed", "/operations/" + newer},
+		{tied, "world.backup", "Running", "/operations/" + tied},
 		{older, "server.start", "Running", "/operations/" + older},
 	}
 	if len(rows) != len(want) {

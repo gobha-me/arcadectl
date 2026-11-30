@@ -191,6 +191,16 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
+			name: "receipt refresh returns not modified without a conditional request", path: matchingPath,
+			wireStatus: http.StatusNotModified, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list refresh returns no content instead of an empty items array", path: "/operations",
+			wireStatus: http.StatusNoContent,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
 			name: "valid receipt JSON served as plain text", path: matchingPath,
 			wireStatus: http.StatusOK, wireBody: receiptJSON, wireMedia: "text/plain", wireETag: receiptETag,
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
@@ -252,6 +262,12 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			name: "list with null failure retryability after a valid row", path: "/operations",
 			wireStatus: http.StatusOK,
 			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + nullRetryability + "]}",
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt has null instead of omitting its optional failure object", path: matchingPath,
+			wireStatus: http.StatusOK, wireETag: receiptETag,
+			wireBody:   strings.TrimSuffix(encode(currentSuccess), "}") + `,"failure":null}`,
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
@@ -517,6 +533,9 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 				assertUIHeaders(t, headers)
 				if test.wireLocation != "" && len(headers.Values("Location")) != 0 {
 					t.Error("UI forwarded an upstream redirect header")
+				}
+				if len(headers.Values("ETag")) != 0 {
+					t.Error("UI forwarded an upstream receipt ETag")
 				}
 				if test.wireStatus == http.StatusPartialContent && headers.Get("Content-Range") != "" {
 					t.Error("UI forwarded an upstream partial content range")
