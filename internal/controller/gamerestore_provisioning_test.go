@@ -367,6 +367,77 @@ func TestRestoreProvisioningHandlesReadTimeoutsAfterCommittedCreate(t *testing.T
 	}
 }
 
+func TestRestoreProvisioningHandlesListTimeoutsAfterCommittedCreate(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		deadlineErr error
+		extraClaim  bool
+		wantFailure string
+	}{
+		{name: "complete list at the deadline allows provisioning"},
+		{
+			name:        "list still times out at the deadline",
+			deadlineErr: fmt.Errorf("list candidates: %w", context.DeadlineExceeded),
+			wantFailure: arcadev1alpha1.ReasonStorageUnavailable,
+		},
+		{
+			name:        "recovered list reveals an unexpected claim",
+			extraClaim:  true,
+			wantFailure: arcadev1alpha1.ReasonIdentityMismatch,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newRestoreProvisioningFixture(t, false, restoreProvisioningTimeout-2*time.Second, false, false)
+			var storage client.Client
+			f.createClaim = func(ctx context.Context, c client.WithWatch, claim *corev1.PersistentVolumeClaim, opts ...client.CreateOption) error {
+				storage = c
+				f.persistCandidate(t, ctx, c, claim, opts...)
+				return apierrors.NewTimeoutError("candidate create response lost", 0)
+			}
+			f.assertProvisioning(t, f.reconcile(t), arcadev1alpha1.DataPhasePreparing, 1)
+			f.bindCandidate(t, storage)
+
+			var listErr error = apierrors.NewServerTimeout(corev1.Resource("persistentvolumeclaims"), "list", 0)
+			f.r.APIReader = interceptor.NewClient(f.client, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if err := c.List(ctx, list, opts...); err != nil {
+						return err
+					}
+					if _, isClaims := list.(*corev1.PersistentVolumeClaimList); isClaims {
+						// Even a plausible result cannot establish isolation when the list reports an error.
+						return listErr
+					}
+					return nil
+				},
+			})
+			f.now = f.now.Add(time.Second)
+			f.assertProvisioning(t, f.reconcile(t), arcadev1alpha1.DataPhasePreparing, 1)
+			f.assertRetained(t, true)
+
+			if test.extraClaim {
+				extra := f.candidate.DeepCopy()
+				extra.Name = "unexpected-candidate"
+				extra.UID = "unexpected-uid"
+				extra.ResourceVersion = ""
+				extra.Spec.VolumeName = "unexpected-pv"
+				if err := storage.Create(context.Background(), extra); err != nil {
+					t.Fatalf("seed unexpected claim with the candidate data identity: %v", err)
+				}
+			}
+			f.now = f.now.Add(time.Second)
+			listErr = test.deadlineErr
+			got := f.reconcile(t)
+			listErr = nil // Restoring list access cannot revive a recorded failure.
+			if test.wantFailure != "" {
+				f.assertProvisioningFailed(t, got, test.wantFailure, 1)
+			} else {
+				f.assertProvisioning(t, got, arcadev1alpha1.DataPhaseRunning, 1)
+			}
+			f.assertRetained(t, true)
+		})
+	}
+}
+
 func TestRestoreProvisioningRetriesUncommittedCreateUntilDeadline(t *testing.T) {
 	for _, test := range []struct {
 		name    string
