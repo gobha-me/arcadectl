@@ -194,12 +194,16 @@ func (r *ArcadeOperationReconciler) mirrorDataOperation(ctx context.Context, o *
 	case arcade.DataPhaseCancelled:
 		phase = arcade.OperationPhaseCancelled
 	case arcade.DataPhaseFailed:
-		code := "worker_failed"
 		complete := meta.FindStatusCondition(status.Conditions, arcade.ConditionOperationComplete)
-		if complete != nil && complete.Reason == arcade.ReasonVerificationFailed {
-			code = "verification_failed"
+		if complete != nil {
+			if complete.Reason == arcade.ReasonVerificationFailed {
+				return operationError("verification_failed")
+			}
+			if o.Spec.Action == arcade.OperationWorldBackup && complete.Reason == arcade.ReasonIdentityMismatch {
+				return operationError("target_changed")
+			}
 		}
-		return operationError(code)
+		return operationError("worker_failed")
 	case arcade.DataPhaseVerifying:
 		phase = arcade.OperationPhaseVerifying
 	}
