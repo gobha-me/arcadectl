@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -265,6 +266,16 @@ func TestRestorePopulateJournalRejectsMissingOrReplacedJob(t *testing.T) {
 }
 
 func TestRestoreRollbackBeforeCandidateStartJournalsPreviousRestart(t *testing.T) {
+	t.Run("rollback-in-progress", func(t *testing.T) {
+		testRestoreRollbackBeforeCandidateStart(t, false)
+	})
+	t.Run("cancellation-after-activation", func(t *testing.T) {
+		testRestoreRollbackBeforeCandidateStart(t, true)
+	})
+}
+
+func testRestoreRollbackBeforeCandidateStart(t *testing.T, cancelDuringActivation bool) {
+	t.Helper()
 	ctx := context.Background()
 	scheme := restoreTestScheme(t)
 	for _, add := range []func(*runtime.Scheme) error{batchv1.AddToScheme, coordinationv1.AddToScheme, storagev1.AddToScheme} {
@@ -294,11 +305,16 @@ func TestRestoreRollbackBeforeCandidateStartJournalsPreviousRestart(t *testing.T
 	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	target := arcadev1alpha1.ExactGameServerReference{ExactLocalReference: arcadev1alpha1.ExactLocalReference{Name: "world", UID: "server-uid"}, Generation: 1, DesiredState: arcadev1alpha1.DesiredStateRunning}
 	restore := &arcadev1alpha1.GameRestore{
-		ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: "games", UID: types.UID(restoreUID), Generation: 1},
+		ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: "games", UID: types.UID(restoreUID), Generation: 1, Finalizers: []string{platformkube.RestoreFinalizer}},
 		Spec:       arcadev1alpha1.GameRestoreSpec{DataOperationRequest: arcadev1alpha1.DataOperationRequest{RepositorySecretRef: repository, RestartPolicy: arcadev1alpha1.RestartRestorePreviousState}, BackupRef: backupRef, Target: target},
 	}
-	restore.Status.ObservedGeneration = 1
+	restore.Status.ObservedGeneration = restore.Generation
 	restore.Status.Phase = arcadev1alpha1.DataPhaseRollingBack
+	if cancelDuringActivation {
+		restore.Spec.CancelRequested = true
+		restore.Generation++
+		restore.Status.Phase = arcadev1alpha1.DataPhaseActivating
+	}
 	restore.Status.Fence = &arcadev1alpha1.ColdDataFence{GameServer: arcadev1alpha1.ExactGameServerReference{ExactLocalReference: target.ExactLocalReference, Generation: 2, DesiredState: arcadev1alpha1.DesiredStateStopped}, EstablishedAt: now}
 	restore.Status.Source = &arcadev1alpha1.DataSourceSnapshot{GameServer: target, Game: "factorio", ImageDigest: digest, SettingsDigest: digest, Paths: []arcadev1alpha1.DataPathIdentity{{Name: "saves", MountPath: "/factorio/saves", ClaimRef: arcadev1alpha1.ExactLocalReference{Name: "source", UID: "source-uid"}}}}
 	restore.Status.Artifact = &arcadev1alpha1.BackupArtifact{ID: artifactID, FormatVersion: platformdata.BackupFormatVersion, ManifestDigest: digest, PathCount: 1, Provenance: arcadev1alpha1.ArtifactProvenance{BackupRef: backupRef, RepositorySecretRef: repository}, Verification: arcadev1alpha1.ArtifactVerification{Result: arcadev1alpha1.VerificationVerified, VerifiedAt: &now}}
@@ -319,11 +335,23 @@ func TestRestoreRollbackBeforeCandidateStartJournalsPreviousRestart(t *testing.T
 	}
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(restore, server).WithObjects(restore, server, claim, lease(previousID), lease(candidateID)).Build()
 	r := &GameRestoreReconciler{Client: fakeClient, APIReader: fakeClient}
-	if _, err := r.reconcileRestoreRollback(ctx, restore); err != nil {
-		t.Fatalf("pre-start rollback must journal previous restart without a nil dereference: %v", err)
-	}
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(restore)}
 	got := &arcadev1alpha1.GameRestore{}
-	if err := fakeClient.Get(ctx, types.NamespacedName{Namespace: "games", Name: "restore"}, got); err != nil {
+	if cancelDuringActivation {
+		if _, err := r.Reconcile(ctx, request); err != nil {
+			t.Fatalf("begin mandatory rollback after activation: %v", err)
+		}
+		if err := fakeClient.Get(ctx, request.NamespacedName, got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != arcadev1alpha1.DataPhaseRollingBack || got.Status.ObservedGeneration != restore.Generation {
+			t.Fatalf("cancellation after activation did not enter rollback at generation %d: %+v", restore.Generation, got.Status)
+		}
+	}
+	if _, err := r.Reconcile(ctx, request); err != nil {
+		t.Fatalf("pre-start rollback must journal previous restart: %v", err)
+	}
+	if err := fakeClient.Get(ctx, request.NamespacedName, got); err != nil {
 		t.Fatal(err)
 	}
 	if got.Status.RuntimeJournal == nil || got.Status.RuntimeJournal.RollbackRestartGeneration != 3 || got.Status.RuntimeJournal.CandidateStartGeneration != 0 {
