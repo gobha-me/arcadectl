@@ -55,15 +55,19 @@ func (s *Store) matchOriginalBounded(name string, max, limit int64, expected []b
 	if unix.Fstat(fd, &before) != nil || !privateStat(&before) || before.Size < 0 || before.Size > max {
 		return ErrUnsafe
 	}
+	protection, err := observeProtection(fd)
+	if err != nil {
+		return err
+	}
 	digest, equal, err := matchObservedSizeBounded(file, before.Size, max, limit, expected, s.confirmScratch)
 	if err != nil || unix.Fstat(fd, &after) != nil {
 		return ErrUnsafe
 	}
 	before.Atim = after.Atim
-	if before != after {
+	if before != after || !protection.current() {
 		return ErrUnsafe
 	}
-	actual := FileIdentity{device: uint64(before.Dev), inode: before.Ino, digest: digest, changeTime: before.Ctim}
+	actual := FileIdentity{device: uint64(before.Dev), inode: before.Ino, digest: digest, changeTime: before.Ctim, protection: protection}
 	if !equal || actual != identity {
 		return ErrChanged
 	}
