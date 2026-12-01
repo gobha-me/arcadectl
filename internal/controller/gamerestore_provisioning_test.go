@@ -29,7 +29,7 @@ import (
 
 type restoreProvisioningFixture struct {
 	r            *GameRestoreReconciler
-	client       client.Client
+	client       client.WithWatch
 	restore      *arcadev1alpha1.GameRestore
 	previous     *corev1.PersistentVolumeClaim
 	candidate    *corev1.PersistentVolumeClaim
@@ -311,6 +311,57 @@ func TestRestoreProvisioningRecoversCommittedCreateAfterTimeout(t *testing.T) {
 				got = f.reconcile(t)
 			}
 			f.assertProvisioning(t, got, arcadev1alpha1.DataPhaseRunning, 1)
+			f.assertRetained(t, true)
+		})
+	}
+}
+
+func TestRestoreProvisioningHandlesReadTimeoutsAfterCommittedCreate(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		readErr error
+		expires bool
+	}{
+		{name: "bound candidate becomes readable at the deadline", readErr: fmt.Errorf("candidate read: %w", context.DeadlineExceeded)},
+		{name: "read timeout persists through the deadline", readErr: apierrors.NewServerTimeout(corev1.Resource("persistentvolumeclaims"), "get", 0), expires: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newRestoreProvisioningFixture(t, false, restoreProvisioningTimeout-2*time.Second, false, false)
+			candidateKey := client.ObjectKeyFromObject(f.candidate)
+			var binder client.Client
+			var readErr error
+			f.r.APIReader = interceptor.NewClient(f.client, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, isClaim := obj.(*corev1.PersistentVolumeClaim); isClaim && key == candidateKey && readErr != nil {
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			f.createClaim = func(ctx context.Context, c client.WithWatch, claim *corev1.PersistentVolumeClaim, opts ...client.CreateOption) error {
+				binder = c
+				f.persistCandidate(t, ctx, c, claim, opts...)
+				readErr = apierrors.NewTimeoutError("candidate readback timed out", 0)
+				return apierrors.NewTimeoutError("candidate create response lost", 0)
+			}
+
+			f.assertProvisioning(t, f.reconcile(t), arcadev1alpha1.DataPhasePreparing, 1)
+			f.assertRetained(t, true)
+			readErr = test.readErr
+			f.now = f.now.Add(time.Second)
+			f.assertProvisioning(t, f.reconcile(t), arcadev1alpha1.DataPhasePreparing, 1)
+
+			f.now = f.now.Add(time.Second)
+			if test.expires {
+				got := f.reconcile(t)
+				readErr = nil
+				f.bindCandidate(t, binder)
+				f.assertProvisioningFailed(t, got, arcadev1alpha1.ReasonStorageUnavailable, 1)
+			} else {
+				readErr = nil
+				f.bindCandidate(t, binder)
+				f.assertProvisioning(t, f.reconcile(t), arcadev1alpha1.DataPhaseRunning, 1)
+			}
 			f.assertRetained(t, true)
 		})
 	}
