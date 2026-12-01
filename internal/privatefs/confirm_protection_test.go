@@ -258,7 +258,20 @@ func observeRestoredProtection(t *testing.T, store *Store, path string, body []b
 		t.Fatalf("read original protected file: bytes = %q, error = %v", original, err)
 	}
 
-	var before, exposed, after unix.Stat_t
+	before, after, sameTick := restoreFixtureProtection(t, path)
+	observed, restored, err := store.Read(name, limit)
+	if err != nil || !bytes.Equal(observed, body) {
+		t.Fatalf("read restored protected file: bytes = %q, error = %v", observed, err)
+	}
+	if opening.changeTime != before.Ctim || restored.changeTime != after.Ctim {
+		t.Fatal("identity observations do not match the fixture timestamps")
+	}
+	return opening, restored, sameTick
+}
+
+func restoreFixtureProtection(t *testing.T, path string) (before, after unix.Stat_t, sameTick bool) {
+	t.Helper()
+	var exposed unix.Stat_t
 	if err := unix.Stat(path, &before); err != nil {
 		t.Fatal(err)
 	}
@@ -282,11 +295,7 @@ func observeRestoredProtection(t *testing.T, store *Store, path string, body []b
 			t.Fatal("fixture changed the file's device, inode, size or link count")
 		}
 	}
-	observed, restored, err := store.Read(name, limit)
-	if err != nil || !bytes.Equal(observed, body) {
-		t.Fatalf("read restored protected file: bytes = %q, error = %v", observed, err)
-	}
-	return opening, restored, before.Ctim == exposed.Ctim && before.Ctim == after.Ctim
+	return before, after, before.Ctim == exposed.Ctim && before.Ctim == after.Ctim
 }
 
 func checkRestoredProtectionConfirmation(t *testing.T, confirm func(*Store, string, FileIdentity, []byte) error, store *Store, name string, body []byte, opening, restored FileIdentity) {
