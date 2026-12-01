@@ -28,13 +28,15 @@ import (
 )
 
 type restoreProvisioningFixture struct {
-	r           *GameRestoreReconciler
-	client      client.Client
-	restore     *arcadev1alpha1.GameRestore
-	previous    *corev1.PersistentVolumeClaim
-	candidate   *corev1.PersistentVolumeClaim
-	now         time.Time
-	claimWrites int
+	r            *GameRestoreReconciler
+	client       client.Client
+	restore      *arcadev1alpha1.GameRestore
+	previous     *corev1.PersistentVolumeClaim
+	candidate    *corev1.PersistentVolumeClaim
+	now          time.Time
+	createClaim  func(context.Context, client.WithWatch, *corev1.PersistentVolumeClaim, ...client.CreateOption) error
+	claimCreates int
+	claimWrites  int
 }
 
 func newRestoreProvisioningFixture(t *testing.T, restart bool, age time.Duration, candidatePresent, bound bool) *restoreProvisioningFixture {
@@ -129,6 +131,18 @@ func newRestoreProvisioningFixture(t *testing.T, restart bool, age time.Duration
 	f.client = fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&arcadev1alpha1.GameRestore{}, &arcadev1alpha1.GameServer{}, &corev1.PersistentVolumeClaim{}).
 		WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if claim, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+				f.claimCreates++
+				if f.createClaim != nil {
+					if key := client.ObjectKeyFromObject(claim); key != client.ObjectKeyFromObject(f.candidate) {
+						t.Fatalf("unexpected candidate create key %s, want %s", key, client.ObjectKeyFromObject(f.candidate))
+					}
+					return f.createClaim(ctx, c, claim, opts...)
+				}
+			}
+			return c.Create(ctx, obj, opts...)
+		},
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			if _, claim := obj.(*corev1.PersistentVolumeClaim); claim {
 				f.claimWrites++
@@ -192,6 +206,184 @@ func (f *restoreProvisioningFixture) assertRetained(t *testing.T, candidatePrese
 	}
 	if f.claimWrites != 0 {
 		t.Fatalf("restore attempted %d writes or deletes against retained claims", f.claimWrites)
+	}
+}
+
+func (f *restoreProvisioningFixture) persistCandidate(t *testing.T, ctx context.Context, c client.Client, requested *corev1.PersistentVolumeClaim, opts ...client.CreateOption) *corev1.PersistentVolumeClaim {
+	t.Helper()
+	// Emulate API-server UID assignment and storage binding without updating the
+	// create request object, as happens when the response never arrives.
+	claim := requested.DeepCopy()
+	claim.UID = f.candidate.UID
+	if err := c.Create(ctx, claim, opts...); err != nil {
+		t.Fatalf("persist candidate: %v", err)
+	}
+	if volume := f.candidate.Spec.VolumeName; volume != "" {
+		claim.Spec.VolumeName = volume
+		if err := c.Update(ctx, claim); err != nil {
+			t.Fatalf("bind persisted candidate: %v", err)
+		}
+	}
+	claim.Status = *f.candidate.Status.DeepCopy()
+	if err := c.Status().Update(ctx, claim); err != nil {
+		t.Fatalf("set candidate phase: %v", err)
+	}
+	return claim
+}
+
+func (f *restoreProvisioningFixture) assertProvisioning(t *testing.T, got *arcadev1alpha1.GameRestore, phase arcadev1alpha1.DataOperationPhase, creates int) {
+	t.Helper()
+	if restoreFailureRecorded(got) || got.Status.Phase != phase || got.Status.ActivationStartedAt != nil {
+		t.Fatalf("restore did not remain in %s without failure or activation: %#v", phase, got.Status)
+	}
+	wantFence := f.restore.Status.Fence
+	if fence := got.Status.Fence; fence == nil || fence.GameServer != wantFence.GameServer || !fence.EstablishedAt.Equal(&wantFence.EstablishedAt) {
+		t.Fatalf("cold fence changed: got %#v, want %#v", fence, wantFence)
+	}
+	if f.claimCreates != creates {
+		t.Fatalf("candidate create attempts = %d, want %d", f.claimCreates, creates)
+	}
+	if phase == arcadev1alpha1.DataPhasePreparing {
+		if len(got.Status.CandidateData) != 0 {
+			t.Fatalf("unbound candidate was recorded: %#v", got.Status.CandidateData)
+		}
+		return
+	}
+	want := f.restore.Status.PreviousData[0]
+	want.ClaimRef = arcadev1alpha1.ExactLocalReference{Name: f.candidate.Name, UID: string(f.candidate.UID)}
+	if len(got.Status.CandidateData) != 1 || got.Status.CandidateData[0] != want {
+		t.Fatalf("candidate data = %#v, want the exact persisted claim %#v", got.Status.CandidateData, want)
+	}
+}
+
+func (f *restoreProvisioningFixture) assertProvisioningFailed(t *testing.T, got *arcadev1alpha1.GameRestore, wantReason string, creates int) {
+	t.Helper()
+	reason, _ := restoreFailureReason(got)
+	if !restoreFailureRecorded(got) || reason != wantReason || len(got.Status.CandidateData) != 0 || got.Status.ActivationStartedAt != nil {
+		t.Fatalf("expected %s before candidate population: %#v", wantReason, got.Status)
+	}
+	got = f.reconcile(t)
+	if got.Status.Phase != arcadev1alpha1.DataPhaseFailed || got.Status.Runtime == nil || got.Status.Runtime.Phase != arcadev1alpha1.PhaseStopped || len(got.Status.CandidateData) != 0 || got.Status.ActivationStartedAt != nil {
+		t.Fatalf("restore did not settle the stopped previous world: %#v", got.Status)
+	}
+	ctx := context.Background()
+	server := &arcadev1alpha1.GameServer{}
+	key := types.NamespacedName{Namespace: f.restore.Namespace, Name: f.restore.Spec.Target.Name}
+	if err := f.client.Get(ctx, key, server); err != nil {
+		t.Fatal(err)
+	}
+	if server.Spec.DesiredState != arcadev1alpha1.DesiredStateStopped || !sameDataSelection(server.Status.ObservedData, exactReattach(f.previous)) {
+		t.Fatalf("previous world selection or desired state changed: %#v", server)
+	}
+	jobs := &batchv1.JobList{}
+	if err := f.client.List(ctx, jobs); err != nil || len(jobs.Items) != 0 {
+		t.Fatalf("failed provisioning started a worker: %#v, %v", jobs.Items, err)
+	}
+	if f.claimCreates != creates {
+		t.Fatalf("candidate create attempts = %d, want %d", f.claimCreates, creates)
+	}
+}
+
+func TestRestoreProvisioningRecoversCommittedCreateAfterTimeout(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		bound bool
+	}{
+		{name: "bound when the response is lost", bound: true},
+		{name: "binds on the next observation"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newRestoreProvisioningFixture(t, false, restoreProvisioningTimeout-2*time.Second, false, test.bound)
+			var binder client.Client
+			f.createClaim = func(ctx context.Context, c client.WithWatch, claim *corev1.PersistentVolumeClaim, opts ...client.CreateOption) error {
+				binder = c
+				f.persistCandidate(t, ctx, c, claim, opts...)
+				return apierrors.NewTimeoutError("candidate create response lost", 0)
+			}
+			got := f.reconcile(t)
+			if !test.bound || got.Status.Phase == arcadev1alpha1.DataPhasePreparing {
+				f.assertProvisioning(t, got, arcadev1alpha1.DataPhasePreparing, 1)
+				f.assertRetained(t, true)
+				if !test.bound {
+					f.bindCandidate(t, binder)
+				}
+				f.now = f.now.Add(time.Second)
+				got = f.reconcile(t)
+			}
+			f.assertProvisioning(t, got, arcadev1alpha1.DataPhaseRunning, 1)
+			f.assertRetained(t, true)
+		})
+	}
+}
+
+func TestRestoreProvisioningRetriesUncommittedCreateUntilDeadline(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		elapsed time.Duration
+		expired bool
+	}{
+		{name: "retry before deadline", elapsed: time.Second},
+		{name: "no retry at exact deadline", elapsed: 2 * time.Second, expired: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newRestoreProvisioningFixture(t, false, restoreProvisioningTimeout-2*time.Second, false, true)
+			f.createClaim = func(ctx context.Context, c client.WithWatch, claim *corev1.PersistentVolumeClaim, opts ...client.CreateOption) error {
+				if f.claimCreates == 1 {
+					return apierrors.NewTimeoutError("candidate create timed out before persistence", 0)
+				}
+				*claim = *f.persistCandidate(t, ctx, c, claim, opts...)
+				return nil
+			}
+			f.assertProvisioning(t, f.reconcile(t), arcadev1alpha1.DataPhasePreparing, 1)
+			f.assertRetained(t, false)
+			f.now = f.now.Add(test.elapsed)
+			got := f.reconcile(t)
+			if test.expired {
+				f.assertProvisioningFailed(t, got, arcadev1alpha1.ReasonStorageUnavailable, 1)
+				f.assertRetained(t, false)
+				return
+			}
+			if got.Status.Phase == arcadev1alpha1.DataPhasePreparing {
+				f.assertProvisioning(t, got, arcadev1alpha1.DataPhasePreparing, 2)
+				got = f.reconcile(t)
+			}
+			f.assertProvisioning(t, got, arcadev1alpha1.DataPhaseRunning, 2)
+			f.assertRetained(t, true)
+		})
+	}
+}
+
+func TestRestoreProvisioningRejectsConflictsAfterUncertainCreate(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*restoreProvisioningFixture, *corev1.PersistentVolumeClaim)
+	}{
+		{name: "foreign restore UID", change: func(_ *restoreProvisioningFixture, claim *corev1.PersistentVolumeClaim) {
+			claim.Labels[platformkube.LabelRestoreUID] = "foreign-restore"
+		}},
+		{name: "changed claim access mode", change: func(_ *restoreProvisioningFixture, claim *corev1.PersistentVolumeClaim) {
+			claim.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}
+		}},
+		{name: "same PV as previous world", change: func(f *restoreProvisioningFixture, _ *corev1.PersistentVolumeClaim) {
+			f.candidate.Spec.VolumeName = f.previous.Spec.VolumeName
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newRestoreProvisioningFixture(t, false, 0, false, true)
+			f.createClaim = func(ctx context.Context, c client.WithWatch, claim *corev1.PersistentVolumeClaim, opts ...client.CreateOption) error {
+				conflict := claim.DeepCopy()
+				test.change(f, conflict)
+				f.persistCandidate(t, ctx, c, conflict, opts...)
+				return apierrors.NewTimeoutError("candidate create response lost", 0)
+			}
+			got := f.reconcile(t)
+			if !restoreFailureRecorded(got) {
+				f.assertProvisioning(t, got, arcadev1alpha1.DataPhasePreparing, 1)
+				got = f.reconcile(t)
+			}
+			f.assertProvisioningFailed(t, got, arcadev1alpha1.ReasonIdentityMismatch, 1)
+			f.assertRetained(t, true)
+		})
 	}
 }
 
@@ -283,24 +475,35 @@ func TestRestoreProvisioningFailureRestartsPreviousBeforeRelease(t *testing.T) {
 }
 
 func TestRestoreProvisioningRecordedTimeoutCannotRevive(t *testing.T) {
-	f := newRestoreProvisioningFixture(t, false, restoreProvisioningTimeout, true, false)
-	if !restoreFailureRecorded(f.reconcile(t)) {
-		t.Fatal("storage timeout was not recorded")
+	f := newRestoreProvisioningFixture(t, false, restoreProvisioningTimeout-time.Second, false, false)
+	var binder client.Client
+	f.createClaim = func(ctx context.Context, c client.WithWatch, claim *corev1.PersistentVolumeClaim, opts ...client.CreateOption) error {
+		binder = c
+		f.persistCandidate(t, ctx, c, claim, opts...)
+		return apierrors.NewTimeoutError("candidate create response lost", 0)
 	}
+	f.assertProvisioning(t, f.reconcile(t), arcadev1alpha1.DataPhasePreparing, 1)
+	f.now = f.now.Add(time.Second)
+	got := f.reconcile(t)
+	f.bindCandidate(t, binder)
+	f.assertProvisioningFailed(t, got, arcadev1alpha1.ReasonStorageUnavailable, 1)
+	f.assertRetained(t, true)
+}
+
+func (f *restoreProvisioningFixture) bindCandidate(t *testing.T, binder client.Client) {
+	t.Helper()
+	ctx := context.Background()
 	candidate := &corev1.PersistentVolumeClaim{}
-	if err := f.client.Get(context.Background(), client.ObjectKeyFromObject(f.candidate), candidate); err != nil {
+	if err := binder.Get(ctx, client.ObjectKeyFromObject(f.candidate), candidate); err != nil {
 		t.Fatal(err)
 	}
-	candidate.Spec.VolumeName = "late-candidate-pv"
-	if err := f.client.Update(context.Background(), candidate); err != nil {
+	candidate.Spec.VolumeName = "candidate-pv"
+	if err := binder.Update(ctx, candidate); err != nil {
 		t.Fatal(err)
 	}
 	candidate.Status.Phase = corev1.ClaimBound
-	if err := f.client.Status().Update(context.Background(), candidate); err != nil {
+	if err := binder.Status().Update(ctx, candidate); err != nil {
 		t.Fatal(err)
 	}
-	got := f.reconcile(t)
-	if got.Status.Phase != arcadev1alpha1.DataPhaseFailed || got.Status.CandidateData != nil || got.Status.ActivationStartedAt != nil {
-		t.Fatalf("late storage binding revived a recorded timeout: %#v", got.Status)
-	}
+	f.candidate = candidate
 }
