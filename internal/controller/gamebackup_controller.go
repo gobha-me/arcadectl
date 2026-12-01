@@ -115,7 +115,11 @@ func (r *GameBackupReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 		if backup.Status.Fence != nil {
 			return r.abortActive(ctx, backup, issue.reason, issue.message)
 		}
-		if r.sourceSupersededBeforeStop(ctx, backup) {
+		superseded, err := r.sourceSupersededBeforeStop(ctx, backup)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if superseded {
 			// The operation never changed runtime, so it ends at the newer
 			// administrator generation and releases the retained world rather
 			// than blocking that intent behind its Lease indefinitely.
@@ -1222,29 +1226,41 @@ func (r *GameBackupReconciler) settlePreFenceRuntime(ctx context.Context, backup
 	return pending, err
 }
 
-// supersededBeforeStop reports whether an administrator updated a Running
-// source after this backup resolved it but before its cold-stop write applied.
-// The backup's stop is the only update that turns generation N into N+1 with
-// Stopped intent, so N+1 with Running intent proves that stop never applied.
-// Any other unfenced generation remains uncertain and keeps existing handling.
+// supersededBeforeStop identifies the exact Running source at the next
+// generation. A cold-stop write would have set Stopped at that generation.
 func supersededBeforeStop(backup *arcadev1alpha1.GameBackup, server *arcadev1alpha1.GameServer) bool {
-	return backup.Status.Fence == nil && backup.Status.Source != nil &&
+	return backup.Status.Fence == nil &&
 		backup.Spec.Source.DesiredState == arcadev1alpha1.DesiredStateRunning &&
 		string(server.UID) == backup.Spec.Source.UID &&
 		server.Generation == backup.Spec.Source.Generation+1 &&
 		server.Spec.DesiredState == arcadev1alpha1.DesiredStateRunning
 }
 
-func (r *GameBackupReconciler) sourceSupersededBeforeStop(ctx context.Context, backup *arcadev1alpha1.GameBackup) bool {
-	if backup.Status.Fence != nil || backup.Status.Source == nil {
-		return false
+func (r *GameBackupReconciler) sourceSupersededBeforeStop(ctx context.Context, backup *arcadev1alpha1.GameBackup) (bool, error) {
+	if backup.Spec.Source.DesiredState != arcadev1alpha1.DesiredStateRunning {
+		return false, nil
 	}
 	server := &arcadev1alpha1.GameServer{}
 	key := types.NamespacedName{Namespace: backup.Namespace, Name: backup.Spec.Source.Name}
-	if err := r.directReader().Get(ctx, key, server); err != nil {
-		return false
+	if err := r.directReader().Get(ctx, key, server); err != nil || !supersededBeforeStop(backup, server) {
+		return false, nil
 	}
-	return supersededBeforeStop(backup, server)
+	if backup.Status.Source != nil {
+		return true, nil
+	}
+	// Lease creation precedes the source status write. An owned Lease proves
+	// this backup reached that step even if the status write never persisted.
+	leases := &coordinationv1.LeaseList{}
+	if err := r.directReader().List(ctx, leases, client.InNamespace(backup.Namespace), client.MatchingLabels{platformkube.LabelBackupUID: string(backup.UID)}); err != nil {
+		return false, errors.New("list retained-data operation leases failed; inspect Kubernetes API availability")
+	}
+	operation := arcadev1alpha1.ExactLocalReference{Name: backup.Name, UID: string(backup.UID)}
+	for i := range leases.Items {
+		if platformkube.BackupOperationLeaseMatches(&leases.Items[i], operation, backup.Spec.Source.Name) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (r *GameBackupReconciler) deleteWorkerAndWait(ctx context.Context, backup *arcadev1alpha1.GameBackup) (bool, error) {
@@ -1304,7 +1320,7 @@ func (r *GameBackupReconciler) releaseLeases(ctx context.Context, backup *arcade
 		if !platformkube.BackupOperationLeaseMatches(lease, operation, backup.Spec.Source.Name) {
 			return errors.New("refuse to release a foreign retained-data operation lease")
 		}
-		if err := r.Delete(ctx, lease); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Delete(ctx, lease, client.Preconditions{UID: &lease.UID, ResourceVersion: &lease.ResourceVersion}); err != nil && !apierrors.IsNotFound(err) {
 			return errors.New("release retained-data operation lease failed; inspect Kubernetes API availability")
 		}
 	}
