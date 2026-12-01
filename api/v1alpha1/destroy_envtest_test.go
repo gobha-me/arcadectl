@@ -54,6 +54,7 @@ func TestGameDestroyAdmission(t *testing.T) {
 	if err := kubeClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "games"}}); err != nil {
 		t.Fatal(err)
 	}
+	testDestroyConfirmationCutoff(t, ctx, kubeClient)
 
 	valid := destroyAdmissionFixture("destroy-valid")
 	if err := kubeClient.Create(ctx, valid); err != nil {

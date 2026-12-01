@@ -4,6 +4,7 @@
 package installsafety
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -79,6 +80,45 @@ func newColdFixture(t *testing.T, alternate bool) *coldFixture {
 
 func (f *coldFixture) validate() error {
 	return ValidateCold(f.plan, f.s, f.r, f.inventory, f.volumes, f.games)
+}
+
+func TestColdCancelledDestroyRequiresCurrentGeneration(t *testing.T) {
+	f := newColdFixture(t, false)
+	server := &f.s.GameServers.Items[0]
+	metadata := objectMeta("cancelled-destroy")
+	metadata.Generation = 2
+	destroy := arcade.GameDestroy{
+		ObjectMeta: metadata,
+		Spec: arcade.GameDestroySpec{
+			Mode: arcade.DestroyModeVerifiedBackup, CancelRequested: true,
+			Target: arcade.GameDestroyTarget{
+				GameServer: arcade.ExactLocalReference{Name: server.Name, UID: string(server.UID)},
+				Game:       server.Spec.Game,
+				Data:       *server.Status.ObservedData.DeepCopy(),
+			},
+		},
+		Status: arcade.GameDestroyStatus{
+			Phase: arcade.DestroyPhaseCancelled, ObservedGeneration: metadata.Generation,
+			Preview: &arcade.GameDestroyPreview{Challenge: "challenge-1234567890"},
+		},
+	}
+	f.s.Destroys.Items = []arcade.GameDestroy{destroy}
+	if err := f.validate(); err != nil {
+		t.Fatalf("current cancelled destroy with retained claims must stay cold: %v", err)
+	}
+
+	// Simulate a legacy record where admission allowed a late confirmation.
+	legacy := destroy.DeepCopy()
+	legacy.Spec.ConfirmationChallenge = legacy.Status.Preview.Challenge
+	legacy.Generation++
+	f.s.Destroys.Items[0] = *legacy
+	if err := f.validate(); !errors.Is(err, ErrDomain) {
+		t.Fatalf("cold validation of stale cancelled destroy = %v, want ErrDomain", err)
+	}
+	f.s.Destroys.Items[0].Status.ObservedGeneration = legacy.Generation + 1
+	if err := f.validate(); !errors.Is(err, ErrDomain) {
+		t.Fatalf("cold validation of cancelled destroy with a future observed generation = %v, want ErrDomain", err)
+	}
 }
 
 func (f *coldFixture) attachment(name string, inline bool) {
