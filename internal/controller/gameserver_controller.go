@@ -1023,6 +1023,9 @@ func observedEndpoints(actual, desired *corev1.Service) []arcadev1alpha1.Observe
 	if actual == nil || desired == nil || !deletionNotRequested(actual) {
 		return nil
 	}
+	if actual.Spec.Type != desired.Spec.Type || !maps.Equal(actual.Spec.Selector, desired.Spec.Selector) {
+		return nil
+	}
 	actualPorts := make(map[string]corev1.ServicePort, len(actual.Spec.Ports))
 	for _, port := range actual.Spec.Ports {
 		actualPorts[port.Name] = port
