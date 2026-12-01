@@ -751,11 +751,14 @@ func (r *GameRestoreReconciler) reconcileRestoreCandidates(ctx context.Context, 
 func isTransientRestoreCandidateError(err error) bool {
 	var status apierrors.APIStatus
 	var networkErr net.Error
+	var networkOpErr *net.OpError
 	var dnsErr *net.DNSError
+	// Transport failures such as an unreachable network can be retryable
+	// even when Go does not report a timeout.
 	return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
 		apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err) || apierrors.IsTooManyRequests(err) ||
 		errors.As(err, &status) && status.Status().Code == http.StatusRequestTimeout ||
-		errors.As(err, &networkErr) && networkErr.Timeout() ||
+		errors.As(err, &networkOpErr) || errors.As(err, &networkErr) && networkErr.Timeout() ||
 		errors.As(err, &dnsErr) && dnsErr.IsTemporary ||
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || utilnet.IsProbableEOF(err) ||
 		utilnet.IsConnectionReset(err) || utilnet.IsConnectionRefused(err) || utilnet.IsHTTP2ConnectionLost(err)
