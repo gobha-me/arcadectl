@@ -108,6 +108,10 @@ func TestReconcileUnusableAppliedPlayerServiceClearsEndpoints(t *testing.T) {
 			service.OwnerReferences[0].UID = "different-server-uid"
 			return nil
 		}},
+		{name: "matching owner no longer controls Service", observe: func(service *corev1.Service) error {
+			service.OwnerReferences[0].Controller = nil
+			return nil
+		}},
 		{name: "terminating with valid ingress", observe: func(service *corev1.Service) error {
 			now := metav1.Now()
 			service.DeletionTimestamp = &now
@@ -119,6 +123,14 @@ func TestReconcileUnusableAppliedPlayerServiceClearsEndpoints(t *testing.T) {
 		}},
 		{name: "selector drift", observe: func(service *corev1.Service) error {
 			service.Spec.Selector = map[string]string{"app.kubernetes.io/instance": "different-server"}
+			return nil
+		}},
+		{name: "additional selector requirement", observe: func(service *corev1.Service) error {
+			service.Spec.Selector["routing.example.test/role"] = "other"
+			return nil
+		}},
+		{name: "Service type drift with valid ingress", observe: func(service *corev1.Service) error {
+			service.Spec.Type = corev1.ServiceTypeClusterIP
 			return nil
 		}},
 		{name: "provider ingress port error", observe: func(service *corev1.Service) error {
@@ -150,12 +162,54 @@ func TestReconcileUnusableAppliedPlayerServiceClearsEndpoints(t *testing.T) {
 	}
 }
 
+func TestReconcilePlayerServiceApplyCannotUpdateConcurrentReplacement(t *testing.T) {
+	t.Parallel()
+	r, live, cache, request := readyPlayerServiceFixture(t)
+	key := request.NamespacedName
+	var replacementVersion string
+	const replacementUID = "replacement-player-service-uid"
+	cache.beforeApply = func(ctx context.Context) {
+		original := &corev1.Service{}
+		assertObjectExists(t, live, key, original)
+		if err := live.Delete(ctx, original); err != nil {
+			t.Fatalf("remove original player Service before Apply: %v", err)
+		}
+		replacement := original.DeepCopy()
+		replacement.UID = replacementUID
+		replacement.ResourceVersion = ""
+		if err := live.Create(ctx, replacement); err != nil {
+			t.Fatalf("create replacement player Service: %v", err)
+		}
+		replacement.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "192.0.2.41"}}
+		if err := live.Status().Update(ctx, replacement); err != nil {
+			t.Fatalf("publish replacement player Service ingress: %v", err)
+		}
+		replacementVersion = replacement.ResourceVersion
+	}
+
+	if _, err := r.Reconcile(t.Context(), request); err == nil {
+		t.Error("reconcile accepted Apply against a replacement Service")
+	}
+	assertPlayerServiceEndpoints(t, live, key)
+	assertCondition(t, live, key, arcade.ConditionNetworkReady, metav1.ConditionFalse, arcade.ReasonNetworkOperationFailed)
+	if replacementVersion == "" {
+		t.Fatal("replacement was never created during Service Apply")
+	}
+	replacement := &corev1.Service{}
+	assertObjectExists(t, live, key, replacement)
+	if replacement.UID != replacementUID || replacement.ResourceVersion != replacementVersion {
+		t.Fatalf("replacement Service after Apply has UID %q and resourceVersion %q, want %q and %q",
+			replacement.UID, replacement.ResourceVersion, replacementUID, replacementVersion)
+	}
+}
+
 // The manager keeps one frozen Service while writes and uncached reads use
 // the backing API. Other objects continue to use the backing API directly.
 type playerServiceCache struct {
 	client.Client
-	service *corev1.Service
-	applied bool
+	service     *corev1.Service
+	beforeApply func(context.Context)
+	applied     bool
 }
 
 func (c *playerServiceCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -167,10 +221,15 @@ func (c *playerServiceCache) Get(ctx context.Context, key client.ObjectKey, obj 
 }
 
 func (c *playerServiceCache) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	_, isService := obj.(*corev1.Service)
+	isPlayerApply := isService && client.ObjectKeyFromObject(obj) == client.ObjectKeyFromObject(c.service) && patch.Type() == types.ApplyPatchType
+	if isPlayerApply && c.beforeApply != nil {
+		c.beforeApply(ctx)
+	}
 	if err := c.Client.Patch(ctx, obj, patch, opts...); err != nil {
 		return err
 	}
-	if _, ok := obj.(*corev1.Service); ok && client.ObjectKeyFromObject(obj) == client.ObjectKeyFromObject(c.service) && patch.Type() == types.ApplyPatchType {
+	if isPlayerApply {
 		c.applied = true
 	}
 	return nil
