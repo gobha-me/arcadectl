@@ -103,6 +103,52 @@ func TestConfirmIdentitySurvivesReopeningStore(t *testing.T) {
 	}
 }
 
+func TestConfirmIdentitySurvivesSiblingUpdates(t *testing.T) {
+	for _, method := range protectionConfirmationMethods {
+		t.Run(method.name, func(t *testing.T) {
+			store, dir := openProtectionFixture(t)
+			writer := openProtectionFixtureAt(t, dir)
+			const name, sibling = "record", "sibling"
+			body := []byte("identical protected bytes")
+			opening, err := store.CreateExclusive(name, body)
+			if err != nil {
+				t.Fatalf("create original record: %v", err)
+			}
+			siblingOpening, err := writer.CreateExclusive(sibling, body)
+			if err != nil {
+				t.Fatalf("create sibling record: %v", err)
+			}
+			if err := method.confirm(store, name, opening, body); err != nil {
+				t.Errorf("confirm original after sibling creation: %v", err)
+			}
+
+			siblingFresh, err := writer.AtomicWrite(sibling, body, &siblingOpening)
+			if err != nil {
+				t.Fatalf("replace sibling record: %v", err)
+			}
+			if err := method.confirm(store, sibling, siblingOpening, body); !errors.Is(err, ErrChanged) {
+				t.Errorf("confirm replaced sibling with its opening identity = %v, want %v", err, ErrChanged)
+			}
+			if err := method.confirm(store, sibling, siblingFresh, body); err != nil {
+				t.Errorf("confirm replacement sibling with its fresh identity: %v", err)
+			}
+			if err := method.confirm(store, name, opening, body); err != nil {
+				t.Errorf("confirm original after sibling replacement: %v", err)
+			}
+
+			if err := writer.Remove(sibling, siblingFresh); err != nil {
+				t.Fatalf("remove sibling record: %v", err)
+			}
+			if err := method.confirm(store, sibling, siblingFresh, body); !errors.Is(err, ErrNotFound) {
+				t.Errorf("confirm removed sibling = %v, want %v", err, ErrNotFound)
+			}
+			if err := method.confirm(store, name, opening, body); err != nil {
+				t.Errorf("confirm original after sibling removal: %v", err)
+			}
+		})
+	}
+}
+
 func TestConfirmRequiresFreshObservationAfterProtectionRepair(t *testing.T) {
 	for _, method := range protectionConfirmationMethods {
 		t.Run(method.name, func(t *testing.T) {
