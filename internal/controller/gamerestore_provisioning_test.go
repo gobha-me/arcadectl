@@ -282,6 +282,39 @@ func TestRestoreProvisioningFailureRestartsPreviousBeforeRelease(t *testing.T) {
 	f.assertRetained(t, true)
 }
 
+func TestRestoreCancellationAfterColdStopSettlesPreviousWorld(t *testing.T) {
+	ctx := context.Background()
+	f := newRestoreProvisioningFixture(t, false, time.Minute, true, false)
+	preparing := f.reconcile(t)
+	if preparing.Status.Phase != arcadev1alpha1.DataPhasePreparing || preparing.Status.Fence == nil {
+		t.Fatalf("expected a fenced restore waiting for storage, got %+v", preparing.Status)
+	}
+	preparing.Spec.CancelRequested = true
+	preparing.Generation++ // The fake client does not advance spec generations.
+	if err := f.client.Update(ctx, preparing); err != nil {
+		t.Fatalf("request cancellation after stop: %v", err)
+	}
+	cancelling := f.reconcile(t)
+	if cancelling.Status.Phase != arcadev1alpha1.DataPhaseCancelling || cancelling.Status.ObservedGeneration != preparing.Generation {
+		t.Fatalf("cancellation after stop did not observe generation %d: %+v", preparing.Generation, cancelling.Status)
+	}
+	leases := &coordinationv1.LeaseList{}
+	if err := f.client.List(ctx, leases); err != nil || len(leases.Items) != 2 {
+		t.Fatalf("cancellation should hold both leases while settling: count=%d, err=%v", len(leases.Items), err)
+	}
+	cancelled := f.reconcile(t)
+	if cancelled.Status.Phase != arcadev1alpha1.DataPhaseCancelled || cancelled.Status.ObservedGeneration != preparing.Generation ||
+		cancelled.Status.Runtime == nil || cancelled.Status.Runtime.Phase != arcadev1alpha1.PhaseStopped ||
+		cancelled.Status.Runtime.GameServer != preparing.Status.Fence.GameServer {
+		t.Fatalf("cancellation did not settle the exact fenced runtime: %+v", cancelled.Status)
+	}
+	f.reconcile(t)
+	if err := f.client.List(ctx, leases); err != nil || len(leases.Items) != 0 {
+		t.Fatalf("settled cancellation did not release its leases: count=%d, err=%v", len(leases.Items), err)
+	}
+	f.assertRetained(t, true)
+}
+
 func TestRestoreProvisioningRecordedTimeoutCannotRevive(t *testing.T) {
 	f := newRestoreProvisioningFixture(t, false, restoreProvisioningTimeout, true, false)
 	if !restoreFailureRecorded(f.reconcile(t)) {

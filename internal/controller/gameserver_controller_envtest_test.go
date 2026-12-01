@@ -17,6 +17,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -56,6 +57,7 @@ func TestEnvtestLifecycleStatusCollisionAndRecovery(t *testing.T) {
 		"batch":        batchv1.AddToScheme,
 		"core":         corev1.AddToScheme,
 		"coordination": coordinationv1.AddToScheme,
+		"rbac":         rbacv1.AddToScheme,
 	} {
 		if err := add(scheme); err != nil {
 			t.Fatalf("add %s scheme: %v", name, err)
@@ -70,6 +72,7 @@ func TestEnvtestLifecycleStatusCollisionAndRecovery(t *testing.T) {
 		t.Fatalf("create test namespace: %v", err)
 	}
 	testOperationAPI(t, ctx, configuration, kubeClient)
+	testNativeRestoreInitialStatus(t, ctx, kubeClient)
 	testNativeDestroyJobCleanup(t, ctx, kubeClient)
 	testNativeWorkloadApplyIdentityFence(t, ctx, kubeClient)
 	testRetainedDataAdmission(t, ctx, kubeClient)
