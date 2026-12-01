@@ -667,10 +667,7 @@ func (r *GameRestoreReconciler) reconcileRestoreCandidates(ctx context.Context, 
 			if !apierrors.IsNotFound(err) {
 				// A timed-out read can still be observing an uncertain create.
 				// Keep an unrecorded candidate pending under the original deadline.
-				var networkErr net.Error
-				if restore.Status.CandidateData == nil &&
-					(apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
-						errors.As(err, &networkErr) && networkErr.Timeout()) {
+				if restore.Status.CandidateData == nil && isRestoreCandidateObservationTimeout(err) {
 					return nil, false, nil
 				}
 				return nil, false, errors.New("inspect restore candidate claim failed")
@@ -727,6 +724,9 @@ func (r *GameRestoreReconciler) reconcileRestoreCandidates(ctx context.Context, 
 	if err := r.directRestoreReader().List(ctx, claims, client.InNamespace(restore.Namespace), client.MatchingLabels{
 		platformkube.LabelDataIdentity: subject.candidateIdentity,
 	}); err != nil {
+		if restore.Status.CandidateData == nil && isRestoreCandidateObservationTimeout(err) {
+			return nil, false, nil
+		}
 		return nil, false, errors.New("list complete candidate data identity failed")
 	}
 	if len(claims.Items) != len(subject.plan.DataClaims) {
@@ -741,6 +741,12 @@ func (r *GameRestoreReconciler) reconcileRestoreCandidates(ctx context.Context, 
 	}
 	slices.SortFunc(selection, func(a, b arcadev1alpha1.DataPathIdentity) int { return strings.Compare(a.Name, b.Name) })
 	return selection, ready, nil
+}
+
+func isRestoreCandidateObservationTimeout(err error) bool {
+	var networkErr net.Error
+	return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
+		errors.As(err, &networkErr) && networkErr.Timeout()
 }
 
 func hasVolume(volumes map[string]struct{}, name string) bool {
