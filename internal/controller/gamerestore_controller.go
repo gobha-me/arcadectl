@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -665,9 +667,9 @@ func (r *GameRestoreReconciler) reconcileRestoreCandidates(ctx context.Context, 
 		actual := &corev1.PersistentVolumeClaim{}
 		if err := r.directRestoreReader().Get(ctx, key, actual); err != nil {
 			if !apierrors.IsNotFound(err) {
-				// A timed-out read can still be observing an uncertain create.
+				// A failed read can still be observing an uncertain create.
 				// Keep an unrecorded candidate pending under the original deadline.
-				if restore.Status.CandidateData == nil && isRestoreCandidateObservationTimeout(err) {
+				if restore.Status.CandidateData == nil && isTransientRestoreCandidateError(err) {
 					return nil, false, nil
 				}
 				return nil, false, errors.New("inspect restore candidate claim failed")
@@ -680,18 +682,21 @@ func (r *GameRestoreReconciler) reconcileRestoreCandidates(ctx context.Context, 
 				// storage while settling the existing retained world.
 				return nil, false, nil
 			}
-			if err := r.Create(ctx, desired.DeepCopy()); err != nil {
-				// The create may have committed even though its response was
-				// lost. Re-read the deterministic name: an exact candidate
-				// continues through the identity and isolation checks below,
-				// while an absent or unreadable one stays pending within the
-				// cold-fence provisioning window.
-				actual = &corev1.PersistentVolumeClaim{}
-				if err := r.directRestoreReader().Get(ctx, key, actual); err != nil {
+			createErr := r.Create(ctx, desired.DeepCopy())
+			if createErr == nil {
+				return nil, false, nil
+			}
+			if isDefinitiveRestoreCandidateCreateRejection(createErr) {
+				return nil, false, errors.New("create isolated restore candidate claim failed")
+			}
+			// A lost create response or a concurrent create can leave the
+			// candidate present. Read it back before checking its identity.
+			actual = &corev1.PersistentVolumeClaim{}
+			if err := r.directRestoreReader().Get(ctx, key, actual); err != nil {
+				if apierrors.IsNotFound(err) || isTransientRestoreCandidateError(err) {
 					return nil, false, nil
 				}
-			} else {
-				return nil, false, nil
+				return nil, false, errors.New("inspect restore candidate claim failed")
 			}
 		}
 		if actual.Labels[platformkube.LabelRestoreUID] != string(restore.UID) ||
@@ -724,7 +729,7 @@ func (r *GameRestoreReconciler) reconcileRestoreCandidates(ctx context.Context, 
 	if err := r.directRestoreReader().List(ctx, claims, client.InNamespace(restore.Namespace), client.MatchingLabels{
 		platformkube.LabelDataIdentity: subject.candidateIdentity,
 	}); err != nil {
-		if restore.Status.CandidateData == nil && isRestoreCandidateObservationTimeout(err) {
+		if restore.Status.CandidateData == nil && isTransientRestoreCandidateError(err) {
 			return nil, false, nil
 		}
 		return nil, false, errors.New("list complete candidate data identity failed")
@@ -743,10 +748,26 @@ func (r *GameRestoreReconciler) reconcileRestoreCandidates(ctx context.Context, 
 	return selection, ready, nil
 }
 
-func isRestoreCandidateObservationTimeout(err error) bool {
+func isTransientRestoreCandidateError(err error) bool {
+	var status apierrors.APIStatus
 	var networkErr net.Error
 	return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
-		errors.As(err, &networkErr) && networkErr.Timeout()
+		apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err) || apierrors.IsTooManyRequests(err) ||
+		errors.As(err, &status) && status.Status().Code == http.StatusRequestTimeout ||
+		errors.As(err, &networkErr) && networkErr.Timeout() ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || utilnet.IsProbableEOF(err) ||
+		utilnet.IsConnectionReset(err) || utilnet.IsConnectionRefused(err) || utilnet.IsHTTP2ConnectionLost(err)
+}
+
+func isDefinitiveRestoreCandidateCreateRejection(err error) bool {
+	var status apierrors.APIStatus
+	// A non-status error may have lost the response. AlreadyExists still
+	// requires checking the identity of the claim at the deterministic name.
+	if !errors.As(err, &status) || apierrors.IsAlreadyExists(err) || isTransientRestoreCandidateError(err) {
+		return false
+	}
+	code := status.Status().Code
+	return code >= http.StatusBadRequest && code < http.StatusInternalServerError
 }
 
 func hasVolume(volumes map[string]struct{}, name string) bool {
