@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -664,6 +665,14 @@ func (r *GameRestoreReconciler) reconcileRestoreCandidates(ctx context.Context, 
 		actual := &corev1.PersistentVolumeClaim{}
 		if err := r.directRestoreReader().Get(ctx, key, actual); err != nil {
 			if !apierrors.IsNotFound(err) {
+				// A timed-out read can still be observing an uncertain create.
+				// Keep an unrecorded candidate pending under the original deadline.
+				var networkErr net.Error
+				if restore.Status.CandidateData == nil &&
+					(apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
+						errors.As(err, &networkErr) && networkErr.Timeout()) {
+					return nil, false, nil
+				}
 				return nil, false, errors.New("inspect restore candidate claim failed")
 			}
 			if restore.Status.CandidateData != nil {
