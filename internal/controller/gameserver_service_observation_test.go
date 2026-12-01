@@ -1,0 +1,243 @@
+// Copyright 2026 gobha-me
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+
+	arcade "github.com/gobha-me/arcadectl/api/v1alpha1"
+	"github.com/gobha-me/arcadectl/internal/games/factorio"
+	platformkube "github.com/gobha-me/arcadectl/internal/platform/kube"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const originalPlayerAddress = "192.0.2.40"
+
+func TestReconcileWithdrawnLivePlayerIngressWithStaleCache(t *testing.T) {
+	t.Parallel()
+	r, live, cache, request := readyPlayerServiceFixture(t)
+	key := request.NamespacedName
+	claimKey := client.ObjectKey{Namespace: key.Namespace, Name: "factory-factorio-world"}
+	beforeDeployment := &appsv1.Deployment{}
+	beforeClaim := &corev1.PersistentVolumeClaim{}
+	assertObjectExists(t, live, key, beforeDeployment)
+	assertObjectExists(t, live, claimKey, beforeClaim)
+
+	service := &corev1.Service{}
+	assertObjectExists(t, live, key, service)
+	service.Status.LoadBalancer.Ingress = nil
+	if err := live.Status().Update(t.Context(), service); err != nil {
+		t.Fatalf("withdraw live ingress: %v", err)
+	}
+	if _, err := r.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("reconcile withdrawn ingress: %v", err)
+	}
+	assertPlayerServiceEndpoints(t, live, key)
+	assertPhase(t, live, key, arcade.PhaseStarting, metav1.ConditionFalse, arcade.ReasonPlayerEndpointPending)
+	assertCondition(t, live, key, arcade.ConditionNetworkReady, metav1.ConditionFalse, arcade.ReasonPlayerEndpointPending)
+	assertCondition(t, live, key, arcade.ConditionWorkloadReady, metav1.ConditionTrue, arcade.ReasonWorkloadAvailable)
+	assertCondition(t, live, key, arcade.ConditionStorageReady, metav1.ConditionTrue, arcade.ReasonClaimsReady)
+
+	assertObjectExists(t, live, key, service)
+	if service.UID != cache.service.UID || len(service.Status.LoadBalancer.Ingress) != 0 {
+		t.Fatalf("Service after ingress withdrawal = UID %q, ingress %v", service.UID, service.Status.LoadBalancer.Ingress)
+	}
+	const recoveredAddress = "factory.example.test"
+	service.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{
+		Hostname: recoveredAddress,
+		Ports:    []corev1.PortStatus{{Port: 34197, Protocol: corev1.ProtocolUDP}},
+	}}
+	if err := live.Status().Update(t.Context(), service); err != nil {
+		t.Fatalf("restore live ingress: %v", err)
+	}
+	if _, err := r.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("reconcile restored ingress: %v", err)
+	}
+	assertPhase(t, live, key, arcade.PhaseReady, metav1.ConditionTrue, arcade.ReasonReady)
+	assertCondition(t, live, key, arcade.ConditionNetworkReady, metav1.ConditionTrue, arcade.ReasonPlayerEndpointReady)
+	assertPlayerServiceEndpoints(t, live, key, arcade.ObservedEndpoint{
+		Name: "game", Protocol: "UDP", Address: recoveredAddress, Port: 34197,
+	})
+	assertObjectExists(t, live, key, service)
+	if service.UID != cache.service.UID {
+		t.Fatalf("Service UID after recovery = %q, want %q", service.UID, cache.service.UID)
+	}
+	deployment := &appsv1.Deployment{}
+	claim := &corev1.PersistentVolumeClaim{}
+	assertObjectExists(t, live, key, deployment)
+	assertObjectExists(t, live, claimKey, claim)
+	if deployment.UID != beforeDeployment.UID || deployment.Generation != beforeDeployment.Generation {
+		t.Fatalf("Deployment after networking recovery = UID %q, generation %d, want UID %q, generation %d",
+			deployment.UID, deployment.Generation, beforeDeployment.UID, beforeDeployment.Generation)
+	}
+	if claim.UID != beforeClaim.UID || claim.Spec.VolumeName != beforeClaim.Spec.VolumeName {
+		t.Fatalf("retained claim after networking recovery = UID %q, volume %q, want UID %q, volume %q",
+			claim.UID, claim.Spec.VolumeName, beforeClaim.UID, beforeClaim.Spec.VolumeName)
+	}
+}
+
+func TestReconcileUnusableAppliedPlayerServiceClearsEndpoints(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name    string
+		observe func(*corev1.Service) error
+	}{
+		{name: "missing", observe: func(service *corev1.Service) error {
+			return apierrors.NewNotFound(corev1.Resource("services"), service.Name)
+		}},
+		{name: "read error", observe: func(*corev1.Service) error {
+			return errors.New("live Service read unavailable")
+		}},
+		{name: "replacement with same owner", observe: func(service *corev1.Service) error {
+			service.UID = "replacement-player-service-uid"
+			return nil
+		}},
+		{name: "same UID with different controller", observe: func(service *corev1.Service) error {
+			service.OwnerReferences[0].UID = "different-server-uid"
+			return nil
+		}},
+		{name: "terminating with valid ingress", observe: func(service *corev1.Service) error {
+			now := metav1.Now()
+			service.DeletionTimestamp = &now
+			return nil
+		}},
+		{name: "target port drift", observe: func(service *corev1.Service) error {
+			service.Spec.Ports[0].TargetPort = intstr.FromInt32(34198)
+			return nil
+		}},
+		{name: "selector drift", observe: func(service *corev1.Service) error {
+			service.Spec.Selector = map[string]string{"app.kubernetes.io/instance": "different-server"}
+			return nil
+		}},
+		{name: "provider ingress port error", observe: func(service *corev1.Service) error {
+			failure := "UnsupportedProtocol"
+			service.Status.LoadBalancer.Ingress[0].Ports = []corev1.PortStatus{{
+				Port: 34197, Protocol: corev1.ProtocolUDP, Error: &failure,
+			}}
+			return nil
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, live, cache, request := readyPlayerServiceFixture(t)
+			readback := &playerServiceReadback{Reader: live, cache: cache, observe: tt.observe}
+			r.APIReader = readback
+			// A failed live observation may use the reconcile error path, but
+			// that status must still revoke the previously published endpoint.
+			_, _ = r.Reconcile(t.Context(), request)
+			if !readback.observed {
+				t.Error("the player Service was not read live after Apply")
+			}
+			server := assertPlayerServiceEndpoints(t, live, request.NamespacedName)
+			for _, kind := range []string{arcade.ConditionReady, arcade.ConditionNetworkReady} {
+				condition := meta.FindStatusCondition(server.Status.Conditions, kind)
+				if condition == nil || condition.Status != metav1.ConditionFalse || condition.ObservedGeneration != server.Generation {
+					t.Errorf("%s condition = %#v, want False for generation %d", kind, condition, server.Generation)
+				}
+			}
+		})
+	}
+}
+
+// The manager keeps one frozen Service while writes and uncached reads use
+// the backing API. Other objects continue to use the backing API directly.
+type playerServiceCache struct {
+	client.Client
+	service *corev1.Service
+	applied bool
+}
+
+func (c *playerServiceCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if service, ok := obj.(*corev1.Service); ok && key == client.ObjectKeyFromObject(c.service) {
+		*service = *c.service.DeepCopy()
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *playerServiceCache) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if err := c.Client.Patch(ctx, obj, patch, opts...); err != nil {
+		return err
+	}
+	if _, ok := obj.(*corev1.Service); ok && client.ObjectKeyFromObject(obj) == client.ObjectKeyFromObject(c.service) && patch.Type() == types.ApplyPatchType {
+		c.applied = true
+	}
+	return nil
+}
+
+// Inject the concurrent change or read failure only after a successful Apply.
+type playerServiceReadback struct {
+	client.Reader
+	cache    *playerServiceCache
+	observe  func(*corev1.Service) error
+	observed bool
+}
+
+func (r *playerServiceReadback) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := r.Reader.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	if service, ok := obj.(*corev1.Service); ok && key == client.ObjectKeyFromObject(r.cache.service) && r.cache.applied {
+		r.observed = true
+		return r.observe(service)
+	}
+	return nil
+}
+
+func readyPlayerServiceFixture(t *testing.T) (*GameServerReconciler, client.Client, *playerServiceCache, ctrl.Request) {
+	t.Helper()
+	server := controllerTestServer(arcade.DesiredStateRunning)
+	plan, err := platformkube.Build(server, factorio.Definition())
+	if err != nil {
+		t.Fatalf("build ready Service fixture: %v", err)
+	}
+	deployment := plan.Workload.DeepCopy()
+	deployment.UID, deployment.Generation = "original-deployment-uid", 1
+	deployment.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1,
+	}
+	service := plan.PlayerService.DeepCopy()
+	const serviceUID = "original-player-service-uid"
+	service.UID = serviceUID
+	service.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: originalPlayerAddress}}
+	claim := plannedBoundClaim(t, server, "original-world-uid")
+	r, live := newTestReconciler(t, server, deployment, service, plan.Configuration, claim)
+	r.APIReader = live
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(server)}
+	if _, err := r.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("reconcile initially ready server: %v", err)
+	}
+	assertPhase(t, live, request.NamespacedName, arcade.PhaseReady, metav1.ConditionTrue, arcade.ReasonReady)
+	assertPlayerServiceEndpoints(t, live, request.NamespacedName, arcade.ObservedEndpoint{
+		Name: "game", Protocol: "UDP", Address: originalPlayerAddress, Port: 34197,
+	})
+	assertObjectExists(t, live, request.NamespacedName, service)
+	if service.UID != serviceUID {
+		t.Fatalf("ready Service UID = %q, want %q", service.UID, serviceUID)
+	}
+	cache := &playerServiceCache{Client: live, service: service.DeepCopy()}
+	r.Client = cache
+	return r, live, cache, request
+}
+
+func assertPlayerServiceEndpoints(t *testing.T, live client.Client, key client.ObjectKey, want ...arcade.ObservedEndpoint) *arcade.GameServer {
+	t.Helper()
+	server := &arcade.GameServer{}
+	assertObjectExists(t, live, key, server)
+	if server.Status.ObservedGeneration != server.Generation || !slices.Equal(server.Status.Endpoints, want) {
+		t.Fatalf("endpoints = %+v at observed generation %d, want %+v at generation %d",
+			server.Status.Endpoints, server.Status.ObservedGeneration, want, server.Generation)
+	}
+	return server
+}
