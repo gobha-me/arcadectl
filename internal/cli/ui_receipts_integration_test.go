@@ -258,9 +258,27 @@ func TestUIReceiptRefreshWaitsForCompletionEvidence(t *testing.T) {
 	assertReceiptListPhase(t, staleList, id, "Succeeded (stale generation)")
 	assertReceiptPageLinks(t, staleList, "tbody", wantRows)
 
+	// The same refresh link must show progress once the new generation is observed.
+	newStart := metav1.NewTime(completed.Add(time.Second))
+	receipt.Status.ObservedGeneration = receipt.Generation
+	receipt.Status.Phase = arcade.OperationPhaseRunning
+	receipt.Status.StartedAt = &newStart
+	receipt.Status.CompletedAt = nil
+	if err := fixture.store.Client.Update(context.Background(), receipt); err != nil {
+		t.Fatal(err)
+	}
+	refresh = assertReceiptPageLinks(t, stale, "main", []receiptPageLink{{label: "Refresh receipt", path: path}})
+	running := read(refresh[0].path)
+	assertReceiptField(t, running, "Operation ID", id)
+	assertReceiptField(t, running, "Currentness", "Current generation")
+	assertReceiptField(t, running, "Started", newStart.Format(time.RFC3339))
+	assertReceiptField(t, running, "Completed", "Not recorded")
+	assertReceiptStatus(t, running, "Running")
+
 	want := []string{
 		"GET /v1/operations", "GET /v1" + path, "GET /v1" + path, "GET /v1" + path,
 		"GET /v1/operations", "GET /v1/servers", "GET /v1" + path, "GET /v1/operations",
+		"GET /v1" + path,
 	}
 	if got := fixture.snapshot()[before:]; !slices.Equal(got, want) || fixture.mutationCount() != 0 {
 		t.Fatalf("receipt refresh made %v upstream calls, want %v and no mutations", got, want)

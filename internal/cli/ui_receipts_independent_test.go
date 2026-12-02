@@ -302,6 +302,19 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
+			// Optional receipt objects can be omitted, but the API schema does not allow null.
+			name: "successful receipt has a null child object", path: matchingPath,
+			wireStatus: http.StatusOK, wireETag: receiptETag,
+			wireBody:   strings.TrimSuffix(encode(currentSuccess), "}") + `,"child":null}`,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list has a null destroy preview after a valid row", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + strings.TrimSuffix(receiptJSON, "}") + `,"destroyPreview":null}]}`,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
 			name: "successful receipt with a malformed completion timestamp", path: matchingPath,
 			wireStatus: http.StatusOK, wireBody: encode(malformedCompletion), wireETag: receiptETag,
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
