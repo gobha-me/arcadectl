@@ -318,10 +318,12 @@ func TestGameBackupKeepsLeaseWhenPreStopEvidenceIsUncertain(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		generationChange int64
+		replaceSource    bool
 		workerPod        bool
 		wantPhase        arcadev1alpha1.DataOperationPhase
 	}{
 		{name: "skipped generation", generationChange: 2, wantPhase: arcadev1alpha1.DataPhaseBlocked},
+		{name: "different source UID at the next generation", generationChange: 1, replaceSource: true, wantPhase: arcadev1alpha1.DataPhaseBlocked},
 		{name: "worker pod without Job", generationChange: 1, workerPod: true, wantPhase: arcadev1alpha1.DataPhasePreparing},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -330,7 +332,16 @@ func TestGameBackupKeepsLeaseWhenPreStopEvidenceIsUncertain(t *testing.T) {
 			backup, server, lease := pauseRunningBackupBeforeStop(t, reconciler, kubeClient, request)
 			server.Generation += tc.generationChange
 			server.Spec.Compute.CPURequest = resource.MustParse("750m")
-			if err := kubeClient.Update(ctx, server); err != nil {
+			if tc.replaceSource {
+				if err := kubeClient.Delete(ctx, server); err != nil {
+					t.Fatalf("remove original source: %v", err)
+				}
+				server.UID = "replacement-source-uid"
+				server.ResourceVersion = ""
+				if err := kubeClient.Create(ctx, server); err != nil {
+					t.Fatalf("create replacement source: %v", err)
+				}
+			} else if err := kubeClient.Update(ctx, server); err != nil {
 				t.Fatalf("advance running source generation: %v", err)
 			}
 			if tc.workerPod {
@@ -356,10 +367,102 @@ func TestGameBackupKeepsLeaseWhenPreStopEvidenceIsUncertain(t *testing.T) {
 			}
 			live := &arcadev1alpha1.GameServer{}
 			assertObjectExists(t, kubeClient, client.ObjectKeyFromObject(server), live)
-			if live.Generation != server.Generation || !apiequality.Semantic.DeepEqual(live.Spec, server.Spec) {
+			if live.UID != server.UID || live.Generation != server.Generation || !apiequality.Semantic.DeepEqual(live.Spec, server.Spec) {
 				t.Fatalf("uncertain backup changed runtime intent: generation = %d, spec = %#v", live.Generation, live.Spec)
 			}
 		})
+	}
+}
+
+func TestGameBackupRetriesUnavailableSourceBeforeReleasingLease(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	sourceUnavailable := false
+	reconciler, kubeClient, request := newBackupTestReconcilerWithInterceptor(t,
+		arcadev1alpha1.DesiredStateRunning, arcadev1alpha1.RestartRestorePreviousState, interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
+				if _, isServer := object.(*arcadev1alpha1.GameServer); isServer && sourceUnavailable {
+					return apierrors.NewServiceUnavailable("temporary source lookup failure")
+				}
+				return c.Get(ctx, key, object, opts...)
+			},
+		})
+	backup, server, lease := pauseRunningBackupBeforeStop(t, reconciler, kubeClient, request)
+	advanceBackupSourceCompute(t, kubeClient, server)
+
+	sourceUnavailable = true
+	if _, err := reconciler.Reconcile(ctx, request); err == nil {
+		t.Fatal("temporary source lookup failure should return a retryable reconciliation error")
+	}
+	current := getBackup(t, kubeClient, request.NamespacedName)
+	if !apiequality.Semantic.DeepEqual(current.Status, backup.Status) {
+		t.Fatalf("temporary source lookup failure changed the backup status: %#v", current.Status)
+	}
+	kept := &coordinationv1.Lease{}
+	assertObjectExists(t, kubeClient, client.ObjectKeyFromObject(lease), kept)
+	if kept.ResourceVersion != lease.ResourceVersion {
+		t.Fatalf("temporary source lookup failure changed the Lease: resource version = %s, want %s", kept.ResourceVersion, lease.ResourceVersion)
+	}
+
+	sourceUnavailable = false
+	reconcileUntilPhase(t, reconciler, kubeClient, request, arcadev1alpha1.DataPhaseFailed)
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("release Lease after source lookup recovers: %v", err)
+	}
+	assertNotFound(t, kubeClient, client.ObjectKeyFromObject(lease), &coordinationv1.Lease{})
+	assertNotFound(t, kubeClient, types.NamespacedName{Namespace: backup.Namespace, Name: platformkube.BackupResourceName(backup.UID)}, &batchv1.Job{})
+	current = getBackup(t, kubeClient, request.NamespacedName)
+	if backupConditionReason(current, arcadev1alpha1.ConditionOperationComplete) != arcadev1alpha1.ReasonIdentityMismatch || current.Status.Artifact != nil {
+		t.Fatalf("expected a source identity failure without an artifact after recovery: %#v", current.Status)
+	}
+}
+
+func TestGameBackupRecoversWhenComputeUpdateConflictsWithColdStop(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	var newer *arcadev1alpha1.GameServer
+	reconciler, kubeClient, request := newBackupTestReconcilerWithInterceptor(t,
+		arcadev1alpha1.DesiredStateRunning, arcadev1alpha1.RestartLeaveStopped, interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+				stop, isServer := object.(*arcadev1alpha1.GameServer)
+				if !isServer || stop.Spec.DesiredState != arcadev1alpha1.DesiredStateStopped {
+					return c.Update(ctx, object, opts...)
+				}
+				if newer != nil {
+					t.Fatal("backup tried to stop the superseding generation")
+				}
+				newer = &arcadev1alpha1.GameServer{}
+				assertObjectExists(t, c, client.ObjectKeyFromObject(stop), newer)
+				advanceBackupSourceCompute(t, c, newer)
+				// The administrator's Update committed after the controller's read.
+				err := c.Update(ctx, stop, opts...)
+				if !apierrors.IsConflict(err) {
+					t.Fatalf("stale cold-stop update error = %v, want a resource version conflict", err)
+				}
+				return err
+			},
+		})
+	backup, _, lease := pauseRunningBackupBeforeStop(t, reconciler, kubeClient, request)
+	if _, err := reconciler.Reconcile(ctx, request); err == nil || newer == nil {
+		t.Fatalf("expected cold-stop reconciliation to surface the write conflict, got %v", err)
+	}
+	assertBackupPhase(t, kubeClient, request.NamespacedName, arcadev1alpha1.DataPhasePreparing)
+	assertObjectExists(t, kubeClient, client.ObjectKeyFromObject(lease), &coordinationv1.Lease{})
+
+	reconcileUntilPhase(t, reconciler, kubeClient, request, arcadev1alpha1.DataPhaseFailed)
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("release Lease after the cold stop loses the write race: %v", err)
+	}
+	assertNotFound(t, kubeClient, client.ObjectKeyFromObject(lease), &coordinationv1.Lease{})
+	assertNotFound(t, kubeClient, types.NamespacedName{Namespace: backup.Namespace, Name: platformkube.BackupResourceName(backup.UID)}, &batchv1.Job{})
+	live := &arcadev1alpha1.GameServer{}
+	assertObjectExists(t, kubeClient, client.ObjectKeyFromObject(newer), live)
+	if live.UID != newer.UID || live.Generation != newer.Generation || !apiequality.Semantic.DeepEqual(live.Spec, newer.Spec) {
+		t.Fatalf("backup overwrote the winning source update: UID = %s, generation = %d, spec = %#v", live.UID, live.Generation, live.Spec)
+	}
+	completed := getBackup(t, kubeClient, request.NamespacedName)
+	if completed.Status.ObservedGeneration != completed.Generation || completed.Status.Fence != nil || completed.Status.Artifact != nil {
+		t.Fatalf("backup did not settle cleanly after the write conflict: %#v", completed.Status)
 	}
 }
 
