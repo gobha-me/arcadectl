@@ -67,6 +67,10 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	// The API allows omitted timestamps, but a timestamp field that is present must be a string.
 	nullStartedAt := strings.TrimSuffix(encode(currentSuccess), "}") + `,"startedAt":null}`
 	nullCompletedAt := strings.TrimSuffix(receiptJSON, "}") + `,"completedAt":null}`
+	// An explicitly empty date-time is malformed, even though it decodes to
+	// the same Go string as an omitted field.
+	emptyStartedAt := strings.TrimSuffix(encode(currentSuccess), "}") + `,"startedAt":""}`
+	emptyCompletedAt := strings.TrimSuffix(receiptJSON, "}") + `,"completedAt":""}`
 	// A last-value-wins decoder would classify this ambiguous receipt as current success.
 	ambiguousSuccess := strings.Replace(encode(currentSuccess), `"observedGeneration":1`, `"observedGeneration":0,"observedGeneration":1`, 1)
 	newlyAdmitted := receipt
@@ -306,9 +310,20 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
+			name: "successful receipt with an explicitly empty start timestamp", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: emptyStartedAt, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
 			name: "list with a null completion timestamp after a valid row", path: "/operations",
 			wireStatus: http.StatusOK,
 			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + nullCompletedAt + "]}",
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with an explicitly empty completion timestamp after a valid row", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + emptyCompletedAt + "]}",
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{

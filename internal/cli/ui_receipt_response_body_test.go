@@ -99,6 +99,8 @@ func TestUIReceiptReadsRejectIncompleteUpstreamBody(t *testing.T) {
 					return
 				}
 				assertReceiptField(t, body, "Operation ID", id)
+				assertReceiptField(t, body, "Started", "Not recorded")
+				assertReceiptField(t, body, "Completed", receipt.CompletedAt)
 				assertReceiptStatus(t, body, "Completed successfully")
 			}
 			assertReceipt(read(http.StatusOK))
