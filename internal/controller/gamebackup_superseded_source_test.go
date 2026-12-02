@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 
@@ -15,9 +16,11 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -82,12 +85,7 @@ func TestGameBackupReleasesLeaseWhenRunningSourceChangesBeforeStop(t *testing.T)
 				t.Fatalf("backup source paths = %#v, want the exact retained claim %#v", paths, wantClaim)
 			}
 
-			// The fake client does not advance generation on spec updates.
-			server.Generation++
-			server.Spec.Compute.CPURequest = resource.MustParse("750m")
-			if err := kubeClient.Update(ctx, server); err != nil {
-				t.Fatalf("update running source compute request: %v", err)
-			}
+			advanceBackupSourceCompute(t, kubeClient, server)
 			if _, err := serverController.Reconcile(ctx, serverRequest); err != nil {
 				t.Fatalf("reconcile newer intent while Lease exists: %v", err)
 			}
@@ -158,6 +156,160 @@ func TestGameBackupReleasesLeaseWhenRunningSourceChangesBeforeStop(t *testing.T)
 			}
 			assertListLength(t, kubeClient, &corev1.PersistentVolumeClaimList{}, 1)
 		})
+	}
+}
+
+func TestGameBackupInterruptedSourceSnapshotRequiresExactLease(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		foreign   bool
+		wantPhase arcadev1alpha1.DataOperationPhase
+	}{
+		{name: "owned Lease", wantPhase: arcadev1alpha1.DataPhaseFailed},
+		{name: "matching label on foreign Lease", foreign: true, wantPhase: arcadev1alpha1.DataPhaseBlocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			snapshotRejected := false
+			reconciler, kubeClient, request := newBackupTestReconcilerWithInterceptor(t,
+				arcadev1alpha1.DesiredStateRunning, arcadev1alpha1.RestartLeaveStopped, interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.CreateOption) error {
+						switch object.(type) {
+						case *batchv1.Job, *corev1.Pod:
+							t.Fatalf("interrupted backup attempted to create a worker: %T %s", object, client.ObjectKeyFromObject(object))
+						}
+						return c.Create(ctx, object, opts...)
+					},
+					SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, object client.Object, opts ...client.SubResourceUpdateOption) error {
+						if backup, ok := object.(*arcadev1alpha1.GameBackup); ok && subresource == "status" && backup.Status.Source != nil {
+							snapshotRejected = true
+							return errors.New("source snapshot write interrupted")
+						}
+						return c.SubResource(subresource).Update(ctx, object, opts...)
+					},
+				})
+			reconcileUntilPhase(t, reconciler, kubeClient, request, arcadev1alpha1.DataPhasePending)
+			if _, err := reconciler.Reconcile(ctx, request); err == nil || !snapshotRejected {
+				t.Fatalf("expected interrupted source snapshot write after Lease acquisition, got %v", err)
+			}
+			backup := getBackup(t, kubeClient, request.NamespacedName)
+			if backup.Status.Phase != arcadev1alpha1.DataPhasePending || backup.Status.Source != nil {
+				t.Fatalf("interrupted write persisted backup progress: %#v", backup.Status)
+			}
+			lease := backupLease(t, kubeClient, backup.Namespace, backup.UID)
+			if tc.foreign {
+				// The backup UID label alone cannot establish Lease ownership.
+				lease.Spec.HolderIdentity = stringPointer("other-operation")
+				if err := kubeClient.Update(ctx, lease); err != nil {
+					t.Fatalf("change Lease holder: %v", err)
+				}
+			}
+
+			serverKey := types.NamespacedName{Namespace: backup.Namespace, Name: backup.Spec.Source.Name}
+			server := &arcadev1alpha1.GameServer{}
+			assertObjectExists(t, kubeClient, serverKey, server)
+			if server.Generation != backup.Spec.Source.Generation || server.Spec.DesiredState != arcadev1alpha1.DesiredStateRunning {
+				t.Fatalf("interrupted snapshot changed runtime intent: generation = %d, state = %s", server.Generation, server.Spec.DesiredState)
+			}
+			advanceBackupSourceCompute(t, kubeClient, server)
+			reconcileUntilPhase(t, reconciler, kubeClient, request, tc.wantPhase)
+			backup = getBackup(t, kubeClient, request.NamespacedName)
+			if backup.Status.ObservedGeneration != backup.Generation || backup.Status.Source != nil || backup.Status.Fence != nil ||
+				backup.Status.Artifact != nil || backup.Status.Attempts != 0 || backup.Status.Runtime != nil {
+				t.Fatalf("backup reported work after the interrupted snapshot: %#v", backup.Status)
+			}
+			if _, err := reconciler.Reconcile(ctx, request); err != nil {
+				t.Fatalf("reconcile interrupted backup again: %v", err)
+			}
+			if tc.foreign {
+				current := &coordinationv1.Lease{}
+				assertObjectExists(t, kubeClient, client.ObjectKeyFromObject(lease), current)
+				if current.ResourceVersion != lease.ResourceVersion || !apiequality.Semantic.DeepEqual(current.Spec, lease.Spec) ||
+					backup.Status.CompletedAt != nil {
+					t.Fatalf("foreign Lease was changed or used as evidence of completion: Lease = %#v, status = %#v", current, backup.Status)
+				}
+			} else {
+				complete := meta.FindStatusCondition(backup.Status.Conditions, arcadev1alpha1.ConditionOperationComplete)
+				if backup.Status.CompletedAt == nil || complete == nil || complete.Reason != arcadev1alpha1.ReasonIdentityMismatch {
+					t.Fatalf("interrupted backup did not report the changed source: %#v", backup.Status)
+				}
+				assertNotFound(t, kubeClient, client.ObjectKeyFromObject(lease), &coordinationv1.Lease{})
+			}
+			live := &arcadev1alpha1.GameServer{}
+			assertObjectExists(t, kubeClient, serverKey, live)
+			if live.Generation != server.Generation || !apiequality.Semantic.DeepEqual(live.Spec, server.Spec) {
+				t.Fatalf("backup changed the newer runtime intent: generation = %d, spec = %#v", live.Generation, live.Spec)
+			}
+		})
+	}
+}
+
+func TestGameBackupSupersededSourcePreservesReplacementLease(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	var replacement *coordinationv1.Lease
+	reconciler, kubeClient, request := newBackupTestReconcilerWithInterceptor(t,
+		arcadev1alpha1.DesiredStateRunning, arcadev1alpha1.RestartLeaveStopped, interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.CreateOption) error {
+				if lease, ok := object.(*coordinationv1.Lease); ok {
+					lease.UID = "original-operation-lease"
+				}
+				return c.Create(ctx, object, opts...)
+			},
+			Delete: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.DeleteOption) error {
+				lease, ok := object.(*coordinationv1.Lease)
+				if !ok {
+					return c.Delete(ctx, object, opts...)
+				}
+				if replacement != nil {
+					t.Fatal("backup tried to delete the replacement Lease")
+				}
+				options := (&client.DeleteOptions{}).ApplyOptions(opts)
+				if p := options.Preconditions; p == nil || p.UID == nil || *p.UID != lease.UID ||
+					p.ResourceVersion == nil || *p.ResourceVersion != lease.ResourceVersion {
+					t.Fatalf("Lease deletion must guard the inspected UID and resource version: %#v", options.Preconditions)
+				}
+				// An API-side replacement occurs between the controller's read and delete.
+				replacement = lease.DeepCopy()
+				replacement.UID = "replacement-operation-lease"
+				replacement.ResourceVersion = ""
+				replacement.Spec.HolderIdentity = stringPointer("other-operation")
+				replacement.Labels[platformkube.LabelBackupUID] = "other-operation"
+				if err := c.Delete(ctx, lease); err != nil {
+					t.Fatalf("remove original Lease in race: %v", err)
+				}
+				if err := c.Create(ctx, replacement); err != nil {
+					t.Fatalf("create replacement Lease in race: %v", err)
+				}
+				return apierrors.NewConflict(schema.GroupResource{Group: coordinationv1.GroupName, Resource: "leases"}, lease.Name, errors.New("Lease UID changed"))
+			},
+		})
+	_, server, lease := pauseRunningBackupBeforeStop(t, reconciler, kubeClient, request)
+	advanceBackupSourceCompute(t, kubeClient, server)
+	reconcileUntilPhase(t, reconciler, kubeClient, request, arcadev1alpha1.DataPhaseFailed)
+	if _, err := reconciler.Reconcile(ctx, request); err == nil || replacement == nil {
+		t.Fatalf("cleanup should surface the Lease replacement conflict, got %v", err)
+	}
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("retry cleanup after the Lease changed owners: %v", err)
+	}
+	assertBackupPhase(t, kubeClient, request.NamespacedName, arcadev1alpha1.DataPhaseFailed)
+	live := &coordinationv1.Lease{}
+	assertObjectExists(t, kubeClient, client.ObjectKeyFromObject(lease), live)
+	if live.UID != replacement.UID || live.ResourceVersion != replacement.ResourceVersion ||
+		!apiequality.Semantic.DeepEqual(live.Spec, replacement.Spec) {
+		t.Fatalf("cleanup changed the replacement Lease: %#v", live)
+	}
+}
+
+func advanceBackupSourceCompute(t *testing.T, kubeClient client.Client, server *arcadev1alpha1.GameServer) {
+	t.Helper()
+	// The fake client does not advance generation on spec updates.
+	server.Generation++
+	server.Spec.Compute.CPURequest = resource.MustParse("750m")
+	if err := kubeClient.Update(context.Background(), server); err != nil {
+		t.Fatalf("update running source compute request: %v", err)
 	}
 }
 
