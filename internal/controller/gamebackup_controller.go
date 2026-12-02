@@ -1242,7 +1242,13 @@ func (r *GameBackupReconciler) sourceSupersededBeforeStop(ctx context.Context, b
 	}
 	server := &arcadev1alpha1.GameServer{}
 	key := types.NamespacedName{Namespace: backup.Namespace, Name: backup.Spec.Source.Name}
-	if err := r.directReader().Get(ctx, key, server); err != nil || !supersededBeforeStop(backup, server) {
+	if err := r.directReader().Get(ctx, key, server); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, errors.New("could not read the exact source GameServer before the cold stop. Check Kubernetes API availability and permissions")
+	}
+	if !supersededBeforeStop(backup, server) {
 		return false, nil
 	}
 	if backup.Status.Source != nil {
