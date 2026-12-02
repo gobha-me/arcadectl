@@ -39,6 +39,8 @@ var protectionEvents = struct {
 	watches map[int]weak.Pointer[inodeWatch]
 }{fd: -1}
 
+// Start watching before taking the opening stat so the watch covers the whole
+// metadata and content observation, even if ctime does not advance.
 func observeProtection(fd int) (protectionGeneration, error) {
 	protectionEvents.Lock()
 	defer protectionEvents.Unlock()

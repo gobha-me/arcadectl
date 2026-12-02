@@ -51,13 +51,13 @@ func (s *Store) matchOriginalBounded(name string, max, limit int64, expected []b
 	}
 	file := os.NewFile(uintptr(fd), "private-file")
 	defer file.Close()
-	var before, after unix.Stat_t
-	if unix.Fstat(fd, &before) != nil || !privateStat(&before) || before.Size < 0 || before.Size > max {
-		return ErrUnsafe
-	}
 	protection, err := observeProtection(fd)
 	if err != nil {
 		return err
+	}
+	var before, after unix.Stat_t
+	if unix.Fstat(fd, &before) != nil || !privateStat(&before) || before.Size < 0 || before.Size > max {
+		return ErrUnsafe
 	}
 	digest, equal, err := matchObservedSizeBounded(file, before.Size, max, limit, expected, s.confirmScratch)
 	if err != nil || unix.Fstat(fd, &after) != nil {

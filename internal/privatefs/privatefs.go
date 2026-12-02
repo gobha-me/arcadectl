@@ -206,6 +206,10 @@ func openReadAtBounded(dir int, name string, max int64, p Protection, limit int6
 			_ = f.Close()
 		}
 	}()
+	protection, err := observeProtection(fd)
+	if err != nil {
+		return nil, nil, FileIdentity{}, err
+	}
 	var before, after unix.Stat_t
 	if unix.Fstat(fd, &before) != nil {
 		return nil, nil, FileIdentity{}, ErrUnsafe
@@ -216,10 +220,6 @@ func openReadAtBounded(dir int, name string, max int64, p Protection, limit int6
 	}
 	if !safe || before.Size < 0 || before.Size > max {
 		return nil, nil, FileIdentity{}, ErrUnsafe
-	}
-	protection, err := observeProtection(fd)
-	if err != nil {
-		return nil, nil, FileIdentity{}, err
 	}
 	b, e := readObservedSize(f, before.Size, max)
 	if e != nil || int64(len(b)) > max || unix.Fstat(fd, &after) != nil {

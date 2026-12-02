@@ -167,13 +167,13 @@ func readComparingIdentityAtBounded(dir int, name string, limit int64, scratch [
 	}
 	file := os.NewFile(uintptr(fd), "private-file")
 	defer file.Close()
-	var before, after unix.Stat_t
-	if unix.Fstat(fd, &before) != nil || !privateStat(&before) || before.Size < 0 || before.Size > limit {
-		return FileIdentity{}, false, ErrUnsafe
-	}
 	protection, err := observeProtection(fd)
 	if err != nil {
 		return FileIdentity{}, false, err
+	}
+	var before, after unix.Stat_t
+	if unix.Fstat(fd, &before) != nil || !privateStat(&before) || before.Size < 0 || before.Size > limit {
+		return FileIdentity{}, false, ErrUnsafe
 	}
 
 	digest, equal, err := compareConfirmationBounded(file, limit, scratch, operand)
