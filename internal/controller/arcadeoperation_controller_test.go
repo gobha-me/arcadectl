@@ -14,6 +14,7 @@ import (
 	arcade "github.com/gobha-me/arcadectl/api/v1alpha1"
 	"github.com/gobha-me/arcadectl/internal/operations"
 	platformkube "github.com/gobha-me/arcadectl/internal/platform/kube"
+	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -713,6 +714,50 @@ func TestArcadeOperationBackupFreezesOnlySecretMetadataOnce(t *testing.T) {
 	}
 	if reader.reads != 1 || child.Spec.RepositorySecretRef.UID != "secret-uid" || child.Spec.RepositorySecretRef.ResourceVersion != "42" || !sameDataSelection(child.Spec.SourceData, o.Status.Plan.Data) {
 		t.Fatal("native backup followed replacement Secret or data")
+	}
+}
+
+func TestArcadeOperationReportsBackupSourceChangedBeforeColdStop(t *testing.T) {
+	ctx := context.Background()
+	receiptController, receipt, server := newOperationTest(t, arcade.OperationWorldBackup)
+	if err := batchv1.AddToScheme(receiptController.Scheme); err != nil {
+		t.Fatalf("register backup worker objects: %v", err)
+	}
+	receipt.Spec.Request.Backup = &arcade.OperationBackupInput{
+		RepositorySecretName: "repository", RestartPolicy: arcade.RestartLeaveStopped,
+	}
+	if err := receiptController.Update(ctx, receipt); err != nil {
+		t.Fatalf("submit backup receipt: %v", err)
+	}
+	receiptController.APIReader = &operationMetadataOnlyReader{
+		Reader: receiptController.APIReader,
+		secret: metav1.ObjectMeta{Name: "repository", Namespace: receipt.Namespace, UID: "secret-uid", ResourceVersion: "42"},
+	}
+	receipt = operationTestPlanned(t, receiptController, receipt)
+	receipt = operationTestStep(t, receiptController, receipt) // Create the native child.
+	receipt = operationTestStep(t, receiptController, receipt) // Record its exact identity.
+	child := receipt.Status.Child
+	if child == nil || child.Kind != "GameBackup" || child.UID == "" {
+		t.Fatalf("receipt did not record its exact native backup: %#v", receipt.Status)
+	}
+
+	backupController := &GameBackupReconciler{
+		Client: receiptController.Client, APIReader: receiptController.Client, Scheme: receiptController.Scheme,
+		Catalog: receiptController.Catalog, WorkerImage: testWorkerImage, Now: receiptController.Now,
+	}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: receipt.Namespace, Name: child.Name}}
+	backup, live, _ := pauseRunningBackupBeforeStop(t, backupController, receiptController.Client, request)
+	if string(backup.UID) != child.UID || live.UID != server.UID {
+		t.Fatalf("native backup refers to an unexpected child or source: backup UID = %s, source UID = %s", backup.UID, live.UID)
+	}
+	advanceBackupSourceCompute(t, receiptController.Client, live)
+	reconcileUntilPhase(t, backupController, receiptController.Client, request, arcade.DataPhaseFailed)
+
+	receipt = operationTestStep(t, receiptController, receipt)
+	failure := receipt.Status.Failure
+	if receipt.Status.Phase != arcade.OperationPhaseFailed || receipt.Status.ObservedGeneration != receipt.Generation ||
+		receipt.Status.CompletedAt == nil || failure == nil || failure.Code != "target_changed" || failure.Retryable {
+		t.Fatalf("receipt did not settle with a terminal target_changed failure: %#v", receipt.Status)
 	}
 }
 

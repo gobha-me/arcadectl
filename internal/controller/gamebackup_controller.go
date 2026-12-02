@@ -115,6 +115,20 @@ func (r *GameBackupReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 		if backup.Status.Fence != nil {
 			return r.abortActive(ctx, backup, issue.reason, issue.message)
 		}
+		superseded, err := r.sourceSupersededBeforeStop(ctx, backup)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if superseded {
+			// The operation never changed runtime, so it ends at the newer
+			// administrator generation and releases the retained world rather
+			// than blocking that intent behind its Lease indefinitely.
+			if pending, err := r.deleteWorkerAndWait(ctx, backup); err != nil || pending {
+				return ctrl.Result{RequeueAfter: backupRequeue}, err
+			}
+			return r.finishFailure(ctx, backup, nil, arcadev1alpha1.ReasonIdentityMismatch,
+				"the source GameServer changed before the cold stop; no data was read and the newer runtime intent was left in place; create a new operation from current state")
+		}
 		return r.reportBlocked(ctx, backup, issue.reason, issue.message)
 	}
 	if err := r.acquireLease(ctx, backup, plan.DataIdentity, server.Name); err != nil {
@@ -1194,6 +1208,11 @@ func (r *GameBackupReconciler) settlePreFenceRuntime(ctx context.Context, backup
 	if server.Generation == backup.Spec.Source.Generation && server.Spec.DesiredState == arcadev1alpha1.DesiredStateRunning {
 		return false, nil
 	}
+	if supersededBeforeStop(backup, server) {
+		// The operation's stop never applied; the newer runtime intent is not
+		// owned by this backup and must not be overridden.
+		return false, nil
+	}
 	stoppedGeneration := backup.Spec.Source.Generation + 1
 	if server.Generation != stoppedGeneration && server.Generation != stoppedGeneration+1 {
 		return false, errors.New("source GameServer generation changed during backup finalization")
@@ -1205,6 +1224,49 @@ func (r *GameBackupReconciler) settlePreFenceRuntime(ctx context.Context, backup
 	}}
 	_, pending, err := r.settleRuntime(ctx, synthetic)
 	return pending, err
+}
+
+// supersededBeforeStop identifies the exact Running source at the next
+// generation. A cold-stop write would have set Stopped at that generation.
+func supersededBeforeStop(backup *arcadev1alpha1.GameBackup, server *arcadev1alpha1.GameServer) bool {
+	return backup.Status.Fence == nil &&
+		backup.Spec.Source.DesiredState == arcadev1alpha1.DesiredStateRunning &&
+		string(server.UID) == backup.Spec.Source.UID &&
+		server.Generation == backup.Spec.Source.Generation+1 &&
+		server.Spec.DesiredState == arcadev1alpha1.DesiredStateRunning
+}
+
+func (r *GameBackupReconciler) sourceSupersededBeforeStop(ctx context.Context, backup *arcadev1alpha1.GameBackup) (bool, error) {
+	if backup.Spec.Source.DesiredState != arcadev1alpha1.DesiredStateRunning {
+		return false, nil
+	}
+	server := &arcadev1alpha1.GameServer{}
+	key := types.NamespacedName{Namespace: backup.Namespace, Name: backup.Spec.Source.Name}
+	if err := r.directReader().Get(ctx, key, server); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, errors.New("could not read the exact source GameServer before the cold stop. Check Kubernetes API availability and permissions")
+	}
+	if !supersededBeforeStop(backup, server) {
+		return false, nil
+	}
+	if backup.Status.Source != nil {
+		return true, nil
+	}
+	// Lease creation precedes the source status write. An owned Lease proves
+	// this backup reached that step even if the status write never persisted.
+	leases := &coordinationv1.LeaseList{}
+	if err := r.directReader().List(ctx, leases, client.InNamespace(backup.Namespace), client.MatchingLabels{platformkube.LabelBackupUID: string(backup.UID)}); err != nil {
+		return false, errors.New("list retained-data operation leases failed; inspect Kubernetes API availability")
+	}
+	operation := arcadev1alpha1.ExactLocalReference{Name: backup.Name, UID: string(backup.UID)}
+	for i := range leases.Items {
+		if platformkube.BackupOperationLeaseMatches(&leases.Items[i], operation, backup.Spec.Source.Name) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (r *GameBackupReconciler) deleteWorkerAndWait(ctx context.Context, backup *arcadev1alpha1.GameBackup) (bool, error) {
@@ -1264,7 +1326,7 @@ func (r *GameBackupReconciler) releaseLeases(ctx context.Context, backup *arcade
 		if !platformkube.BackupOperationLeaseMatches(lease, operation, backup.Spec.Source.Name) {
 			return errors.New("refuse to release a foreign retained-data operation lease")
 		}
-		if err := r.Delete(ctx, lease); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Delete(ctx, lease, client.Preconditions{UID: &lease.UID, ResourceVersion: &lease.ResourceVersion}); err != nil && !apierrors.IsNotFound(err) {
 			return errors.New("release retained-data operation lease failed; inspect Kubernetes API availability")
 		}
 	}

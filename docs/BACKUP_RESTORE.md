@@ -289,6 +289,11 @@ stopped and no partial artifact or candidate can be treated as usable.
 If cancellation arrives after the operation requests a stop but before the
 cold fence is recorded, it still settles the exact requested restart policy
 and waits for the runtime generation to be observed before releasing its Lease.
+If an administrator instead updates a running source after the Lease is taken
+but before the operation's stop applies (generation N+1 still `Running`), the
+backup never touched runtime: failure, cancellation, and deletion all end at
+that newer generation, start no worker, and release the Lease so the newer
+runtime intent reconciles.
 Cancellation during uncertain activation rolls back or remains stopped; it
 does not guess which data is active.
 
