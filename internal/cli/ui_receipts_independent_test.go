@@ -73,6 +73,8 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	emptyCompletedAt := strings.TrimSuffix(receiptJSON, "}") + `,"completedAt":""}`
 	// A last-value-wins decoder would classify this ambiguous receipt as current success.
 	ambiguousSuccess := strings.Replace(encode(currentSuccess), `"observedGeneration":1`, `"observedGeneration":0,"observedGeneration":1`, 1)
+	escapedObservation := strings.Replace(encode(currentSuccess), `"observedGeneration":1`, `"observedGeneration":0,"\u006fbservedGeneration":1`, 1)
+	aliasedObservation := strings.Replace(encode(currentSuccess), `"observedGeneration":1`, `"observedGeneration":0,"ObservedGeneration":1`, 1)
 	newlyAdmitted := receipt
 	newlyAdmitted.Phase, newlyAdmitted.ObservedGeneration, newlyAdmitted.Failure = "Accepted", 0, nil
 	// The API requires an integer here. Only an explicit zero describes a receipt awaiting observation.
@@ -82,6 +84,10 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	missingRetryability := strings.Replace(receiptJSON, `"retryable":true,`, "", 1)
 	nullRetryability := strings.Replace(receiptJSON, `"retryable":true`, `"retryable":null`, 1)
 	conflictingRetryability := strings.Replace(receiptJSON, `"retryable":true`, `"retryable":true,"retryable":false`, 1)
+	// SuggestedAction is a required string on the wire, even though the UI uses locally chosen guidance.
+	wireGuidance := fmt.Sprintf(`,"suggestedAction":%q`, receipt.Failure.SuggestedAction)
+	missingGuidance := strings.Replace(receiptJSON, wireGuidance, "", 1)
+	nullGuidance := strings.Replace(receiptJSON, wireGuidance, `,"suggestedAction":null`, 1)
 	malformedCompletion := receipt
 	malformedCompletion.Phase = "Succeeded"
 	malformedCompletion.CompletedAt = "2026-11-23T12:00:01,5Z"
@@ -186,6 +192,17 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			wantStatus: http.StatusBadGateway, wantCode: "unavailable",
 		},
 		{
+			name: "receipt HTTP 404 carries JSON in a plain-text response", path: missingPath,
+			wireStatus: http.StatusNotFound, wireBody: notFoundBody(missingID), wireMedia: "text/plain",
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt HTTP 404 contains two error documents", path: missingPath,
+			wireStatus: http.StatusNotFound,
+			wireBody:   notFoundBody(missingID) + "\n" + notFoundBody(otherReceipt.OperationID),
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
 			name: "malformed successful response", path: "/operations/ao-" + strings.Repeat("7", 52),
 			wireStatus: http.StatusOK, wireBody: `{"raw":"` + privatePath + `"`,
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
@@ -252,6 +269,17 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
+			name: "successful receipt with an escaped duplicate observation key", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: escapedObservation, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with a case-aliased observation key after a valid row", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + aliasedObservation + "]}",
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
 			name: "accepted receipt without a reported observed generation", path: matchingPath,
 			wireStatus: http.StatusOK, wireBody: missingObservation, wireETag: receiptETag,
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
@@ -287,6 +315,17 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 		{
 			name: "receipt with conflicting retryability", path: matchingPath,
 			wireStatus: http.StatusOK, wireBody: conflictingRetryability, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt failure missing required guidance", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: missingGuidance, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with null failure guidance after a valid row", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + nullGuidance + "]}",
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
