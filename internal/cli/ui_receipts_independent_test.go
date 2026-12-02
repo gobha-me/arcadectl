@@ -85,6 +85,8 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	malformedCompletion := receipt
 	malformedCompletion.Phase = "Succeeded"
 	malformedCompletion.CompletedAt = "2026-11-23T12:00:01,5Z"
+	malformedStart := receipt
+	malformedStart.StartedAt = "2026-11-23T12:00:00+00:60"
 	const unknownAction = "server.pause"
 	const unknownFailureCode = "fixture_unknown_failure"
 	badAction := receipt
@@ -121,7 +123,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	badPollReceipt.PollURL = "/v1/operations/" + otherReceipt.OperationID
 	canaries := []string{
 		privatePath, privateHeader, privateUID, privateListUIDPrefix, privateSettings, otherReceipt.UID, receipt.PollURL, badPollReceipt.PollURL,
-		unknownAction, unknownFailureCode, malformedCompletion.CompletedAt,
+		unknownAction, unknownFailureCode, malformedCompletion.CompletedAt, malformedStart.StartedAt,
 	}
 	cases := []struct {
 		name          string
@@ -324,6 +326,12 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			name: "list with an explicitly empty completion timestamp after a valid row", path: "/operations",
 			wireStatus: http.StatusOK,
 			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + emptyCompletedAt + "]}",
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with an invalid start-time offset after a valid row", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   encode(adminv1.OperationList{Version: "v1", Items: []adminv1.Operation{listItems[1], malformedStart}}),
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{

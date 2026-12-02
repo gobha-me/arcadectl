@@ -4,11 +4,43 @@
 package webui
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
 	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
 )
+
+func TestOperationListSortsMalformedStartTimesWithUndatedReceipts(t *testing.T) {
+	undated := adminv1.Operation{OperationID: receiptIDForTest("a")}
+	comma := adminv1.Operation{OperationID: receiptIDForTest("b"), StartedAt: "2026-11-23T13:00:00,5Z"}
+	singleDigitHour := adminv1.Operation{OperationID: receiptIDForTest("c"), StartedAt: "2026-11-24T7:00:00Z"}
+	invalidOffset := adminv1.Operation{OperationID: receiptIDForTest("d"), StartedAt: "2026-11-24T12:00:00+00:60"}
+	older := adminv1.Operation{OperationID: receiptIDForTest("e"), StartedAt: "2026-11-23T12:00:00Z"}
+	newer := adminv1.Operation{OperationID: receiptIDForTest("f"), StartedAt: "2026-11-23T07:00:00.000000001-05:00"}
+	_, doc := renderOperationsPage(t, adminv1.OperationList{Items: []adminv1.Operation{
+		invalidOffset, singleDigitHour, older, undated, newer, comma,
+	}})
+
+	var got [][2]string
+	for _, row := range operationCells(t, doc) {
+		if len(row) != 6 {
+			t.Fatalf("operation row has %d cells, want 6", len(row))
+		}
+		got = append(got, [2]string{row[0], row[3]})
+	}
+	want := [][2]string{
+		{newer.OperationID, newer.StartedAt},
+		{older.OperationID, older.StartedAt},
+		{undated.OperationID, "Not recorded"},
+		{comma.OperationID, comma.StartedAt},
+		{singleDigitHour.OperationID, singleDigitHour.StartedAt},
+		{invalidOffset.OperationID, invalidOffset.StartedAt},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("operation IDs and displayed start times in row order:\n got %q\nwant %q", got, want)
+	}
+}
 
 func TestOperationListMarksStaleReportedSuccess(t *testing.T) {
 	staleID := receiptIDForTest("2")
