@@ -15,42 +15,26 @@ import (
 )
 
 func TestRestoredProtectionWithinSameCTimeTickInvalidatesIdentity(t *testing.T) {
-	for _, method := range []struct {
-		name    string
-		confirm func(*Store, string, FileIdentity, []byte) error
-	}{
-		{"ordinary", func(s *Store, name string, id FileIdentity, _ []byte) error {
-			return s.ConfirmDurable(name, id)
-		}},
-		{"evidence", func(s *Store, name string, id FileIdentity, _ []byte) error {
-			return s.ConfirmEvidenceDurable(name, id)
-		}},
-		{"ordinary-comparing", (*Store).ConfirmDurableComparing},
-		{"evidence-comparing", (*Store).ConfirmEvidenceDurableComparing},
-	} {
-		for _, phase := range []string{"before-confirm", "after-file-sync", "after-directory-sync"} {
+	for _, method := range protectionConfirmationMethods {
+		for _, phase := range []string{"before-confirm", "at-file-sync", "after-file-sync", "after-directory-sync"} {
 			t.Run(method.name+"/"+phase, func(t *testing.T) {
-				testSameTickRestoration(t, method.confirm, phase)
+				testSameTickRestoration(t, method.confirm, phase, restoreModeAndCheckCTime)
 			})
 		}
 	}
 }
 
-func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIdentity, []byte) error, phase string) {
-	t.Helper()
-	dir := privateTemp(t)
-	// Start at the private directory descriptor so the fixture can use the
-	// runner's filesystem even when its workspace ancestors are shared.
-	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		t.Fatal(err)
+func TestRestoredLinkCountWithinSameCTimeTickInvalidatesIdentity(t *testing.T) {
+	for _, method := range protectionConfirmationMethods {
+		t.Run(method.name, func(t *testing.T) {
+			testSameTickRestoration(t, method.confirm, "before-confirm", restoreLinkCountAndCheckCTime)
+		})
 	}
-	store := &Store{fd: fd, syncFile: (*os.File).Sync, syncDir: unix.Fsync}
-	t.Cleanup(func() {
-		if err := store.Close(); err != nil {
-			t.Error(err)
-		}
-	})
+}
+
+func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIdentity, []byte) error, phase string, changeProtection func(*testing.T, string, unix.Timespec) bool) {
+	t.Helper()
+	store, dir := openProtectionFixture(t)
 
 	body := []byte("unchanged private evidence")
 	const attempts = 16
@@ -69,8 +53,10 @@ func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIden
 		}
 
 		var sameTick, injected bool
+		var syncAttempts int
+		syncFile, syncDir := store.syncFile, store.syncDir
 		restore := func() {
-			sameTick = restoreModeAndCheckCTime(t, path, opening.changeTime)
+			sameTick = changeProtection(t, path, opening.changeTime)
 			injected = true
 		}
 		switch phase {
@@ -79,9 +65,22 @@ func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIden
 			if !sameTick {
 				continue
 			}
+			store.syncFile = func(file *os.File) error {
+				syncAttempts++
+				return syncFile(file)
+			}
+			store.syncDir = func(fd int) error {
+				syncAttempts++
+				return syncDir(fd)
+			}
+		case "at-file-sync":
+			store.syncFile = func(file *os.File) error {
+				restore()
+				return syncFile(file)
+			}
 		case "after-file-sync":
 			store.syncFile = func(file *os.File) error {
-				if err := file.Sync(); err != nil {
+				if err := syncFile(file); err != nil {
 					return err
 				}
 				restore()
@@ -89,7 +88,7 @@ func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIden
 			}
 		case "after-directory-sync":
 			store.syncDir = func(fd int) error {
-				if err := unix.Fsync(fd); err != nil {
+				if err := syncDir(fd); err != nil {
 					return err
 				}
 				restore()
@@ -97,9 +96,9 @@ func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIden
 			}
 		}
 		err = confirm(store, name, opening, body)
-		store.syncFile, store.syncDir = (*os.File).Sync, unix.Fsync
+		store.syncFile, store.syncDir = syncFile, syncDir
 		if !injected {
-			t.Fatalf("confirmation returned %v before the fixture could restore the mode at %s", err, phase)
+			t.Fatalf("confirmation returned %v before the fixture could restore protection at %s", err, phase)
 		}
 		if !sameTick {
 			continue
@@ -107,6 +106,9 @@ func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIden
 		t.Log("opening, exposed and restored ctime are equal")
 		if !errors.Is(err, ErrChanged) {
 			t.Errorf("bug #174: confirmation with the pre-change identity = %v, want %v", err, ErrChanged)
+		}
+		if syncAttempts != 0 {
+			t.Errorf("confirmation attempted %d syncs with an already stale identity", syncAttempts)
 		}
 
 		observed, fresh, err := store.Read(name, int64(len(body)))
@@ -126,28 +128,35 @@ func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIden
 
 func restoreModeAndCheckCTime(t *testing.T, path string, opening unix.Timespec) bool {
 	t.Helper()
+	before, _, sameTick := restoreFixtureProtection(t, path)
+	return opening == before.Ctim && sameTick
+}
+
+func restoreLinkCountAndCheckCTime(t *testing.T, path string, opening unix.Timespec) bool {
+	t.Helper()
 	var before, exposed, restored unix.Stat_t
+	link := path + "-link"
 	if err := unix.Stat(path, &before); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(path, 0o644); err != nil {
+	if err := os.Link(path, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Stat(path, &exposed); err != nil {
+	if err := unix.Stat(link, &exposed); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
+	if err := os.Remove(link); err != nil {
 		t.Fatal(err)
 	}
 	if err := unix.Stat(path, &restored); err != nil {
 		t.Fatal(err)
 	}
-	if before.Mode&0o777 != 0o600 || exposed.Mode&0o777 != 0o644 || restored.Mode&0o777 != 0o600 {
-		t.Fatal("fixture did not change the mode from 0600 to 0644 and back to 0600")
+	if before.Nlink != 1 || exposed.Nlink != 2 || restored.Nlink != 1 {
+		t.Fatalf("fixture link counts = %d, %d, %d, want 1, 2, 1", before.Nlink, exposed.Nlink, restored.Nlink)
 	}
 	for _, stat := range []unix.Stat_t{exposed, restored} {
-		if stat.Dev != before.Dev || stat.Ino != before.Ino || stat.Size != before.Size || stat.Nlink != 1 {
-			t.Fatal("fixture changed device, inode, size or link count")
+		if stat.Dev != before.Dev || stat.Ino != before.Ino || stat.Size != before.Size || stat.Mode != before.Mode {
+			t.Fatal("fixture changed device, inode, size or mode")
 		}
 	}
 	return opening == before.Ctim && opening == exposed.Ctim && opening == restored.Ctim
