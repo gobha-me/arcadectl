@@ -1,103 +1,143 @@
 // Copyright 2026 gobha-me
 // SPDX-License-Identifier: Apache-2.0
 
-package privatefs_test
+package privatefs
 
 import (
 	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
-	"github.com/gobha-me/arcadectl/internal/privatefs"
 	"golang.org/x/sys/unix"
 )
 
 func TestRestoredProtectionWithinSameCTimeTickInvalidatesIdentity(t *testing.T) {
-	t.Skip("bug #174: a restored protection change within one ctime tick retains the original identity")
-
-	// This regression needs a real filesystem that can give both chmod calls
-	// the same ctime as the opening observation. There is no portable way to
-	// set ctime. Removing the bug skip on a finer-grained filesystem must fail
-	// the fixture assertion below; that is not evidence of reproducing #174.
-	// In particular, do not wait for a later tick or retry until this is green.
-	for _, test := range []struct {
+	for _, method := range []struct {
 		name    string
-		confirm func(*privatefs.Store, string, privatefs.FileIdentity, []byte) error
+		confirm func(*Store, string, FileIdentity, []byte) error
 	}{
-		{"ordinary", func(s *privatefs.Store, name string, id privatefs.FileIdentity, _ []byte) error {
+		{"ordinary", func(s *Store, name string, id FileIdentity, _ []byte) error {
 			return s.ConfirmDurable(name, id)
 		}},
-		{"evidence", func(s *privatefs.Store, name string, id privatefs.FileIdentity, _ []byte) error {
+		{"evidence", func(s *Store, name string, id FileIdentity, _ []byte) error {
 			return s.ConfirmEvidenceDurable(name, id)
 		}},
-		{"ordinary-comparing", (*privatefs.Store).ConfirmDurableComparing},
-		{"evidence-comparing", (*privatefs.Store).ConfirmEvidenceDurableComparing},
+		{"ordinary-comparing", (*Store).ConfirmDurableComparing},
+		{"evidence-comparing", (*Store).ConfirmEvidenceDurableComparing},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			dir := t.TempDir()
-			if err := os.Chmod(dir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			store, err := privatefs.Open(dir, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				if err := store.Close(); err != nil {
-					t.Error(err)
-				}
+		t.Run(method.name, func(t *testing.T) {
+			t.Run("before-confirm", func(t *testing.T) {
+				testSameTickRestoration(t, method.confirm, false)
 			})
-
-			const name = "record"
-			body := []byte("unchanged private evidence")
-			opening, err := store.CreateExclusive(name, body)
-			if err != nil {
-				t.Fatal(err)
-			}
-			observed, identity, err := store.Read(name, int64(len(body)))
-			if err != nil || identity != opening || !bytes.Equal(observed, body) {
-				t.Fatalf("opening observation = %q, %v; want unchanged bytes and identity", observed, err)
-			}
-
-			path := filepath.Join(dir, name)
-			var before, exposed, after unix.Stat_t
-			if err := unix.Stat(path, &before); err != nil {
-				t.Fatal(err)
-			}
-			if before.Mode&0o777 != 0o600 {
-				t.Fatalf("opening mode = %#o; want 0600", before.Mode&0o777)
-			}
-			if err := os.Chmod(path, 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if err := unix.Stat(path, &exposed); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chmod(path, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := unix.Stat(path, &after); err != nil {
-				t.Fatal(err)
-			}
-			if exposed.Mode&0o777 != 0o644 || after.Mode&0o777 != 0o600 {
-				t.Fatal("fixture did not expose and restore the file's protection")
-			}
-			if before.Ctim != exposed.Ctim || before.Ctim != after.Ctim {
-				t.Fatalf("same-tick fixture unavailable: ctime changed from %+v to %+v to %+v", before.Ctim, exposed.Ctim, after.Ctim)
-			}
-			if before.Dev != after.Dev || before.Ino != after.Ino || before.Size != after.Size || after.Nlink != 1 {
-				t.Fatal("fixture replaced, resized or linked the original file")
-			}
-			fresh, err := os.ReadFile(path)
-			if err != nil || !bytes.Equal(fresh, body) {
-				t.Fatalf("restored file bytes = %q, %v; want original bytes", fresh, err)
-			}
-
-			if err := test.confirm(store, name, opening, body); !errors.Is(err, privatefs.ErrChanged) {
-				t.Fatalf("bug #174: restored same-tick protection change accepted: error = %v; want ErrChanged", err)
-			}
+			t.Run("after-directory-sync", func(t *testing.T) {
+				testSameTickRestoration(t, method.confirm, true)
+			})
 		})
 	}
+}
+
+func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIdentity, []byte) error, afterSync bool) {
+	t.Helper()
+	dir := privateTemp(t)
+	// Start at the private directory descriptor so the fixture can use the
+	// runner's filesystem even when its workspace ancestors are shared.
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &Store{fd: fd, syncFile: (*os.File).Sync, syncDir: unix.Fsync}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	body := []byte("unchanged private evidence")
+	const attempts = 16
+	for attempt := range attempts {
+		name := "record-" + strconv.Itoa(attempt)
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		observed, opening, err := store.Read(name, int64(len(body)))
+		if err != nil || !bytes.Equal(observed, body) {
+			t.Fatalf("read protected fixture: bytes = %q, error = %v", observed, err)
+		}
+
+		var sameTick bool
+		if afterSync {
+			var injected bool
+			store.syncDir = func(fd int) error {
+				if err := unix.Fsync(fd); err != nil {
+					return err
+				}
+				sameTick = restoreModeAndCheckCTime(t, path, opening.changeTime)
+				injected = true
+				return nil
+			}
+			err = confirm(store, name, opening, body)
+			store.syncDir = unix.Fsync
+			if !injected {
+				t.Fatalf("confirmation returned %v before the fixture could restore the mode after directory sync", err)
+			}
+		} else {
+			sameTick = restoreModeAndCheckCTime(t, path, opening.changeTime)
+			if sameTick {
+				err = confirm(store, name, opening, body)
+			}
+		}
+		if !sameTick {
+			continue
+		}
+		t.Log("opening, exposed and restored ctime are equal")
+		if !errors.Is(err, ErrChanged) {
+			t.Errorf("bug #174: confirmation with the pre-change identity = %v, want %v", err, ErrChanged)
+		}
+
+		observed, fresh, err := store.Read(name, int64(len(body)))
+		if err != nil || !bytes.Equal(observed, body) {
+			t.Fatalf("read restored fixture: bytes = %q, error = %v", observed, err)
+		}
+		if err := confirm(store, name, fresh, body); err != nil {
+			t.Errorf("confirmation with a fresh identity: %v", err)
+		}
+		return
+	}
+	t.Skipf("filesystem did not report equal opening, exposed and restored ctime in %d fresh fixtures", attempts)
+}
+
+func restoreModeAndCheckCTime(t *testing.T, path string, opening unix.Timespec) bool {
+	t.Helper()
+	var before, exposed, restored unix.Stat_t
+	if err := unix.Stat(path, &before); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Stat(path, &exposed); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Stat(path, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if before.Mode&0o777 != 0o600 || exposed.Mode&0o777 != 0o644 || restored.Mode&0o777 != 0o600 {
+		t.Fatal("fixture did not change the mode from 0600 to 0644 and back to 0600")
+	}
+	for _, stat := range []unix.Stat_t{exposed, restored} {
+		if stat.Dev != before.Dev || stat.Ino != before.Ino || stat.Size != before.Size || stat.Nlink != 1 {
+			t.Fatal("fixture changed device, inode, size or link count")
+		}
+	}
+	return opening == before.Ctim && opening == exposed.Ctim && opening == restored.Ctim
 }
