@@ -75,6 +75,7 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	ambiguousSuccess := strings.Replace(encode(currentSuccess), `"observedGeneration":1`, `"observedGeneration":0,"observedGeneration":1`, 1)
 	escapedObservation := strings.Replace(encode(currentSuccess), `"observedGeneration":1`, `"observedGeneration":0,"\u006fbservedGeneration":1`, 1)
 	aliasedObservation := strings.Replace(encode(currentSuccess), `"observedGeneration":1`, `"observedGeneration":0,"ObservedGeneration":1`, 1)
+	overflowObservation := strings.Replace(encode(currentSuccess), `"observedGeneration":1`, `"observedGeneration":9223372036854775808`, 1)
 	newlyAdmitted := receipt
 	newlyAdmitted.Phase, newlyAdmitted.ObservedGeneration, newlyAdmitted.Failure = "Accepted", 0, nil
 	// The API requires an integer here. Only an explicit zero describes a receipt awaiting observation.
@@ -88,6 +89,9 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 	wireGuidance := fmt.Sprintf(`,"suggestedAction":%q`, receipt.Failure.SuggestedAction)
 	missingGuidance := strings.Replace(receiptJSON, wireGuidance, "", 1)
 	nullGuidance := strings.Replace(receiptJSON, wireGuidance, `,"suggestedAction":null`, 1)
+	wireMessage := fmt.Sprintf(`,"message":%q`, receipt.Failure.Message)
+	missingMessage := strings.Replace(receiptJSON, wireMessage, "", 1)
+	nullMessage := strings.Replace(receiptJSON, wireMessage, `,"message":null`, 1)
 	malformedCompletion := receipt
 	malformedCompletion.Phase = "Succeeded"
 	malformedCompletion.CompletedAt = "2026-11-23T12:00:01,5Z"
@@ -258,6 +262,11 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
+			name: "successful receipt with observation outside the signed 64 bit range", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: overflowObservation, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
 			name: "successful receipt with conflicting observed generations", path: matchingPath,
 			wireStatus: http.StatusOK, wireBody: ambiguousSuccess, wireETag: receiptETag,
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
@@ -326,6 +335,17 @@ func TestUIReceiptErrorsThroughVerifiedAPI(t *testing.T) {
 			name: "list with null failure guidance after a valid row", path: "/operations",
 			wireStatus: http.StatusOK,
 			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + nullGuidance + "]}",
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "receipt failure missing required message", path: matchingPath,
+			wireStatus: http.StatusOK, wireBody: missingMessage, wireETag: receiptETag,
+			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
+		},
+		{
+			name: "list with null failure message after a valid row", path: "/operations",
+			wireStatus: http.StatusOK,
+			wireBody:   `{"version":"v1","items":[` + encode(listItems[1]) + "," + nullMessage + "]}",
 			wantStatus: http.StatusBadGateway, wantCode: "invalid_response",
 		},
 		{
