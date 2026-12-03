@@ -15,11 +15,13 @@ import (
 
 func TestConfirmRechecksProtectionNotificationsAfterSync(t *testing.T) {
 	faults := []struct {
-		name   string
-		inject func(*testing.T, int)
+		name          string
+		afterFileSync bool
+		inject        func(*testing.T, int)
 	}{
-		{"metadata-notification", applyFixtureMetadataNotification},
-		{"watch-removed", func(t *testing.T, descriptor int) {
+		{"metadata-notification-after-file-sync", true, applyFixtureMetadataNotification},
+		{"metadata-notification", false, applyFixtureMetadataNotification},
+		{"watch-removed", false, func(t *testing.T, descriptor int) {
 			// The kernel queues IN_IGNORED for this watch alone.
 			if _, err := unix.InotifyRmWatch(protectionEvents.fd, uint32(descriptor)); err != nil {
 				t.Fatalf("remove fixture watch: %v", err)
@@ -45,22 +47,35 @@ func TestConfirmRechecksProtectionNotificationsAfterSync(t *testing.T) {
 					t.Fatal("record has no protection observation")
 				}
 
-				syncDir := store.syncDir
+				syncFile, syncDir := store.syncFile, store.syncDir
 				injected := false
-				store.syncDir = func(fd int) error {
-					if err := syncDir(fd); err != nil {
-						return err
-					}
+				inject := func() {
 					protectionEvents.Lock()
 					defer protectionEvents.Unlock()
 					fault.inject(t, opening.protection.watch.descriptor)
 					injected = true
-					return nil
+				}
+				if fault.afterFileSync {
+					store.syncFile = func(file *os.File) error {
+						if err := syncFile(file); err != nil {
+							return err
+						}
+						inject()
+						return nil
+					}
+				} else {
+					store.syncDir = func(fd int) error {
+						if err := syncDir(fd); err != nil {
+							return err
+						}
+						inject()
+						return nil
+					}
 				}
 				err = method.confirm(store, name, opening, body)
-				store.syncDir = syncDir
+				store.syncFile, store.syncDir = syncFile, syncDir
 				if !injected || !errors.Is(err, ErrChanged) {
-					t.Fatalf("confirmation = %v (fault injected: %t), want ErrChanged after directory sync", err, injected)
+					t.Fatalf("confirmation = %v (fault injected: %t), want ErrChanged", err, injected)
 				}
 
 				if err := method.confirm(store, sibling, unaffected, body); err != nil {

@@ -28,18 +28,15 @@ func TestRestoredProtectionWithinSameCTimeTickInvalidatesIdentity(t *testing.T) 
 		{"ordinary-comparing", (*Store).ConfirmDurableComparing},
 		{"evidence-comparing", (*Store).ConfirmEvidenceDurableComparing},
 	} {
-		t.Run(method.name, func(t *testing.T) {
-			t.Run("before-confirm", func(t *testing.T) {
-				testSameTickRestoration(t, method.confirm, false)
+		for _, phase := range []string{"before-confirm", "after-file-sync", "after-directory-sync"} {
+			t.Run(method.name+"/"+phase, func(t *testing.T) {
+				testSameTickRestoration(t, method.confirm, phase)
 			})
-			t.Run("after-directory-sync", func(t *testing.T) {
-				testSameTickRestoration(t, method.confirm, true)
-			})
-		})
+		}
 	}
 }
 
-func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIdentity, []byte) error, afterSync bool) {
+func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIdentity, []byte) error, phase string) {
 	t.Helper()
 	dir := privateTemp(t)
 	// Start at the private directory descriptor so the fixture can use the
@@ -71,27 +68,38 @@ func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIden
 			t.Fatalf("read protected fixture: bytes = %q, error = %v", observed, err)
 		}
 
-		var sameTick bool
-		if afterSync {
-			var injected bool
+		var sameTick, injected bool
+		restore := func() {
+			sameTick = restoreModeAndCheckCTime(t, path, opening.changeTime)
+			injected = true
+		}
+		switch phase {
+		case "before-confirm":
+			restore()
+			if !sameTick {
+				continue
+			}
+		case "after-file-sync":
+			store.syncFile = func(file *os.File) error {
+				if err := file.Sync(); err != nil {
+					return err
+				}
+				restore()
+				return nil
+			}
+		case "after-directory-sync":
 			store.syncDir = func(fd int) error {
 				if err := unix.Fsync(fd); err != nil {
 					return err
 				}
-				sameTick = restoreModeAndCheckCTime(t, path, opening.changeTime)
-				injected = true
+				restore()
 				return nil
 			}
-			err = confirm(store, name, opening, body)
-			store.syncDir = unix.Fsync
-			if !injected {
-				t.Fatalf("confirmation returned %v before the fixture could restore the mode after directory sync", err)
-			}
-		} else {
-			sameTick = restoreModeAndCheckCTime(t, path, opening.changeTime)
-			if sameTick {
-				err = confirm(store, name, opening, body)
-			}
+		}
+		err = confirm(store, name, opening, body)
+		store.syncFile, store.syncDir = (*os.File).Sync, unix.Fsync
+		if !injected {
+			t.Fatalf("confirmation returned %v before the fixture could restore the mode at %s", err, phase)
 		}
 		if !sameTick {
 			continue
@@ -107,6 +115,9 @@ func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIden
 		}
 		if err := confirm(store, name, fresh, body); err != nil {
 			t.Errorf("confirmation with a fresh identity: %v", err)
+		}
+		if err := confirm(store, name, opening, body); !errors.Is(err, ErrChanged) {
+			t.Errorf("confirmation with the pre-change identity after fresh confirmation = %v, want %v", err, ErrChanged)
 		}
 		return
 	}
