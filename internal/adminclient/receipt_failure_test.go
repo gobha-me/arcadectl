@@ -5,12 +5,16 @@ package adminclient
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
 	"github.com/gobha-me/arcadectl/internal/adminauth"
@@ -46,7 +50,10 @@ func TestOperationReadsRequireBoundedFailureMessage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			body := strings.Replace(string(encoded), messageField, tc.message, 1)
 			const listPath = "/v1/operations"
-			config, _, requests := clientFixture(t, func(w http.ResponseWriter, r *http.Request, _ adminauth.ClientCredential) {
+			var requests atomic.Int32
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
 				switch {
 				case r.Method == http.MethodGet && r.RequestURI == receipt.PollURL:
 					w.Header().Set("ETag", receiptETag)
@@ -57,9 +64,15 @@ func TestOperationReadsRequireBoundedFailureMessage(t *testing.T) {
 					t.Error("client sent an unexpected API request")
 					http.NotFound(w, r)
 				}
-			})
-			client := verifiedClient(t, config)
-			before := requests.Load()
+			}))
+			t.Cleanup(upstream.Close)
+			roots := x509.NewCertPool()
+			roots.AddCert(upstream.Certificate())
+			client := &Client{
+				config: ContextConfig{APIOrigin: upstream.URL}, roots: roots, now: time.Now,
+				credential: adminauth.ClientCredential{Token: "fixture-bearer", ExpiresAt: time.Now().Add(time.Hour)},
+			}
+			t.Cleanup(client.Close)
 			assertRead := func(t *testing.T, etag, wantETag string, err error) {
 				t.Helper()
 				if tc.valid {
@@ -102,7 +115,7 @@ func TestOperationReadsRequireBoundedFailureMessage(t *testing.T) {
 					assertFailure(t, list.Items[0].Failure)
 				}
 			})
-			if requests.Load()-before != 2 {
+			if requests.Load() != 2 {
 				t.Error("each read must make exactly one upstream request")
 			}
 		})
