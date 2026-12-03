@@ -102,16 +102,85 @@ func TestConfirmRechecksProtectionNotificationsAfterSync(t *testing.T) {
 	}
 }
 
+func TestConfirmRejectsBatchedProtectionNotifications(t *testing.T) {
+	store, _ := openProtectionFixture(t)
+	body := []byte("private fixture")
+	files := []struct {
+		name    string
+		changed bool
+		opening FileIdentity
+	}{
+		{name: "first", changed: true},
+		{name: "sibling"},
+		{name: "last", changed: true},
+	}
+	var batch []byte
+	for i := range files {
+		fixture := &files[i]
+		opening, err := store.CreateExclusive(fixture.name, body)
+		if err != nil {
+			t.Fatalf("create %s: %v", fixture.name, err)
+		}
+		fixture.opening = opening
+		if fixture.changed {
+			watch := opening.protection.watch
+			if watch == nil {
+				t.Fatalf("%s has no protection observation", fixture.name)
+			}
+			event := fixtureProtectionEvent(watch.descriptor, unix.IN_ATTRIB)
+			batch = append(batch, event[:]...)
+		}
+	}
+
+	// Model two metadata notifications in one read while keeping the files,
+	// their ctimes and their contents unchanged.
+	func() {
+		protectionEvents.Lock()
+		defer protectionEvents.Unlock()
+		if !applyProtectionEvents(batch) {
+			t.Fatal("protection stream rejected a batch of complete notifications")
+		}
+	}()
+
+	for _, fixture := range files {
+		t.Run(fixture.name, func(t *testing.T) {
+			observed, fresh, err := store.Read(fixture.name, int64(len(body)))
+			if err != nil || !bytes.Equal(observed, body) {
+				t.Fatalf("read after notifications: bytes = %q, error = %v", observed, err)
+			}
+			priorFile := fixture.opening
+			priorFile.protection = fresh.protection
+			if priorFile != fresh {
+				t.Fatal("fixture changed the stat identity or digest")
+			}
+			for _, method := range protectionConfirmationMethods {
+				t.Run(method.name, func(t *testing.T) {
+					if fixture.changed {
+						checkRestoredProtectionConfirmation(t, method.confirm, store, fixture.name, body, fixture.opening, fresh)
+					} else if err := method.confirm(store, fixture.name, fixture.opening, body); err != nil {
+						t.Errorf("confirm unrelated file with its original identity: %v", err)
+					}
+				})
+			}
+		})
+	}
+}
+
 // The caller holds protectionEvents. Leave the fixture untouched so all stat
 // and digest checks agree, as they can after a same-tick restoration.
 func applyFixtureMetadataNotification(t *testing.T, descriptor int) {
 	t.Helper()
-	var event [unix.SizeofInotifyEvent]byte
-	binary.NativeEndian.PutUint32(event[0:4], uint32(descriptor))
-	binary.NativeEndian.PutUint32(event[4:8], unix.IN_ATTRIB)
+	event := fixtureProtectionEvent(descriptor, unix.IN_ATTRIB)
 	if !applyProtectionEvents(event[:]) {
 		t.Fatal("fixture metadata notification was rejected")
 	}
+}
+
+func fixtureProtectionEvent(descriptor int, mask uint32) [unix.SizeofInotifyEvent]byte {
+	var event [unix.SizeofInotifyEvent]byte
+	binary.NativeEndian.PutUint32(event[0:4], uint32(descriptor))
+	binary.NativeEndian.PutUint32(event[4:8], mask)
+	return event
 }
 
 func TestConfirmLargeEvidenceRejectsStaleProtectionWithEqualCTime(t *testing.T) {

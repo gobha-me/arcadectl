@@ -13,6 +13,30 @@ import (
 )
 
 func TestProtectionQueueOverflowInvalidatesOutstandingIdentities(t *testing.T) {
+	overflow := fixtureProtectionEvent(-1, unix.IN_Q_OVERFLOW) // The kernel reports wd = -1.
+	testProtectionStreamFailureInvalidatesOutstandingIdentities(t, overflow[:])
+}
+
+func TestTruncatedProtectionStreamInvalidatesOutstandingIdentities(t *testing.T) {
+	complete := fixtureProtectionEvent(0, unix.IN_ATTRIB)
+	missingName := complete
+	binary.NativeEndian.PutUint32(missingName[12:16], 4)
+	for _, fixture := range []struct {
+		name     string
+		trailing []byte
+	}{
+		{name: "partial-header", trailing: complete[:unix.SizeofInotifyEvent-1]},
+		{name: "missing-name", trailing: missingName[:]},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			batch := append(complete[:], fixture.trailing...)
+			testProtectionStreamFailureInvalidatesOutstandingIdentities(t, batch)
+		})
+	}
+}
+
+func testProtectionStreamFailureInvalidatesOutstandingIdentities(t *testing.T, events []byte) {
+	t.Helper()
 	store, _ := openProtectionFixture(t)
 	body := []byte("private fixture")
 	names := []string{"record", "sibling"}
@@ -28,11 +52,11 @@ func TestProtectionQueueOverflowInvalidatesOutstandingIdentities(t *testing.T) {
 		identities[i] = id
 	}
 
-	drainFixtureProtectionOverflow(t)
+	drainFaultyProtectionStream(t, events)
 
 	for i, name := range names {
 		if err := store.ConfirmDurable(name, identities[i]); !errors.Is(err, ErrChanged) {
-			t.Errorf("confirm %s with pre-overflow identity = %v, want ErrChanged", name, err)
+			t.Errorf("confirm %s with identity obtained before stream failure = %v, want ErrChanged", name, err)
 		}
 		observed, fresh, err := store.Read(name, int64(len(body)))
 		if err != nil || !bytes.Equal(observed, body) || fresh.changeTime != identities[i].changeTime {
@@ -44,7 +68,7 @@ func TestProtectionQueueOverflowInvalidatesOutstandingIdentities(t *testing.T) {
 	}
 }
 
-func drainFixtureProtectionOverflow(t *testing.T) {
+func drainFaultyProtectionStream(t *testing.T, events []byte) {
 	t.Helper()
 	var pipe [2]int
 	if err := unix.Pipe2(pipe[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
@@ -53,19 +77,15 @@ func drainFixtureProtectionOverflow(t *testing.T) {
 	defer unix.Close(pipe[0])
 	defer unix.Close(pipe[1])
 
-	var event [unix.SizeofInotifyEvent]byte
-	binary.NativeEndian.PutUint32(event[0:4], ^uint32(0)) // Kernel reports wd = -1.
-	binary.NativeEndian.PutUint32(event[4:8], unix.IN_Q_OVERFLOW)
-	if n, err := unix.Write(pipe[1], event[:]); err != nil || n != len(event) {
-		t.Fatalf("write overflow event: wrote %d bytes, error = %v", n, err)
+	if n, err := unix.Write(pipe[1], events); err != nil || n != len(events) {
+		t.Fatalf("write fixture notifications: wrote %d bytes, error = %v", n, err)
 	}
 
 	protectionEvents.Lock()
 	defer protectionEvents.Unlock()
-	// Replace the live stream with one overflow notification without
-	// depending on any system queue limit or generating thousands of events.
+	// Keep the writer open so accepting the faulty records would reach EAGAIN.
 	if err := unix.Dup3(pipe[0], protectionEvents.fd, unix.O_CLOEXEC); err != nil {
-		t.Fatalf("install overflow stream: %v", err)
+		t.Fatalf("install faulty protection stream: %v", err)
 	}
 	if drainProtectionEvents() || protectionEvents.fd >= 0 {
 		if protectionEvents.fd >= 0 {
@@ -73,6 +93,6 @@ func drainFixtureProtectionOverflow(t *testing.T) {
 		}
 		protectionEvents.fd = -1
 		protectionEvents.watches = nil
-		t.Fatal("overflow did not invalidate the notification stream")
+		t.Fatal("faulty notifications did not invalidate the protection stream")
 	}
 }
