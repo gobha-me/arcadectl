@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 var originalProtectionOperations = []struct {
@@ -126,5 +128,58 @@ func TestOriginalOperationsRejectSameTickRestoration(t *testing.T) {
 				t.Skipf("filesystem did not report equal opening, exposed and restored ctime in %d fixtures", attempts)
 			})
 		}
+	}
+}
+
+func TestOriginalOperationsRequireFreshIdentityAfterWatchLoss(t *testing.T) {
+	const name, sibling = "record", "sibling"
+	body := []byte("private fixture")
+	limit := int64(len(body))
+	for _, operation := range originalProtectionOperations {
+		t.Run(operation.name, func(t *testing.T) {
+			store, _ := openProtectionFixture(t)
+			opening, err := store.CreateExclusive(name, body)
+			if err != nil {
+				t.Fatalf("create record: %v", err)
+			}
+			unaffected, err := store.CreateExclusive(sibling, body)
+			if err != nil {
+				t.Fatalf("create sibling: %v", err)
+			}
+			if opening.protection.watch == nil {
+				t.Fatal("record has no protection watch")
+			}
+
+			// Drop only this inode's watch. Let the operation consume IN_IGNORED
+			// with the original file still in place and its metadata unchanged.
+			protectionEvents.Lock()
+			_, err = unix.InotifyRmWatch(protectionEvents.fd, uint32(opening.protection.watch.descriptor))
+			protectionEvents.Unlock()
+			if err != nil {
+				t.Fatalf("remove record watch: %v", err)
+			}
+			if err := operation.run(store, name, body, opening); !errors.Is(err, ErrChanged) {
+				t.Fatalf("operation after losing the original watch = %v, want ErrChanged", err)
+			}
+			if err := store.MatchOriginal(sibling, limit, body, unaffected); err != nil {
+				t.Errorf("match sibling with its original identity: %v", err)
+			}
+
+			observed, fresh, err := store.Read(name, limit)
+			if err != nil || !bytes.Equal(observed, body) {
+				t.Fatalf("read record after refusal: bytes = %q, error = %v", observed, err)
+			}
+			priorFile := opening
+			priorFile.protection = fresh.protection
+			if fresh != priorFile {
+				t.Fatal("refused operation changed the record's stat identity or digest")
+			}
+			if err := operation.run(store, name, body, opening); !errors.Is(err, ErrChanged) {
+				t.Fatalf("retry with the original identity after a fresh read = %v, want ErrChanged", err)
+			}
+			if err := operation.run(store, name, body, fresh); err != nil {
+				t.Fatalf("operation with fresh identity: %v", err)
+			}
+		})
 	}
 }
