@@ -76,24 +76,7 @@ func TestProtectionWatchRegistrationFailureRefusesObservation(t *testing.T) {
 	}
 
 	t.Run("registration-unavailable", func(t *testing.T) {
-		// An empty nonblocking eventfd drains to EAGAIN and refuses watch
-		// registration. Keep the real inotify stream open for the retry.
-		stream, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK)
-		if err != nil {
-			t.Fatalf("create registration failure fixture: %v", err)
-		}
-		protectionEvents.Lock()
-		savedFD, savedWatches := protectionEvents.fd, protectionEvents.watches
-		protectionEvents.fd, protectionEvents.watches = stream, nil
-		protectionEvents.Unlock()
-		t.Cleanup(func() {
-			protectionEvents.Lock()
-			defer protectionEvents.Unlock()
-			if protectionEvents.fd >= 0 && protectionEvents.fd != savedFD {
-				_ = unix.Close(protectionEvents.fd)
-			}
-			protectionEvents.fd, protectionEvents.watches = savedFD, savedWatches
-		})
+		stream := refuseFixtureWatchRegistration(t)
 
 		syncFile, syncDir := store.syncFile, store.syncDir
 		store.syncFile = func(*os.File) error {
@@ -150,4 +133,71 @@ func TestProtectionWatchRegistrationFailureRefusesObservation(t *testing.T) {
 			t.Errorf("%s confirmation after registration becomes available: %v", method.name, err)
 		}
 	}
+}
+
+func TestConfirmRefusesWatchRegistrationFailureAfterDirectorySync(t *testing.T) {
+	const name = "record"
+	body := []byte("private fixture")
+	for _, method := range protectionConfirmationMethods {
+		t.Run(method.name, func(t *testing.T) {
+			store, _ := openProtectionFixture(t)
+			opening, err := store.CreateExclusive(name, body)
+			if err != nil {
+				t.Fatalf("create record: %v", err)
+			}
+
+			t.Run("registration-unavailable", func(t *testing.T) {
+				syncFile, syncDir := store.syncFile, store.syncDir
+				t.Cleanup(func() { store.syncFile, store.syncDir = syncFile, syncDir })
+				var fileSynced, dirSynced bool
+				store.syncFile = func(file *os.File) error {
+					if err := syncFile(file); err != nil {
+						return err
+					}
+					fileSynced = true
+					return nil
+				}
+				store.syncDir = func(fd int) error {
+					if err := syncDir(fd); err != nil {
+						return err
+					}
+					dirSynced = true
+					refuseFixtureWatchRegistration(t)
+					return nil
+				}
+
+				err := method.confirm(store, name, opening, body)
+				if !fileSynced || !dirSynced || !errors.Is(err, ErrUnsafe) {
+					t.Errorf("confirmation = %v (file synced: %t, directory synced: %t), want ErrUnsafe after both syncs", err, fileSynced, dirSynced)
+				}
+			})
+
+			if err := method.confirm(store, name, opening, body); err != nil {
+				t.Errorf("retry with the original observation after registration recovers: %v", err)
+			}
+		})
+	}
+}
+
+func refuseFixtureWatchRegistration(t *testing.T) int {
+	t.Helper()
+	// An empty nonblocking eventfd drains to EAGAIN and refuses watch
+	// registration. Keep the real inotify stream open for the retry.
+	stream, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK)
+	if err != nil {
+		t.Fatalf("create registration failure fixture: %v", err)
+	}
+	protectionEvents.Lock()
+	savedFD, savedWatches := protectionEvents.fd, protectionEvents.watches
+	protectionEvents.fd, protectionEvents.watches = stream, nil
+	protectionEvents.Unlock()
+	t.Cleanup(func() {
+		protectionEvents.Lock()
+		defer protectionEvents.Unlock()
+		if protectionEvents.fd >= 0 && protectionEvents.fd != savedFD {
+			_ = unix.Close(protectionEvents.fd)
+		}
+		protectionEvents.fd, protectionEvents.watches = savedFD, savedWatches
+	})
+	return stream
 }
