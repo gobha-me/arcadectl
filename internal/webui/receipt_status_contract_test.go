@@ -85,3 +85,54 @@ func TestOperationDetailGuidanceReflectsCompletionEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestOperationDetailCancellationRequiresConsistentEvidence(t *testing.T) {
+	// The receipt writer clears failure evidence when recording cancellation.
+	// A retryable failure still describes active work, even alongside a completion time.
+	const started = "2026-11-23T12:00:00Z"
+	const completed = "2026-11-23T12:00:01Z"
+	id := receiptIDForTest("m")
+	for _, test := range []struct {
+		name, currentness, status string
+		observed                  int64
+		failure                   *adminv1.Failure
+	}{
+		{
+			name: "current cancellation", observed: 2,
+			currentness: "Current generation", status: "Cancelled",
+		},
+		{
+			name: "cancellation from a previous generation", observed: 1,
+			currentness: "Stale or unavailable", status: "Completion unconfirmed",
+		},
+		{
+			name: "cancellation with active work", observed: 2,
+			currentness: "Current generation", status: "Completion unconfirmed",
+			failure: &adminv1.Failure{
+				Code: "api_unavailable", Retryable: true,
+				SuggestedAction: "The admitted intent remains active. Do not submit a replacement key.",
+			},
+		},
+		{
+			name: "cancellation with a terminal failure", observed: 2,
+			currentness: "Current generation", status: "Completion unconfirmed",
+			failure: &adminv1.Failure{
+				Code: "verification_failed", SuggestedAction: "Preserve the original world.",
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, doc := renderDetailPage(t, adminv1.Operation{
+				OperationID: id, Action: "world.destroy.preview", Phase: "Cancelled",
+				Generation: 2, ObservedGeneration: test.observed,
+				StartedAt: started, CompletedAt: completed, Failure: test.failure,
+			})
+			assertReadableReceiptFields(t, doc, map[string]string{
+				"Reported phase": "Cancelled",
+				"Currentness":    test.currentness,
+				"Status":         test.status,
+			})
+			assertLocalNavigation(t, doc, "Refresh receipt", "/operations/"+id)
+		})
+	}
+}
