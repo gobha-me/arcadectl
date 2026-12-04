@@ -21,12 +21,15 @@ func TestTruncatedProtectionStreamInvalidatesOutstandingIdentities(t *testing.T)
 	complete := fixtureProtectionEvent(0, unix.IN_ATTRIB)
 	missingName := complete
 	binary.NativeEndian.PutUint32(missingName[12:16], 4)
+	oversizedName := complete
+	binary.NativeEndian.PutUint32(oversizedName[12:16], ^uint32(0))
 	for _, fixture := range []struct {
 		name     string
 		trailing []byte
 	}{
 		{name: "partial-header", trailing: complete[:unix.SizeofInotifyEvent-1]},
 		{name: "missing-name", trailing: missingName[:]},
+		{name: "oversized-name-length", trailing: oversizedName[:]},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			batch := append(complete[:], fixture.trailing...)

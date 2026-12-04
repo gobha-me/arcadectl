@@ -8,6 +8,8 @@ import (
 	"errors"
 	"testing"
 	"weak"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestProtectionIdentityTracksSuccessiveNotifications(t *testing.T) {
@@ -102,5 +104,51 @@ func TestProtectionCleanupPreservesReusedWatchDescriptor(t *testing.T) {
 	}
 	if err := store.ConfirmDurable(name, opening); !errors.Is(err, ErrChanged) {
 		t.Errorf("confirm original identity after stream recovery = %v, want ErrChanged", err)
+	}
+}
+
+func TestProtectionCleanupRemovesOnlyItsRegisteredWatch(t *testing.T) {
+	store, _ := openProtectionFixture(t)
+	const name, sibling = "record", "sibling"
+	body := []byte("private fixture")
+	opening, err := store.CreateExclusive(name, body)
+	if err != nil {
+		t.Fatalf("create record: %v", err)
+	}
+	unaffected, err := store.CreateExclusive(sibling, body)
+	if err != nil {
+		t.Fatalf("create sibling: %v", err)
+	}
+	watch := opening.protection.watch
+	if watch == nil {
+		t.Fatal("record has no protection watch")
+	}
+
+	// Invoke the cleanup directly to keep its timing independent of GC.
+	removeProtectionWatch(watchRegistration{descriptor: watch.descriptor, watch: weak.Make(watch)})
+	protectionEvents.Lock()
+	_, registered := protectionEvents.watches[watch.descriptor]
+	_, removeErr := unix.InotifyRmWatch(protectionEvents.fd, uint32(watch.descriptor))
+	protectionEvents.Unlock()
+	if registered || !errors.Is(removeErr, unix.EINVAL) {
+		t.Fatalf("cleanup left a watch behind: registered = %t, second kernel removal = %v", registered, removeErr)
+	}
+
+	observed, fresh, err := store.Read(name, int64(len(body)))
+	if err != nil || !bytes.Equal(observed, body) {
+		t.Fatalf("read after watch cleanup: bytes = %q, error = %v", observed, err)
+	}
+	priorFile := opening
+	priorFile.protection = fresh.protection
+	if priorFile != fresh {
+		t.Fatal("watch cleanup changed the file's stat identity or digest")
+	}
+	for _, method := range protectionConfirmationMethods {
+		t.Run(method.name, func(t *testing.T) {
+			checkRestoredProtectionConfirmation(t, method.confirm, store, name, body, opening, fresh)
+			if err := method.confirm(store, sibling, unaffected, body); err != nil {
+				t.Errorf("confirm sibling with its original identity after cleanup: %v", err)
+			}
+		})
 	}
 }
