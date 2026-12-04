@@ -15,26 +15,34 @@ import (
 )
 
 func TestRestoredProtectionWithinSameCTimeTickInvalidatesIdentity(t *testing.T) {
+	testSameTickRestorations(t, restoreModeAndCheckCTime, true)
+}
+
+func TestRestoredLinkCountWithinSameCTimeTickInvalidatesIdentity(t *testing.T) {
+	// Stub the sync calls for the stale observation so a slow disk flush
+	// cannot move the real link and unlink operations into another tick.
+	testSameTickRestorations(t, restoreLinkCountAndCheckCTime, false)
+}
+
+func testSameTickRestorations(t *testing.T, changeProtection func(*testing.T, string, unix.Timespec) bool, syncToDisk bool) {
+	t.Helper()
 	for _, method := range protectionConfirmationMethods {
 		for _, phase := range []string{"before-confirm", "at-file-sync", "after-file-sync", "after-directory-sync"} {
 			t.Run(method.name+"/"+phase, func(t *testing.T) {
-				testSameTickRestoration(t, method.confirm, phase, restoreModeAndCheckCTime)
+				testSameTickRestoration(t, method.confirm, phase, changeProtection, syncToDisk)
 			})
 		}
 	}
 }
 
-func TestRestoredLinkCountWithinSameCTimeTickInvalidatesIdentity(t *testing.T) {
-	for _, method := range protectionConfirmationMethods {
-		t.Run(method.name, func(t *testing.T) {
-			testSameTickRestoration(t, method.confirm, "before-confirm", restoreLinkCountAndCheckCTime)
-		})
-	}
-}
-
-func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIdentity, []byte) error, phase string, changeProtection func(*testing.T, string, unix.Timespec) bool) {
+func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIdentity, []byte) error, phase string, changeProtection func(*testing.T, string, unix.Timespec) bool, syncToDisk bool) {
 	t.Helper()
 	store, dir := openProtectionFixture(t)
+	fileSyncToDisk, dirSyncToDisk := store.syncFile, store.syncDir
+	if !syncToDisk {
+		store.syncFile = func(*os.File) error { return nil }
+		store.syncDir = func(int) error { return nil }
+	}
 
 	body := []byte("unchanged private evidence")
 	const attempts = 16
@@ -111,6 +119,7 @@ func testSameTickRestoration(t *testing.T, confirm func(*Store, string, FileIden
 			t.Errorf("confirmation attempted %d syncs with an already stale identity", syncAttempts)
 		}
 
+		store.syncFile, store.syncDir = fileSyncToDisk, dirSyncToDisk
 		observed, fresh, err := store.Read(name, int64(len(body)))
 		if err != nil || !bytes.Equal(observed, body) {
 			t.Fatalf("read restored fixture: bytes = %q, error = %v", observed, err)
