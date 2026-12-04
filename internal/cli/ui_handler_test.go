@@ -48,6 +48,9 @@ func (fixture *uiTLSReadFixture) Read(ctx context.Context, path string, out any)
 		return "", err
 	}
 	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode == http.StatusServiceUnavailable {
+		return "", &adminclient.Error{Code: "unavailable", HTTPStatus: response.StatusCode}
+	}
 	return "", json.NewDecoder(response.Body).Decode(out)
 }
 

@@ -792,11 +792,6 @@ func assertReceiptCanariesAbsent(t *testing.T, fixture *uiFixture, output string
 
 func assertReceiptErrorRecovery(t *testing.T, body, code string) {
 	t.Helper()
-	assertReceiptErrorPage(t, body, code, "")
-}
-
-func assertReceiptErrorPage(t *testing.T, body, code, wantRefreshPath string) string {
-	t.Helper()
 	doc, err := html.Parse(strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -861,14 +856,10 @@ func assertReceiptErrorPage(t *testing.T, body, code, wantRefreshPath string) st
 	main := mains[0]
 	mainID := attribute(main, "id")
 	var headingInMain, alert bool
-	var refreshLinks []string
 	for node := range main.Descendants() {
 		headingInMain = headingInMain || node.Type == html.ElementNode && node.Data == "h1"
 		if attribute(node, "role") == "alert" && textContent(node) == "Error: "+code {
 			alert = true
-		}
-		if wantRefreshPath != "" && keyboardLink(node, wantRefreshPath) {
-			refreshLinks = append(refreshLinks, attribute(node, "href"))
 		}
 	}
 	if !headingInMain {
@@ -897,8 +888,7 @@ func assertReceiptErrorPage(t *testing.T, body, code, wantRefreshPath string) st
 			case "src", "srcset", "ping":
 				t.Errorf("read-only error page has a %s attribute that can issue a request", attr.Key)
 			case "href":
-				isRefresh := wantRefreshPath != "" && attr.Val == wantRefreshPath
-				if node.Data != "a" || attr.Val != "/" && attr.Val != "/operations" && attr.Val != "#"+mainID && !isRefresh {
+				if node.Data != "a" || attr.Val != "/" && attr.Val != "/operations" && attr.Val != "#"+mainID {
 					t.Error("error page has a link outside its local recovery navigation")
 				}
 			default:
@@ -924,11 +914,4 @@ func assertReceiptErrorPage(t *testing.T, body, code, wantRefreshPath string) st
 	if !returnLink {
 		t.Error("error page needs a keyboard-reachable operations link in labelled navigation")
 	}
-	if wantRefreshPath != "" {
-		if len(refreshLinks) != 1 {
-			t.Fatalf("main landmark has %d keyboard-reachable refresh links to %s, want 1", len(refreshLinks), wantRefreshPath)
-		}
-		return refreshLinks[0]
-	}
-	return ""
 }
