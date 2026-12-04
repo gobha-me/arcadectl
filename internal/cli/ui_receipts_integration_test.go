@@ -358,6 +358,93 @@ func TestUIReceiptDistinguishesFailureFromCancellation(t *testing.T) {
 	}
 }
 
+func TestUIReceiptRefreshRequiresConsistentSuccessEvidence(t *testing.T) {
+	fixture := newUIFixture(t)
+	const generation = 2
+	const privateUID = "fixture-conflicting-receipt-uid"
+	const rawMessage = "fixture-conflicting-failure-message"
+	const rawGuidance = "fixture-conflicting-failure-guidance"
+	id := "ao-" + strings.Repeat("w", 52)
+	path := "/operations/" + id
+	started := metav1.NewTime(time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC))
+	completed := metav1.NewTime(started.Add(time.Second))
+	receipt := &arcade.ArcadeOperation{
+		ObjectMeta: metav1.ObjectMeta{Name: id, Namespace: integrationNamespace, UID: privateUID, Generation: generation},
+		Spec:       arcade.ArcadeOperationSpec{Version: "v1", Action: arcade.OperationServerStop},
+		Status: arcade.ArcadeOperationStatus{
+			Phase: arcade.OperationPhaseSucceeded, StartedAt: &started, CompletedAt: &completed,
+		},
+	}
+	// These snapshots exercise the browser's reading of inconsistent evidence.
+	// The receipt writer ordinarily clears Failure when it records success.
+	if err := fixture.store.Client.Create(context.Background(), receipt); err != nil {
+		t.Fatal(err)
+	}
+	origin := strings.TrimSuffix(fixture.start(t, false), "/")
+	before := len(fixture.snapshot())
+	read := func(t *testing.T, requestPath string) string {
+		t.Helper()
+		status, headers, body := uiRequest(t, http.MethodGet, origin+requestPath, "")
+		if status != http.StatusOK {
+			t.Fatalf("GET %s returned %d, want 200", requestPath, status)
+		}
+		assertUIHeaders(t, headers)
+		assertReceiptCanariesAbsent(t, fixture, body+fmt.Sprint(headers), []string{privateUID, rawMessage, rawGuidance})
+		return body
+	}
+	waiting := &arcade.OperationFailure{Code: "api_unavailable", Retryable: true, Message: rawMessage, SuggestedAction: rawGuidance}
+	failed := &arcade.OperationFailure{Code: "target_changed", Message: rawMessage, SuggestedAction: rawGuidance}
+	cases := []struct {
+		name, currentness, status, failureText string
+		observed                               int64
+		failure                                *arcade.OperationFailure
+	}{
+		{
+			name: "stale success with active failure", observed: generation - 1, failure: waiting,
+			currentness: "Stale or unavailable", status: "Completion unconfirmed", failureText: "api_unavailable; retryable;",
+		},
+		{
+			name: "current success with active failure", observed: generation, failure: waiting,
+			currentness: "Current generation", status: "Completion unconfirmed", failureText: "api_unavailable; retryable;",
+		},
+		{
+			name: "current success with terminal failure", observed: generation, failure: failed,
+			currentness: "Current generation", status: "Completion unconfirmed", failureText: "target_changed; not retryable;",
+		},
+		{
+			name: "current success after failure clears", observed: generation,
+			currentness: "Current generation", status: "Completed successfully",
+		},
+	}
+	list := read(t, "/operations")
+	next := assertReceiptPageLinks(t, list, "tbody", []receiptPageLink{{label: id, path: path}})[0].path
+	wantReads := []string{"GET /v1/operations"}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			receipt.Status.ObservedGeneration, receipt.Status.Failure = tc.observed, tc.failure
+			if err := fixture.store.Client.Update(context.Background(), receipt); err != nil {
+				t.Fatal(err)
+			}
+			page := read(t, next)
+			assertReceiptField(t, page, "Operation ID", id)
+			assertReceiptField(t, page, "Reported phase", "Succeeded")
+			assertReceiptField(t, page, "Currentness", tc.currentness)
+			assertReceiptField(t, page, "Completed", completed.Format(time.RFC3339))
+			assertReceiptStatus(t, page, tc.status)
+			if tc.failure == nil {
+				assertReceiptField(t, page, "Failure", "None")
+			} else if !strings.Contains(page, tc.failureText) {
+				t.Error("receipt omitted the stable failure code or retryability")
+			}
+			next = assertReceiptPageLinks(t, page, "main", []receiptPageLink{{label: "Refresh receipt", path: path}})[0].path
+		})
+		wantReads = append(wantReads, "GET /v1"+path)
+	}
+	if got := fixture.snapshot()[before:]; !slices.Equal(got, wantReads) || fixture.mutationCount() != 0 {
+		t.Fatalf("receipt refresh made %v upstream calls, want %v and no mutations", got, wantReads)
+	}
+}
+
 func TestUIReceiptNavigationFollowsRowsAndRefreshesExactReceipt(t *testing.T) {
 	fixture := newUIFixture(t)
 	olderID := "ao-" + strings.Repeat("a", 52)
