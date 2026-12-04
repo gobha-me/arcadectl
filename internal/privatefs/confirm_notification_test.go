@@ -269,6 +269,68 @@ func TestConfirmRefusesClosedProtectionStreamAndRecovers(t *testing.T) {
 	}
 }
 
+func TestConfirmRefusesProtectionStreamLossAfterDirectorySync(t *testing.T) {
+	const name = "record"
+	body := []byte("private fixture")
+	for _, method := range protectionConfirmationMethods {
+		t.Run(method.name, func(t *testing.T) {
+			store, _ := openProtectionFixture(t)
+			peer, _ := openProtectionFixture(t)
+			records := []struct {
+				label   string
+				store   *Store
+				opening FileIdentity
+			}{
+				{label: "confirming-store", store: store},
+				{label: "independent-store", store: peer},
+			}
+			for i := range records {
+				record := &records[i]
+				var err error
+				record.opening, err = record.store.CreateExclusive(name, body)
+				if err != nil {
+					t.Fatalf("create record in %s: %v", record.label, err)
+				}
+				if err := method.confirm(record.store, name, record.opening, body); err != nil {
+					t.Fatalf("confirm record in %s before stream loss: %v", record.label, err)
+				}
+			}
+
+			opening := records[0].opening
+			syncDir := store.syncDir
+			streamClosed := false
+			store.syncDir = func(fd int) error {
+				if err := syncDir(fd); err != nil {
+					return err
+				}
+				endFixtureProtectionStream(t, opening.protection.watch)
+				streamClosed = true
+				return nil
+			}
+			err := method.confirm(store, name, opening, body)
+			store.syncDir = syncDir
+			if !streamClosed || !errors.Is(err, ErrUnsafe) {
+				t.Fatalf("confirm after directory sync = %v (stream closed: %t), want ErrUnsafe", err, streamClosed)
+			}
+
+			for _, record := range records {
+				t.Run(record.label, func(t *testing.T) {
+					observed, fresh, err := record.store.Read(name, int64(len(body)))
+					if err != nil || !bytes.Equal(observed, body) {
+						t.Fatalf("read after stream recovery: bytes = %q, error = %v", observed, err)
+					}
+					priorFile := record.opening
+					priorFile.protection = fresh.protection
+					if fresh != priorFile {
+						t.Fatal("stream loss changed the file's stat identity or digest")
+					}
+					checkRestoredProtectionConfirmation(t, method.confirm, record.store, name, body, record.opening, fresh)
+				})
+			}
+		})
+	}
+}
+
 func endFixtureProtectionStream(t *testing.T, watch *inodeWatch) {
 	t.Helper()
 	if watch == nil {
