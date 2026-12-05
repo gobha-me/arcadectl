@@ -203,6 +203,89 @@ func TestReconcilePlayerServiceApplyCannotUpdateConcurrentReplacement(t *testing
 	}
 }
 
+func TestReconcilePlayerServiceInitialLiveReadFailureClearsEndpoints(t *testing.T) {
+	t.Parallel()
+	r, live, cache, request := readyPlayerServiceFixture(t)
+	key := request.NamespacedName
+	before := &corev1.Service{}
+	assertObjectExists(t, live, key, before)
+	reader := &playerServiceInitialReadFailure{Reader: live, key: key}
+	r.APIReader = reader
+
+	if _, err := r.Reconcile(t.Context(), request); err == nil {
+		t.Error("reconcile accepted an unavailable live Service read")
+	}
+	if !reader.attempted {
+		t.Error("the initial player Service read did not use the live API")
+	}
+	if cache.applied {
+		t.Error("reconcile applied a Service without a successful live observation")
+	}
+	assertPlayerServiceEndpoints(t, live, key)
+	assertCondition(t, live, key, arcade.ConditionNetworkReady, metav1.ConditionFalse, arcade.ReasonNetworkOperationFailed)
+	assertPhase(t, live, key, arcade.PhaseFailed, metav1.ConditionFalse, arcade.ReasonReconcileFailed)
+
+	after := &corev1.Service{}
+	assertObjectExists(t, live, key, after)
+	if after.UID != before.UID || after.ResourceVersion != before.ResourceVersion {
+		t.Fatalf("Service changed despite live read failure: UID %q, resourceVersion %q; want %q, %q",
+			after.UID, after.ResourceVersion, before.UID, before.ResourceVersion)
+	}
+
+	r.APIReader = live
+	if _, err := r.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("reconcile after live read recovers: %v", err)
+	}
+	assertPhase(t, live, key, arcade.PhaseReady, metav1.ConditionTrue, arcade.ReasonReady)
+	assertPlayerServiceEndpoints(t, live, key, arcade.ObservedEndpoint{
+		Name: "game", Protocol: "UDP", Address: originalPlayerAddress, Port: 34197,
+	})
+}
+
+func TestReconcileMissingLivePlayerServiceDoesNotReuseCachedIngress(t *testing.T) {
+	t.Parallel()
+	r, live, cache, request := readyPlayerServiceFixture(t)
+	key := request.NamespacedName
+	service := &corev1.Service{}
+	assertObjectExists(t, live, key, service)
+	if err := live.Delete(t.Context(), service); err != nil {
+		t.Fatalf("remove live player Service: %v", err)
+	}
+	// The manager still sees the old owned Service with a certified ingress,
+	// but only the newly created Service can establish player readiness.
+	if _, err := r.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("reconcile missing live player Service: %v", err)
+	}
+	assertPlayerServiceEndpoints(t, live, key)
+	assertPhase(t, live, key, arcade.PhaseStarting, metav1.ConditionFalse, arcade.ReasonPlayerEndpointPending)
+	assertCondition(t, live, key, arcade.ConditionNetworkReady, metav1.ConditionFalse, arcade.ReasonPlayerEndpointPending)
+	assertCondition(t, live, key, arcade.ConditionWorkloadReady, metav1.ConditionTrue, arcade.ReasonWorkloadAvailable)
+	assertCondition(t, live, key, arcade.ConditionStorageReady, metav1.ConditionTrue, arcade.ReasonClaimsReady)
+
+	if cache.applied {
+		t.Error("reconcile applied the missing Service instead of creating it")
+	}
+	recreated := &corev1.Service{}
+	assertObjectExists(t, live, key, recreated)
+	if len(recreated.Status.LoadBalancer.Ingress) != 0 {
+		t.Fatalf("recreated Service unexpectedly has ingress: %v", recreated.Status.LoadBalancer.Ingress)
+	}
+}
+
+type playerServiceInitialReadFailure struct {
+	client.Reader
+	key       client.ObjectKey
+	attempted bool
+}
+
+func (r *playerServiceInitialReadFailure) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Service); ok && key == r.key {
+		r.attempted = true
+		return errors.New("live Service observation unavailable")
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
 // The manager keeps one frozen Service while writes and uncached reads use
 // the backing API. Other objects continue to use the backing API directly.
 type playerServiceCache struct {
