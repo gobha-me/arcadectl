@@ -1338,6 +1338,13 @@ func applyPatchAsUpdate(ctx context.Context, kubeClient client.WithWatch, object
 			deployment.Generation++
 		}
 	}
+	if service, ok := object.(*corev1.Service); ok {
+		previous := existing.(*corev1.Service)
+		if service.UID != "" && service.UID != previous.UID {
+			return errors.New("fake Service Apply UID precondition failed")
+		}
+		service.UID = previous.UID
+	}
 	return kubeClient.Update(ctx, object)
 }
 
