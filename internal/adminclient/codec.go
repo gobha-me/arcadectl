@@ -16,6 +16,13 @@ import (
 
 var rawJSONType = reflect.TypeOf(json.RawMessage{})
 
+// Check field presence before decoding can turn null or omission into a zero value.
+var requiredOperationFields = map[reflect.Type]string{
+	reflect.TypeFor[adminv1.Failure]():       "retryable",
+	reflect.TypeFor[adminv1.Operation]():     "observedGeneration",
+	reflect.TypeFor[adminv1.OperationList](): "items",
+}
+
 func pointed(typ reflect.Type) reflect.Type {
 	for typ != nil && typ.Kind() == reflect.Pointer {
 		typ = typ.Elem()
@@ -25,13 +32,13 @@ func pointed(typ reflect.Type) reflect.Type {
 
 // Scan tokens before typed decoding. No numeric normalization or exponent
 // expansion is performed, even for the 8MiB list budget.
-func scanJSON(d *json.Decoder, typ reflect.Type, depth int, count *int) error {
+func scanJSON(d *json.Decoder, typ reflect.Type, depth int, count *int, nonNull bool) error {
 	if depth > 32 || *count > 2000000 {
 		return problem("invalid_response")
 	}
 	*count++
 	token, e := d.Token()
-	if e != nil {
+	if e != nil || nonNull && token == nil {
 		return problem("invalid_response")
 	}
 	typ = pointed(typ)
@@ -43,6 +50,7 @@ func scanJSON(d *json.Decoder, typ reflect.Type, depth int, count *int) error {
 		if v == '{' {
 			seen := map[string]bool{}
 			fields := map[string]reflect.Type{}
+			requiredField := requiredOperationFields[typ]
 			if typ != nil && typ.Kind() == reflect.Struct {
 				for i := 0; i < typ.NumField(); i++ {
 					f := typ.Field(i)
@@ -66,12 +74,12 @@ func scanJSON(d *json.Decoder, typ reflect.Type, depth int, count *int) error {
 						return problem("invalid_response")
 					}
 				}
-				if e := scanJSON(d, child, depth+1, count); e != nil {
+				if e := scanJSON(d, child, depth+1, count, name == requiredField && requiredField != ""); e != nil {
 					return e
 				}
 			}
 			end, e := d.Token()
-			if e != nil || end != json.Delim('}') {
+			if e != nil || end != json.Delim('}') || requiredField != "" && !seen[requiredField] {
 				return problem("invalid_response")
 			}
 		} else if v == '[' {
@@ -80,7 +88,7 @@ func scanJSON(d *json.Decoder, typ reflect.Type, depth int, count *int) error {
 				elem = typ.Elem()
 			}
 			for d.More() {
-				if e := scanJSON(d, elem, depth+1, count); e != nil {
+				if e := scanJSON(d, elem, depth+1, count, false); e != nil {
 					return e
 				}
 			}
@@ -110,7 +118,7 @@ func decodeResponse(body []byte, out any) error {
 	scan := json.NewDecoder(bytes.NewReader(body))
 	scan.UseNumber()
 	count := 0
-	if scanJSON(scan, typ.Elem(), 0, &count) != nil {
+	if scanJSON(scan, typ.Elem(), 0, &count, true) != nil {
 		return problem("invalid_response")
 	}
 	if _, e := scan.Token(); e != io.EOF {
