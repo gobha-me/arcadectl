@@ -42,6 +42,67 @@ func TestOperationListSortsMalformedStartTimesWithUndatedReceipts(t *testing.T) 
 	}
 }
 
+func TestOperationReceiptViewsAgreeOnStartTimePrecision(t *testing.T) {
+	const completed = "2026-11-23T12:00:02Z"
+	receipt := func(id, start string, observed int64) adminv1.Operation {
+		return adminv1.Operation{
+			OperationID: receiptIDForTest(id), Action: "server.start", Phase: "Succeeded",
+			Generation: 2, ObservedGeneration: observed, StartedAt: start, CompletedAt: completed,
+		}
+	}
+	stale := receipt("a", "2026-11-23T12:00:01.123456788Z", 1)
+	current := receipt("b", "2026-11-23T12:00:01.123456789Z", 2)
+	// Truncating the tenth digit would make this look like the newest start.
+	overprecision := receipt("c", "2026-11-23T12:00:01.1234567901Z", 2)
+	_, list := renderOperationsPage(t, adminv1.OperationList{
+		Items: []adminv1.Operation{overprecision, stale, current},
+	})
+
+	bodies := elements(list, "tbody")
+	if len(bodies) != 1 {
+		t.Fatalf("table bodies = %d, want 1", len(bodies))
+	}
+	rows := elements(bodies[0], "tr")
+	want := []struct {
+		receipt                 adminv1.Operation
+		listPhase, detailStatus string
+	}{
+		{current, "Succeeded", "Completed successfully"},
+		{stale, "Succeeded (stale generation)", "Completion unconfirmed"},
+		{overprecision, "Succeeded", "Completion unconfirmed"},
+	}
+	if len(rows) != len(want) {
+		t.Fatalf("receipt rows = %d, want %d", len(rows), len(want))
+	}
+	var gotRows, wantRows [][3]string
+	for i, row := range rows {
+		cells := elements(row, "td")
+		if len(cells) != 6 {
+			t.Fatalf("row %d cells = %d, want 6", i, len(cells))
+		}
+		id := nodeText(cells[0])
+		links := elements(cells[0], "a")
+		if len(links) != 1 || nodeText(links[0]) != id || attribute(links[0], "href") != "/operations/"+id {
+			t.Errorf("row %d must link to its own receipt %s", i, id)
+		}
+		gotRows = append(gotRows, [3]string{id, nodeText(cells[2]), nodeText(cells[3])})
+	}
+
+	for _, expected := range want {
+		id := expected.receipt.OperationID
+		wantRows = append(wantRows, [3]string{id, expected.listPhase, expected.receipt.StartedAt})
+		_, detail := renderDetailPage(t, expected.receipt)
+		assertReadableReceiptFields(t, detail, map[string]string{
+			"Operation ID": id,
+			"Started":      expected.receipt.StartedAt,
+			"Status":       expected.detailStatus,
+		})
+	}
+	if !slices.Equal(gotRows, wantRows) {
+		t.Errorf("receipt IDs, phases and start times in row order:\n got %q\nwant %q", gotRows, wantRows)
+	}
+}
+
 func TestOperationListMarksStaleReportedSuccess(t *testing.T) {
 	staleID := receiptIDForTest("2")
 	currentID := receiptIDForTest("7")
