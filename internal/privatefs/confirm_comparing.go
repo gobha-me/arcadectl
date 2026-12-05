@@ -89,7 +89,7 @@ func (s *Store) confirmDurableComparingBounded(name string, expected FileIdentit
 		return ErrUnsafe
 	}
 	stat.Atim = after.Atim
-	if stat != after || !equal || digest != expected.digest {
+	if stat != after || !equal || digest != expected.digest || !expected.protection.current() {
 		return ErrChanged
 	}
 	if s.syncFile(file) != nil || s.syncDir(s.fd) != nil {
@@ -167,6 +167,10 @@ func readComparingIdentityAtBounded(dir int, name string, limit int64, scratch [
 	}
 	file := os.NewFile(uintptr(fd), "private-file")
 	defer file.Close()
+	protection, err := observeProtection(fd)
+	if err != nil {
+		return FileIdentity{}, false, err
+	}
 	var before, after unix.Stat_t
 	if unix.Fstat(fd, &before) != nil || !privateStat(&before) || before.Size < 0 || before.Size > limit {
 		return FileIdentity{}, false, ErrUnsafe
@@ -177,9 +181,9 @@ func readComparingIdentityAtBounded(dir int, name string, limit int64, scratch [
 		return FileIdentity{}, false, ErrUnsafe
 	}
 	before.Atim = after.Atim
-	if before != after {
+	if before != after || !protection.current() {
 		return FileIdentity{}, false, ErrUnsafe
 	}
-	id := FileIdentity{device: uint64(before.Dev), inode: before.Ino, digest: digest, changeTime: before.Ctim}
+	id := FileIdentity{device: uint64(before.Dev), inode: before.Ino, digest: digest, changeTime: before.Ctim, protection: protection}
 	return id, equal, nil
 }

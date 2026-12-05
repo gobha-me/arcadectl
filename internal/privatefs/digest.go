@@ -47,6 +47,10 @@ func readIdentityAtBounded(dir int, name string, limit int64, scratch []byte) (F
 	}
 	file := os.NewFile(uintptr(fd), "private-file")
 	defer file.Close()
+	protection, err := observeProtection(fd)
+	if err != nil {
+		return FileIdentity{}, err
+	}
 	var before, after unix.Stat_t
 	if unix.Fstat(fd, &before) != nil || !privateStat(&before) || before.Size < 0 || before.Size > limit {
 		return FileIdentity{}, ErrUnsafe
@@ -56,9 +60,9 @@ func readIdentityAtBounded(dir int, name string, limit int64, scratch []byte) (F
 		return FileIdentity{}, ErrUnsafe
 	}
 	before.Atim = after.Atim
-	if before != after {
+	if before != after || !protection.current() {
 		return FileIdentity{}, ErrUnsafe
 	}
-	id := FileIdentity{device: uint64(before.Dev), inode: before.Ino, digest: digest, changeTime: before.Ctim}
+	id := FileIdentity{device: uint64(before.Dev), inode: before.Ino, digest: digest, changeTime: before.Ctim, protection: protection}
 	return id, nil
 }

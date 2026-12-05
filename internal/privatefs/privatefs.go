@@ -47,6 +47,7 @@ type FileIdentity struct {
 	device, inode uint64
 	digest        [32]byte
 	changeTime    unix.Timespec
+	protection    protectionGeneration
 }
 
 // An inode number can be recycled after successive atomic replacements.
@@ -205,6 +206,10 @@ func openReadAtBounded(dir int, name string, max int64, p Protection, limit int6
 			_ = f.Close()
 		}
 	}()
+	protection, err := observeProtection(fd)
+	if err != nil {
+		return nil, nil, FileIdentity{}, err
+	}
 	var before, after unix.Stat_t
 	if unix.Fstat(fd, &before) != nil {
 		return nil, nil, FileIdentity{}, ErrUnsafe
@@ -221,11 +226,13 @@ func openReadAtBounded(dir int, name string, max int64, p Protection, limit int6
 		return nil, nil, FileIdentity{}, ErrUnsafe
 	}
 	before.Atim = after.Atim
-	if before != after {
+	if before != after || !protection.current() {
 		return nil, nil, FileIdentity{}, ErrUnsafe
 	}
 	transferred = true
-	return f, b, fileIdentity(before, b), nil
+	identity := fileIdentity(before, b)
+	identity.protection = protection
+	return f, b, identity, nil
 }
 
 // Read the complete fresh file into one owned buffer, using the already bounded
@@ -341,7 +348,7 @@ func (s *Store) confirmDurableBounded(name string, expected FileIdentity, limit 
 		return ErrUnsafe
 	}
 	stat.Atim = after.Atim
-	if stat != after || digest != expected.digest {
+	if stat != after || digest != expected.digest || !expected.protection.current() {
 		return ErrChanged
 	}
 	if s.syncFile(file) != nil || s.syncDir(s.fd) != nil {

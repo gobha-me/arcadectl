@@ -355,11 +355,7 @@ func TestConfirmComparingOperandBoundsAndFirstReadPrecedence(t *testing.T) {
 		t.Fatal("nil store accepted")
 	}
 	for _, evidence := range []bool{false, true} {
-		s, err := Open(filepath.Join(t.TempDir(), "private"), true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer s.Close()
+		s, _ := openProtectionFixture(t)
 		body := []byte("original bytes")
 		id, err := s.CreateExclusive("record", body)
 		if err != nil {
@@ -386,10 +382,19 @@ func TestConfirmComparingOperandBoundsAndFirstReadPrecedence(t *testing.T) {
 		if confirm("../record", id, body) != ErrUnsafe || s.confirmDurableComparingBounded("record", id, body, MaxFileBytes+1) != ErrUnsafe {
 			t.Fatal("invalid path or open-ended limit accepted")
 		}
-		// Protection injection changed ctime; even original bytes cannot bind
-		// the old identity after restoration.
-		if confirm("record", id, body) != ErrChanged {
-			t.Fatal("ctime drift accepted after restoring mode")
+		observed, fresh, err := s.Read("record", int64(len(body)))
+		if err != nil || !bytes.Equal(observed, body) {
+			t.Fatalf("read restored record = %q, %v, want original bytes", observed, err)
+		}
+		if err := confirm("record", fresh, body); err != nil {
+			t.Fatalf("confirm fresh identity of restored record: %v", err)
+		}
+		// Change only the expected ctime so the assertion is independent of
+		// whether the fixture permissions changed across clock ticks.
+		stale := fresh
+		stale.changeTime.Nsec ^= 1
+		if err := confirm("record", stale, body); !errors.Is(err, ErrChanged) {
+			t.Fatalf("confirm with mismatched ctime = %v, want %v", err, ErrChanged)
 		}
 	}
 }

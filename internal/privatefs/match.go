@@ -51,6 +51,10 @@ func (s *Store) matchOriginalBounded(name string, max, limit int64, expected []b
 	}
 	file := os.NewFile(uintptr(fd), "private-file")
 	defer file.Close()
+	protection, err := observeProtection(fd)
+	if err != nil {
+		return err
+	}
 	var before, after unix.Stat_t
 	if unix.Fstat(fd, &before) != nil || !privateStat(&before) || before.Size < 0 || before.Size > max {
 		return ErrUnsafe
@@ -60,10 +64,10 @@ func (s *Store) matchOriginalBounded(name string, max, limit int64, expected []b
 		return ErrUnsafe
 	}
 	before.Atim = after.Atim
-	if before != after {
+	if before != after || !protection.current() {
 		return ErrUnsafe
 	}
-	actual := FileIdentity{device: uint64(before.Dev), inode: before.Ino, digest: digest, changeTime: before.Ctim}
+	actual := FileIdentity{device: uint64(before.Dev), inode: before.Ino, digest: digest, changeTime: before.Ctim, protection: protection}
 	if !equal || actual != identity {
 		return ErrChanged
 	}
