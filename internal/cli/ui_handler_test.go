@@ -307,3 +307,44 @@ func TestUIAbsoluteRequestTargetRejected(t *testing.T) {
 		t.Fatal("absolute target reached API")
 	}
 }
+
+func TestUIRejectedHEADNeverWritesBodyOrReadsAPI(t *testing.T) {
+	const boundHost = "127.0.0.1:1234"
+	handler := &uiHandler{
+		host: boundHost, timeout: time.Second,
+		client: uiReadFunc(func(context.Context, string, any) (string, error) {
+			t.Error("rejected HEAD reached the read dependency")
+			return "", &adminclient.Error{Code: "internal"}
+		}),
+	}
+	for _, tc := range []struct {
+		name, target, host string
+		status             int
+	}{
+		{"wrong route", "/x", boundHost, http.StatusNotFound},
+		{"query", "/?view=full", boundHost, http.StatusNotFound},
+		{"wrong host", "/", "other.example:1234", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodHead, tc.target, nil)
+			request.Host = tc.host
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			// A wire client cannot detect accidental handler writes for HEAD:
+			// net/http discards those bytes before returning the response.
+			if response.Code != tc.status || response.Body.Len() != 0 {
+				t.Errorf("HEAD response status = %d, body bytes = %d; want %d and zero bytes", response.Code, response.Body.Len(), tc.status)
+			}
+			for name, want := range map[string]string{
+				"Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+				"X-Content-Type-Options":  "nosniff",
+				"Referrer-Policy":         "no-referrer",
+				"Cache-Control":           "no-store",
+			} {
+				if response.Header().Get(name) != want {
+					t.Errorf("rejected HEAD missing security header %s", name)
+				}
+			}
+		})
+	}
+}
