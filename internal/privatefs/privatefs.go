@@ -433,7 +433,12 @@ func (s *Store) atomicWriteBounded(name string, b []byte, expected *FileIdentity
 		return FileIdentity{}, ErrDurability
 	}
 	_, id, e := readAtBounded(s.fd, name, limit, Private, limit)
-	return id, e
+	if e != nil {
+		// Publication already occurred; failure to observe its identity
+		// must not be mistaken for a failed publication.
+		return FileIdentity{}, ErrDurability
+	}
+	return id, nil
 }
 func (s *Store) Remove(name string, expected FileIdentity) error {
 	return s.removeBounded(name, expected, MaxFileBytes)
