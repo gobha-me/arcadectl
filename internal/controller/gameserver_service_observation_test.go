@@ -117,6 +117,18 @@ func TestReconcileUnusableAppliedPlayerServiceClearsEndpoints(t *testing.T) {
 			service.DeletionTimestamp = &now
 			return nil
 		}},
+		{name: "certified port missing", observe: func(service *corev1.Service) error {
+			service.Spec.Ports[0].Name = "other"
+			return nil
+		}},
+		{name: "public port drift", observe: func(service *corev1.Service) error {
+			service.Spec.Ports[0].Port++
+			return nil
+		}},
+		{name: "protocol drift", observe: func(service *corev1.Service) error {
+			service.Spec.Ports[0].Protocol = corev1.ProtocolTCP
+			return nil
+		}},
 		{name: "target port drift", observe: func(service *corev1.Service) error {
 			service.Spec.Ports[0].TargetPort = intstr.FromInt32(34198)
 			return nil
@@ -125,12 +137,28 @@ func TestReconcileUnusableAppliedPlayerServiceClearsEndpoints(t *testing.T) {
 			service.Spec.Selector = map[string]string{"app.kubernetes.io/instance": "different-server"}
 			return nil
 		}},
+		{name: "selector missing", observe: func(service *corev1.Service) error {
+			service.Spec.Selector = nil
+			return nil
+		}},
 		{name: "additional selector requirement", observe: func(service *corev1.Service) error {
 			service.Spec.Selector["routing.example.test/role"] = "other"
 			return nil
 		}},
 		{name: "Service type drift with valid ingress", observe: func(service *corev1.Service) error {
 			service.Spec.Type = corev1.ServiceTypeClusterIP
+			return nil
+		}},
+		{name: "only ineligible ingress addresses", observe: func(service *corev1.Service) error {
+			service.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{
+				{IP: "127.0.0.1"}, {IP: "0.0.0.0"}, {Hostname: "Invalid_Host"},
+			}
+			return nil
+		}},
+		{name: "provider reports wrong protocol", observe: func(service *corev1.Service) error {
+			service.Status.LoadBalancer.Ingress[0].Ports = []corev1.PortStatus{{
+				Port: 34197, Protocol: corev1.ProtocolTCP,
+			}}
 			return nil
 		}},
 		{name: "provider ingress port error", observe: func(service *corev1.Service) error {
@@ -200,6 +228,44 @@ func TestReconcilePlayerServiceApplyCannotUpdateConcurrentReplacement(t *testing
 	if replacement.UID != replacementUID || replacement.ResourceVersion != replacementVersion {
 		t.Fatalf("replacement Service after Apply has UID %q and resourceVersion %q, want %q and %q",
 			replacement.UID, replacement.ResourceVersion, replacementUID, replacementVersion)
+	}
+}
+
+// The cached preflight can still see the original owner after the live
+// Service's controller changes. A live UID match alone cannot authorize Apply.
+func TestReconcilePlayerServiceLiveOwnerChangeBeforeApply(t *testing.T) {
+	t.Parallel()
+	r, live, cache, request := readyPlayerServiceFixture(t)
+	key := request.NamespacedName
+	service := &corev1.Service{}
+	assertObjectExists(t, live, key, service)
+	const foreignOwnerUID = "different-server-uid"
+	service.OwnerReferences[0].UID = foreignOwnerUID
+	if err := live.Update(t.Context(), service); err != nil {
+		t.Fatalf("change live Service owner: %v", err)
+	}
+	beforeVersion := service.ResourceVersion
+	if service.UID != cache.service.UID {
+		t.Fatal("fixture changed Service identity instead of ownership")
+	}
+	applyAttempted := false
+	cache.beforeApply = func(context.Context) { applyAttempted = true }
+
+	if _, err := r.Reconcile(t.Context(), request); err == nil {
+		t.Error("reconcile accepted a Service controlled by another GameServer")
+	}
+	if applyAttempted {
+		t.Error("reconcile attempted to apply a Service not controlled by this GameServer")
+	}
+	assertPlayerServiceEndpoints(t, live, key)
+	assertCondition(t, live, key, arcade.ConditionNetworkReady, metav1.ConditionFalse, arcade.ReasonNetworkOperationFailed)
+	assertPhase(t, live, key, arcade.PhaseFailed, metav1.ConditionFalse, arcade.ReasonReconcileFailed)
+
+	after := &corev1.Service{}
+	assertObjectExists(t, live, key, after)
+	owner := metav1.GetControllerOf(after)
+	if after.UID != service.UID || after.ResourceVersion != beforeVersion || owner == nil || owner.UID != foreignOwnerUID {
+		t.Fatalf("foreign Service changed: UID %q, resourceVersion %q, owner %v", after.UID, after.ResourceVersion, owner)
 	}
 }
 
