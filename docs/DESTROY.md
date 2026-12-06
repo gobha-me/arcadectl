@@ -86,11 +86,11 @@ and the destroy admin. Unsafe mode cannot supply a backup reference; it
 cannot be selected by editing a verified request. An unproven original UID
 for a decommissioned world is not sufficient authority for an unsafe destroy.
 
-Confirmation has a cutoff. API admission accepts a first
-`spec.confirmationChallenge` only while `spec.cancelRequested` is false and
-the request is not terminal (`Succeeded`, `Failed`, or `Cancelled`). A
-confirmation that arrives late, after cancellation or completion, is rejected
-with `confirmation cannot be newly supplied after cancellation is requested or
+Confirmation in either mode has a cutoff. API admission accepts a first
+`spec.confirmationChallenge` only when `spec.cancelRequested` is false both
+before and after the update and the request is not terminal (`Succeeded`,
+`Failed`, or `Cancelled`). A confirmation that arrives late, after
+cancellation or completion, is rejected with `confirmation cannot be newly supplied after cancellation is requested or
 destroy completes`. The rejected update leaves the spec, generation, and
 terminal status unchanged. An existing confirmation may still be followed by
 cancellation before the first journal entry. Metadata-only and idempotent
@@ -101,10 +101,17 @@ terminal, but `status.observedGeneration` is behind `metadata.generation`
 because a late confirmation was admitted after it settled. The controller
 does not rewrite terminal status to hide this. Installer cold validation keeps
 requiring terminal status at the exact current generation, so it refuses
-while such a record exists. If the stale record is `Cancelled` or `Failed`, it
-has no deletion journal and no claims were deleted, so delete the record and
-let the controller remove its finalizer. Create a new request if destruction
-is still wanted.
+while such a record exists. For an already-stale `Cancelled` or `Failed`
+record, first verify that its deletion journal is empty and that every exact
+target PVC still exists with the recorded UID and is not being deleted.
+Current admission requires an empty journal for these terminal phases.
+Only after verifying those conditions should an administrator delete the
+stale request and allow the controller to perform normal finalizer cleanup.
+If a legacy record has journal entries, a claim is missing or has changed
+identity, or the storage state is uncertain, preserve the record and
+investigate the journal, actual PVC and backing-volume state, and available
+backup before deciding on recovery. Do not discard recovery evidence or
+bypass finalizers or the installer's generation check.
 
 Cancellation is allowed before the first PVC journal entry. Once deletion
 starts, the controller retains its finalizer and retry record until all exact

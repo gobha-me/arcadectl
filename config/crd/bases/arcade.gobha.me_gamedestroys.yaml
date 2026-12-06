@@ -613,8 +613,9 @@ spec:
         - message: confirmation cannot be newly supplied after cancellation is requested
             or destroy completes; create a new request
           rule: has(oldSelf.spec.confirmationChallenge) || !has(self.spec.confirmationChallenge)
-            || (!self.spec.cancelRequested && (!has(oldSelf.status) || !has(oldSelf.status.phase)
-            || !(oldSelf.status.phase in ['Succeeded', 'Failed', 'Cancelled'])))
+            || (!oldSelf.spec.cancelRequested && !self.spec.cancelRequested && (!has(oldSelf.status)
+            || !has(oldSelf.status.phase) || !(oldSelf.status.phase in ['Succeeded',
+            'Failed', 'Cancelled'])))
         - message: repository verification is only available in verified-backup mode
           rule: '!has(self.status) || !has(self.status.phase) || self.status.phase
             != ''Verifying'' || self.spec.mode == ''VerifiedBackup'''
