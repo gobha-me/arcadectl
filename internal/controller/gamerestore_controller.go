@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	arcadev1alpha1 "github.com/gobha-me/arcadectl/api/v1alpha1"
@@ -751,15 +752,29 @@ func (r *GameRestoreReconciler) reconcileRestoreCandidates(ctx context.Context, 
 func isTransientRestoreCandidateError(err error) bool {
 	var status apierrors.APIStatus
 	var networkErr net.Error
-	var networkOpErr *net.OpError
 	var dnsErr *net.DNSError
-	// Transport failures such as an unreachable network can be retryable
-	// even when Go does not report a timeout.
-	return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
-		apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err) || apierrors.IsTooManyRequests(err) ||
-		errors.As(err, &status) && status.Status().Code == http.StatusRequestTimeout ||
-		errors.As(err, &networkOpErr) || errors.As(err, &networkErr) && networkErr.Timeout() ||
+	if apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
+		apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err) || apierrors.IsTooManyRequests(err) {
+		return true
+	}
+	if errors.As(err, &status) {
+		// API gateways can return a transient HTTP status without a
+		// recognized Kubernetes StatusReason.
+		switch status.Status().Code {
+		case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+			http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		default:
+			return false
+		}
+	}
+	// Retry known transport failures, including routing failures that Go
+	// does not report as timeouts. A net.OpError alone may wrap a permanent
+	// failure (such as a permission error) and is not sufficient.
+	return errors.As(err, &networkErr) && networkErr.Timeout() ||
 		errors.As(err, &dnsErr) && dnsErr.IsTemporary ||
+		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETDOWN) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || utilnet.IsProbableEOF(err) ||
 		utilnet.IsConnectionReset(err) || utilnet.IsConnectionRefused(err) || utilnet.IsHTTP2ConnectionLost(err)
 }
