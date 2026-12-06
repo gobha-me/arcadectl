@@ -338,6 +338,76 @@ func TestReconcileMissingLivePlayerServiceDoesNotReuseCachedIngress(t *testing.T
 	}
 }
 
+// A cache miss must not cause an attempted create when the current live Service
+// already exists and has eligible ingress.
+func TestReconcilePlayerServiceCacheMissWithLiveIngress(t *testing.T) {
+	t.Parallel()
+	r, live, cache, request := readyPlayerServiceFixture(t)
+	key := request.NamespacedName
+	cache.missing = true
+	service := &corev1.Service{}
+	assertObjectExists(t, live, key, service)
+	const currentAddress = "192.0.2.42"
+	service.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: currentAddress}}
+	if err := live.Status().Update(t.Context(), service); err != nil {
+		t.Fatalf("update live ingress: %v", err)
+	}
+
+	if _, err := r.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("reconcile with cached Service missing: %v", err)
+	}
+	if !cache.applied {
+		t.Error("reconcile did not apply the existing live player Service")
+	}
+	assertPhase(t, live, key, arcade.PhaseReady, metav1.ConditionTrue, arcade.ReasonReady)
+	assertCondition(t, live, key, arcade.ConditionNetworkReady, metav1.ConditionTrue, arcade.ReasonPlayerEndpointReady)
+	assertPlayerServiceEndpoints(t, live, key, arcade.ObservedEndpoint{
+		Name: "game", Protocol: "UDP", Address: currentAddress, Port: 34197,
+	})
+	assertObjectExists(t, live, key, service)
+	if service.UID != cache.service.UID {
+		t.Fatalf("live Service UID = %q, want %q", service.UID, cache.service.UID)
+	}
+}
+
+func TestReconcilePlayerServiceDisappearsBeforeApply(t *testing.T) {
+	t.Parallel()
+	r, live, cache, request := readyPlayerServiceFixture(t)
+	key := request.NamespacedName
+	deleted := false
+	cache.beforeApply = func(ctx context.Context) {
+		service := &corev1.Service{}
+		assertObjectExists(t, live, key, service)
+		if err := live.Delete(ctx, service); err != nil {
+			t.Fatalf("delete player Service before Apply: %v", err)
+		}
+		deleted = true
+	}
+
+	if _, err := r.Reconcile(t.Context(), request); err == nil {
+		t.Error("reconcile accepted Apply after the observed player Service disappeared")
+	}
+	if !deleted {
+		t.Fatal("fixture did not delete the Service during Apply")
+	}
+	assertPlayerServiceEndpoints(t, live, key)
+	assertCondition(t, live, key, arcade.ConditionNetworkReady, metav1.ConditionFalse, arcade.ReasonNetworkOperationFailed)
+	assertPhase(t, live, key, arcade.PhaseFailed, metav1.ConditionFalse, arcade.ReasonReconcileFailed)
+	if err := live.Get(t.Context(), key, &corev1.Service{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("Service after failed Apply: want NotFound, got %v", err)
+	}
+
+	cache.beforeApply = nil
+	if _, err := r.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("reconcile after player Service disappeared: %v", err)
+	}
+	assertPlayerServiceEndpoints(t, live, key)
+	assertPhase(t, live, key, arcade.PhaseStarting, metav1.ConditionFalse, arcade.ReasonPlayerEndpointPending)
+	assertCondition(t, live, key, arcade.ConditionNetworkReady, metav1.ConditionFalse, arcade.ReasonPlayerEndpointPending)
+	assertCondition(t, live, key, arcade.ConditionWorkloadReady, metav1.ConditionTrue, arcade.ReasonWorkloadAvailable)
+	assertCondition(t, live, key, arcade.ConditionStorageReady, metav1.ConditionTrue, arcade.ReasonClaimsReady)
+}
+
 type playerServiceInitialReadFailure struct {
 	client.Reader
 	key       client.ObjectKey
@@ -357,12 +427,16 @@ func (r *playerServiceInitialReadFailure) Get(ctx context.Context, key client.Ob
 type playerServiceCache struct {
 	client.Client
 	service     *corev1.Service
+	missing     bool
 	beforeApply func(context.Context)
 	applied     bool
 }
 
 func (c *playerServiceCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 	if service, ok := obj.(*corev1.Service); ok && key == client.ObjectKeyFromObject(c.service) {
+		if c.missing {
+			return apierrors.NewNotFound(corev1.Resource("services"), key.Name)
+		}
 		*service = *c.service.DeepCopy()
 		return nil
 	}
