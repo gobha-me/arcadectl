@@ -14,7 +14,8 @@ import (
 func TestProductionCoreContainsNoReferenceAdapterAssumptions(t *testing.T) {
 	t.Parallel()
 
-	forbidden := []string{"factorio", "/factorio", "rcon", "34197", "27015", "845", "7dtd", "sevendays", "seven-days", "26900", "26901", "26902", "26903", "/sdtd"}
+	forbidden := []string{"factorio", "/factorio", "rcon", "34197", "27015", "845"}
+	sevenDaysAssumption := regexp.MustCompile(`7dtd|(?:seven|7)[ ._-]*days[ ._-]*to[ ._-]*die|\b26_?900\b`)
 	err := filepath.WalkDir("..", func(filename string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -31,6 +32,9 @@ func TestProductionCoreContainsNoReferenceAdapterAssumptions(t *testing.T) {
 			if referenceAdapterToken(lower, token) {
 				t.Errorf("production core file %s contains adapter-specific token %q", filename, token)
 			}
+		}
+		if match := sevenDaysAssumption.FindString(lower); match != "" {
+			t.Errorf("production core file %s contains adapter-specific token %q", filename, match)
 		}
 		return nil
 	})

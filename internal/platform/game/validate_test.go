@@ -5,6 +5,7 @@ package game
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -107,24 +108,31 @@ func TestDefinitionValidate(t *testing.T) {
 func TestDefinitionEndpointPortPairsAtBounds(t *testing.T) {
 	t.Parallel()
 
+	player := Endpoint{Name: "players", Protocol: ProtocolTCP, ContainerPort: 1, Scope: ScopePlayer}
+	discovery := Endpoint{Name: "discovery", Protocol: ProtocolUDP, ContainerPort: 1, Scope: ScopePlayer}
+	// These ports differ from port 1 in only the high bit.
+	fallback := Endpoint{Name: "fallback", Protocol: ProtocolTCP, ContainerPort: 32769, Scope: ScopePlayer}
+	broadcast := Endpoint{Name: "broadcast", Protocol: ProtocolUDP, ContainerPort: 32769, Scope: ScopePlayer}
 	admin := Endpoint{Name: "control", Protocol: ProtocolTCP, ContainerPort: 65535, Scope: ScopeAdmin}
 	internal := Endpoint{Name: "telemetry", Protocol: ProtocolUDP, ContainerPort: 65535, Scope: ScopeInternal}
 	definition := validDefinition()
-	definition.Endpoints[0].ContainerPort = 1
-	definition.Endpoints = append(definition.Endpoints, admin, internal,
-		Endpoint{Name: "discovery", Protocol: ProtocolUDP, ContainerPort: 1, Scope: ScopePlayer})
+	definition.Endpoints = []Endpoint{player, admin, fallback, internal, discovery, broadcast}
 	if err := definition.Validate(); err != nil {
-		t.Fatalf("Validate() rejected distinct TCP and UDP endpoints on ports 1 and 65535: %v", err)
+		t.Fatalf("Validate() rejected distinct TCP and UDP endpoints on ports 1, 32769, and 65535: %v", err)
 	}
 
 	for _, test := range []struct {
 		original Endpoint
 		scope    EndpointScope
 	}{
+		{original: player, scope: ScopeAdmin},
+		{original: discovery, scope: ScopeInternal},
+		{original: fallback, scope: ScopeInternal},
+		{original: broadcast, scope: ScopeAdmin},
 		{original: admin, scope: ScopeInternal},
 		{original: internal, scope: ScopeAdmin},
 	} {
-		t.Run(string(test.original.Protocol), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/%d", test.original.Protocol, test.original.ContainerPort), func(t *testing.T) {
 			collision := definition.Clone()
 			collision.Endpoints = append(collision.Endpoints, Endpoint{
 				Name:          "shadow",
@@ -134,9 +142,9 @@ func TestDefinitionEndpointPortPairsAtBounds(t *testing.T) {
 			})
 			err := collision.Validate()
 			if err == nil {
-				t.Fatalf("Validate() accepted shadow and %s sharing %s port 65535", test.original.Name, test.original.Protocol)
+				t.Fatalf("Validate() accepted shadow and %s sharing %s port %d", test.original.Name, test.original.Protocol, test.original.ContainerPort)
 			}
-			for _, detail := range []string{"shadow", test.original.Name, string(test.original.Protocol), "65535"} {
+			for _, detail := range []string{"shadow", test.original.Name, string(test.original.Protocol), fmt.Sprint(test.original.ContainerPort)} {
 				if !strings.Contains(err.Error(), detail) {
 					t.Errorf("Validate() error = %q, want it to identify %q", err, detail)
 				}

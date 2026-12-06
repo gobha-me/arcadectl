@@ -160,17 +160,18 @@ func TestObservedEndpointsUsesCertifiedPlayerAllowlist(t *testing.T) {
 func TestObservedEndpointsRequiresHealthyIngressPorts(t *testing.T) {
 	t.Parallel()
 
+	const port = 1234
 	desired := &corev1.Service{Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{
-		{Name: "players", Protocol: corev1.ProtocolTCP, Port: 1234, TargetPort: intstr.FromString("players")},
-		{Name: "game", Protocol: corev1.ProtocolUDP, Port: 34197, TargetPort: intstr.FromString("game")},
+		{Name: "players", Protocol: corev1.ProtocolTCP, Port: port, TargetPort: intstr.FromString("players")},
+		{Name: "game", Protocol: corev1.ProtocolUDP, Port: port, TargetPort: intstr.FromString("game")},
 	}}}
 	actual := desired.DeepCopy()
 	providerFailure := "UnsupportedProtocol"
 	actual.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{
 		IP: "192.0.2.10",
 		Ports: []corev1.PortStatus{
-			{Port: 1234, Protocol: corev1.ProtocolTCP},
-			{Port: 34197, Protocol: corev1.ProtocolUDP, Error: &providerFailure},
+			{Port: port, Protocol: corev1.ProtocolTCP},
+			{Port: port, Protocol: corev1.ProtocolUDP, Error: &providerFailure},
 		},
 	}}
 	if got := observedEndpoints(actual, desired); got != nil {
@@ -178,12 +179,16 @@ func TestObservedEndpointsRequiresHealthyIngressPorts(t *testing.T) {
 	}
 
 	actual.Status.LoadBalancer.Ingress[0].Ports[1].Error = nil
-	if got := observedEndpoints(actual, desired); len(got) != 2 {
-		t.Fatalf("healthy load-balancer ports produced endpoints: %#v", got)
+	want := []arcadev1alpha1.ObservedEndpoint{
+		{Name: "game", Protocol: "UDP", Address: "192.0.2.10", Port: port},
+		{Name: "players", Protocol: "TCP", Address: "192.0.2.10", Port: port},
+	}
+	if got := observedEndpoints(actual, desired); !slices.Equal(got, want) {
+		t.Fatalf("healthy load-balancer ports produced endpoints %#v, want %#v", got, want)
 	}
 
 	actual.Status.LoadBalancer.Ingress[0].Ports = append(actual.Status.LoadBalancer.Ingress[0].Ports,
-		corev1.PortStatus{Port: 34197, Protocol: corev1.ProtocolUDP, Error: &providerFailure})
+		corev1.PortStatus{Port: port, Protocol: corev1.ProtocolUDP, Error: &providerFailure})
 	if got := observedEndpoints(actual, desired); got != nil {
 		t.Fatalf("ambiguous healthy and failed load-balancer port produced endpoints: %#v", got)
 	}
