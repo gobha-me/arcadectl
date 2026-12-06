@@ -348,3 +348,53 @@ func TestUIRejectedHEADNeverWritesBodyOrReadsAPI(t *testing.T) {
 		})
 	}
 }
+
+// A completed read must release its child timeout context immediately,
+// regardless of the response, without ending the browser's request context.
+func TestUIHandlerReleasesCompletedReadContext(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+	}{
+		{"successful read", nil, http.StatusOK},
+		{"failed read", &adminclient.Error{Code: "unavailable"}, http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+			var readContext context.Context
+			handler := &uiHandler{
+				host:    request.Host,
+				timeout: time.Minute,
+				client: uiReadFunc(func(ctx context.Context, path string, out any) (string, error) {
+					readContext = ctx
+					if path != "/v1/servers" {
+						t.Error("unexpected list route")
+					}
+					if ctx.Err() != nil {
+						t.Error("read context ended before the API read")
+					}
+					if tc.err == nil {
+						list, ok := out.(*adminv1.ServerList)
+						if !ok {
+							t.Fatal("status read did not request a server list")
+						}
+						*list = adminv1.ServerList{Version: "v1", Items: []adminv1.Server{}}
+					}
+					return "", tc.err
+				}),
+			}
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != tc.status {
+				t.Fatalf("status = %d, want %d", response.Code, tc.status)
+			}
+			if readContext == nil || !errors.Is(readContext.Err(), context.Canceled) {
+				t.Error("completed API read did not release its child context")
+			}
+			if err := request.Context().Err(); err != nil {
+				t.Errorf("completed API read canceled the browser request: %v", err)
+			}
+		})
+	}
+}

@@ -8,9 +8,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -127,4 +130,45 @@ func uiAnnouncedAddress(t *testing.T, format, output string) string {
 		t.Fatal("UI did not announce a bound IPv4 loopback address")
 	}
 	return endpoint.Host
+}
+
+// Use the first invocation's OS-selected port rather than a hardcoded port,
+// then exercise the documented explicit-listen invocation on restart.
+func TestUICommandRestartsOnRequestedPort(t *testing.T) {
+	fixture := newUIFixture(t)
+	var address, listenerURL string
+	before := len(fixture.snapshot())
+	checkPage := func(t *testing.T, endpoint string) {
+		t.Helper()
+		status, headers, body := uiRequest(t, http.MethodGet, endpoint, "")
+		assertUIHeaders(t, headers)
+		fixture.assertSafe(t, body+fmt.Sprint(headers))
+		if status != http.StatusOK || !strings.Contains(body, "<td>factory</td>") {
+			t.Fatalf("status page returned %d, want 200 with the fixture server", status)
+		}
+	}
+	if !t.Run("initial listener", func(t *testing.T) {
+		listenerURL = fixture.start(t, false)
+		address = uiAnnouncedAddress(t, "human", listenerURL)
+		checkPage(t, listenerURL)
+		// The fixture's subtest cleanup interrupts and joins the command.
+	}) {
+		return
+	}
+
+	if !t.Run("restart on the original port", func(t *testing.T) {
+		restartedURL := fixture.start(t, true, "--listen", address)
+		if restartedURL != listenerURL {
+			t.Fatal("restarted UI did not honor the explicit listen address")
+		}
+		checkPage(t, restartedURL)
+	}) {
+		return
+	}
+	if want := []string{"GET /v1/auth/self", "GET /v1/servers", "GET /v1/auth/self", "GET /v1/servers"}; !slices.Equal(fixture.snapshot()[before:], want) {
+		t.Error("each invocation must verify the saved context once and read the list only on demand")
+	}
+	if fixture.mutationCount() != 0 {
+		t.Error("restarting the read-only listener mutated the API")
+	}
 }

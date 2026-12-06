@@ -124,3 +124,32 @@ func TestUICommandRejectsUnexpectedArgumentsBeforeAPIAccess(t *testing.T) {
 		})
 	}
 }
+
+// The UI is another client of server status, not a separate context selector.
+// An unknown explicit context must fail even when a valid current one exists.
+func TestUICommandMissingContextMatchesServerStatus(t *testing.T) {
+	fixture := newUIFixture(t)
+	if code, _, _ := fixture.run(t, "context", "use", "ui-fixture"); code != 0 {
+		t.Fatal("could not select the current context")
+	}
+	before := len(fixture.snapshot())
+	prefix := []string{"--context", "missing-ui-context", "--output", "json", "--timeout", "2s"}
+	wantExit, wantOut, wantDiagnostic := fixture.run(t, append(slices.Clone(prefix), "server", "status")...)
+	if wantExit == 0 || wantOut != "" || wantDiagnostic == "" {
+		t.Fatal("server status did not reject the missing context")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var out, stderr bytes.Buffer
+	gotExit := cli.Run(ctx, append(slices.Clone(prefix), "ui"), cli.Options{
+		Out: &out, Err: &stderr, ConfigDir: fixture.config, StateDir: fixture.state,
+	})
+	fixture.assertSafe(t, out.String()+stderr.String())
+	if gotExit != wantExit || stderr.String() != wantDiagnostic {
+		t.Errorf("UI missing-context exit = %d, want same exit and diagnostic as server status (%d)", gotExit, wantExit)
+	}
+	if out.Len() != 0 || len(fixture.snapshot()) != before {
+		t.Fatal("missing explicit context announced a listener or fell back to the current context")
+	}
+}
