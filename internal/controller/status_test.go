@@ -160,6 +160,47 @@ func TestObservedEndpointsUsesCertifiedPlayerAllowlist(t *testing.T) {
 func TestObservedEndpointsRequiresHealthyIngressPorts(t *testing.T) {
 	t.Parallel()
 
+	desired := &corev1.Service{Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{
+		{Name: "players", Protocol: corev1.ProtocolTCP, Port: 1234, TargetPort: intstr.FromString("players")},
+		{Name: "game", Protocol: corev1.ProtocolUDP, Port: 34197, TargetPort: intstr.FromString("game")},
+	}}}
+	actual := desired.DeepCopy()
+	providerFailure := "UnsupportedProtocol"
+	actual.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{
+		IP: "192.0.2.10",
+		Ports: []corev1.PortStatus{
+			{Port: 1234, Protocol: corev1.ProtocolTCP},
+			{Port: 34197, Protocol: corev1.ProtocolUDP, Error: &providerFailure},
+		},
+	}}
+	if got := observedEndpoints(actual, desired); got != nil {
+		t.Fatalf("failed load-balancer port produced endpoints: %#v", got)
+	}
+
+	actual.Status.LoadBalancer.Ingress[0].Ports[1].Error = nil
+	if got := observedEndpoints(actual, desired); len(got) != 2 {
+		t.Fatalf("healthy load-balancer ports produced endpoints: %#v", got)
+	}
+
+	actual.Status.LoadBalancer.Ingress[0].Ports = append(actual.Status.LoadBalancer.Ingress[0].Ports,
+		corev1.PortStatus{Port: 34197, Protocol: corev1.ProtocolUDP, Error: &providerFailure})
+	if got := observedEndpoints(actual, desired); got != nil {
+		t.Fatalf("ambiguous healthy and failed load-balancer port produced endpoints: %#v", got)
+	}
+	actual.Status.LoadBalancer.Ingress[0].Ports[2].Error = nil
+	if got := observedEndpoints(actual, desired); got != nil {
+		t.Fatalf("duplicate healthy load-balancer port produced endpoints: %#v", got)
+	}
+
+	actual.Status.LoadBalancer.Ingress[0].Ports = actual.Status.LoadBalancer.Ingress[0].Ports[:1]
+	if got := observedEndpoints(actual, desired); got != nil {
+		t.Fatalf("partially reported load-balancer ports produced endpoints: %#v", got)
+	}
+}
+
+func TestObservedEndpointsRequiresHealthySharedIngressPorts(t *testing.T) {
+	t.Parallel()
+
 	const port = 1234
 	desired := &corev1.Service{Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{
 		{Name: "players", Protocol: corev1.ProtocolTCP, Port: port, TargetPort: intstr.FromString("players")},
