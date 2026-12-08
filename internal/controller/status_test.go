@@ -198,6 +198,52 @@ func TestObservedEndpointsRequiresHealthyIngressPorts(t *testing.T) {
 	}
 }
 
+func TestObservedEndpointsRequiresHealthySharedIngressPorts(t *testing.T) {
+	t.Parallel()
+
+	const port = 1234
+	desired := &corev1.Service{Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{
+		{Name: "players", Protocol: corev1.ProtocolTCP, Port: port, TargetPort: intstr.FromString("players")},
+		{Name: "game", Protocol: corev1.ProtocolUDP, Port: port, TargetPort: intstr.FromString("game")},
+	}}}
+	actual := desired.DeepCopy()
+	providerFailure := "UnsupportedProtocol"
+	actual.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{
+		IP: "192.0.2.10",
+		Ports: []corev1.PortStatus{
+			{Port: port, Protocol: corev1.ProtocolTCP},
+			{Port: port, Protocol: corev1.ProtocolUDP, Error: &providerFailure},
+		},
+	}}
+	if got := observedEndpoints(actual, desired); got != nil {
+		t.Fatalf("failed load-balancer port produced endpoints: %#v", got)
+	}
+
+	actual.Status.LoadBalancer.Ingress[0].Ports[1].Error = nil
+	want := []arcadev1alpha1.ObservedEndpoint{
+		{Name: "game", Protocol: "UDP", Address: "192.0.2.10", Port: port},
+		{Name: "players", Protocol: "TCP", Address: "192.0.2.10", Port: port},
+	}
+	if got := observedEndpoints(actual, desired); !slices.Equal(got, want) {
+		t.Fatalf("healthy load-balancer ports produced endpoints %#v, want %#v", got, want)
+	}
+
+	actual.Status.LoadBalancer.Ingress[0].Ports = append(actual.Status.LoadBalancer.Ingress[0].Ports,
+		corev1.PortStatus{Port: port, Protocol: corev1.ProtocolUDP, Error: &providerFailure})
+	if got := observedEndpoints(actual, desired); got != nil {
+		t.Fatalf("ambiguous healthy and failed load-balancer port produced endpoints: %#v", got)
+	}
+	actual.Status.LoadBalancer.Ingress[0].Ports[2].Error = nil
+	if got := observedEndpoints(actual, desired); got != nil {
+		t.Fatalf("duplicate healthy load-balancer port produced endpoints: %#v", got)
+	}
+
+	actual.Status.LoadBalancer.Ingress[0].Ports = actual.Status.LoadBalancer.Ingress[0].Ports[:1]
+	if got := observedEndpoints(actual, desired); got != nil {
+		t.Fatalf("partially reported load-balancer ports produced endpoints: %#v", got)
+	}
+}
+
 func TestCanonicalEndpointsAreDeterministic(t *testing.T) {
 	t.Parallel()
 
