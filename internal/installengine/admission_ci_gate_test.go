@@ -252,7 +252,7 @@ test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainer
 	if checks.Name != "Go and policy checks" || checks.RunsOn != "ubuntu-24.04" || checks.TimeoutMinutes != 45 || len(checks.Env) != 2 || checks.Env["GOMAXPROCS"] != "2" || checks.Env["GOMEMLIMIT"] != "1GiB" || len(checks.Steps) != 10 {
 		t.Fatal("independent policy checks changed their runner, budget, environment or complete step set")
 	}
-	if checks.Steps[0].Uses != "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" || len(checks.Steps[0].With) != 1 || checks.Steps[1].Uses != "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e" || checks.Steps[1].With["go-version-file"] != "go.mod" || checks.Steps[1].With["cache"] != true || len(checks.Steps[1].With) != 2 {
+	if checks.Steps[0].Uses != "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" || len(checks.Steps[0].With) != 1 || checks.Steps[1].Uses != "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5" || checks.Steps[1].With["go-version-file"] != "go.mod" || checks.Steps[1].With["cache"] != true || len(checks.Steps[1].With) != 2 {
 		t.Fatal("independent policy checks changed pinned checkout or Go setup")
 	}
 	for index, step := range checks.Steps {
@@ -290,7 +290,7 @@ test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainer
 	if diagnostics.If != "" || diagnostics.ContinueOnError != nil || len(diagnostics.Needs) != 0 || diagnostics.TimeoutMinutes != 20 || diagnostics.Strategy.FailFast == nil || *diagnostics.Strategy.FailFast || !slices.Equal(diagnostics.Strategy.Matrix.Check, wantDiagnosticChecks) || diagnostics.Env["GOMAXPROCS"] != "2" || diagnostics.Env["GOMEMLIMIT"] != "1GiB" || !slices.Equal(diagnosticRuns, wantDiagnosticRuns) || !slices.Contains(gate.Needs, "installer-diagnostics") || len(diagnostics.Steps) != 9 {
 		t.Fatal("early CLI/diagnostic controls are missing, unbounded or gated behind native lifecycle")
 	}
-	if diagnostics.Steps[0].Uses != "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" || diagnostics.Steps[1].Uses != "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e" || diagnostics.Steps[1].With["go-version-file"] != "go.mod" || diagnostics.Steps[1].With["cache"] != true {
+	if diagnostics.Steps[0].Uses != "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" || diagnostics.Steps[1].Uses != "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5" || diagnostics.Steps[1].With["go-version-file"] != "go.mod" || diagnostics.Steps[1].With["cache"] != true {
 		t.Fatal("early diagnostics changed pinned source/build setup")
 	}
 	baseline := workflow.Jobs["kind-install-baseline"]
@@ -326,7 +326,7 @@ test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainer
 			t.Fatal("complete API-server suite can skip, tolerate failure or override its environment")
 		}
 	}
-	if envtest.Steps[0].Uses != "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" || envtest.Steps[1].Uses != "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e" || envtest.Steps[1].With["go-version-file"] != "go.mod" || envtest.Steps[1].With["cache"] != true || envtest.Steps[2].Run != wantEnvtestRun || nativeSuiteRuns != 1 {
+	if envtest.Steps[0].Uses != "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" || envtest.Steps[1].Uses != "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5" || envtest.Steps[1].With["go-version-file"] != "go.mod" || envtest.Steps[1].With["cache"] != true || envtest.Steps[2].Run != wantEnvtestRun || nativeSuiteRuns != 1 {
 		t.Fatal("complete API-server suite changed pinned setup or fresh full-suite execution")
 	}
 	makefile, err := os.ReadFile("../../Makefile")
