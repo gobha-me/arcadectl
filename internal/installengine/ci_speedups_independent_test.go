@@ -165,7 +165,7 @@ func checkCISpeedupsDiagnosticsMatrix(job ciSpeedupsJob) error {
 	if job.Steps[0].Uses != "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" || job.Steps[0].With["ref"] != "${{ github.event.pull_request.head.sha || github.sha }}" || job.Steps[0].If != "" || job.Steps[0].ContinueOnError != nil || job.Steps[0].Run != "" {
 		return fmt.Errorf("diagnostics checkout step altered")
 	}
-	if job.Steps[1].Uses != "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e" || job.Steps[1].With["go-version-file"] != "go.mod" || job.Steps[1].With["cache"] != true || job.Steps[1].If != "" || job.Steps[1].ContinueOnError != nil || job.Steps[1].Run != "" {
+	if job.Steps[1].Uses != "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5" || job.Steps[1].With["go-version-file"] != "go.mod" || job.Steps[1].With["cache"] != true || job.Steps[1].If != "" || job.Steps[1].ContinueOnError != nil || job.Steps[1].Run != "" {
 		return fmt.Errorf("diagnostics setup-go step altered")
 	}
 	for i, checkName := range wantChecks {
