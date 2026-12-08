@@ -4,9 +4,13 @@
 package catalog
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gobha-me/arcadectl/internal/games/factorio"
+	"github.com/gobha-me/arcadectl/internal/games/synthetic"
+	"github.com/gobha-me/arcadectl/internal/platform/game"
 )
 
 func TestBuiltinsContainsOnlyCertifiedAdapters(t *testing.T) {
@@ -28,6 +32,62 @@ func TestCatalogRejectsDuplicates(t *testing.T) {
 	definition := factorio.Definition()
 	if _, err := New(definition, definition); err == nil {
 		t.Fatal("New() accepted duplicate game identifiers")
+	}
+}
+
+func TestCatalogValidatesEndpointPortsPerDefinition(t *testing.T) {
+	t.Parallel()
+
+	first := synthetic.Definition()
+	port := first.Endpoints[0].ContainerPort
+	first.Endpoints = append(first.Endpoints, game.Endpoint{
+		Name: "datagrams", Protocol: game.ProtocolUDP, ContainerPort: port, Scope: game.ScopePlayer,
+	})
+	second := first.Clone()
+	second.ID = "another-game"
+
+	catalog, err := New(first, second)
+	if err != nil {
+		t.Fatalf("New() rejected shared TCP/UDP ports in separate definitions: %v", err)
+	}
+	for _, definition := range []game.Definition{first, second} {
+		installed, err := catalog.Get(definition.ID)
+		if err != nil {
+			t.Fatalf("Get(%q) error = %v", definition.ID, err)
+		}
+		if !slices.Equal(installed.Endpoints, definition.Endpoints) {
+			t.Errorf("Get(%q) endpoints = %#v, want %#v", definition.ID, installed.Endpoints, definition.Endpoints)
+		}
+	}
+
+	for _, test := range []struct {
+		name     string
+		endpoint game.Endpoint
+	}{
+		{
+			name: "UDP collision with player endpoint",
+			endpoint: game.Endpoint{
+				Name: "duplicate", Protocol: game.ProtocolUDP, ContainerPort: port, Scope: game.ScopeInternal,
+			},
+		},
+		{
+			name: "16-character admin name",
+			endpoint: game.Endpoint{
+				Name: "admin-control-v2", Protocol: game.ProtocolTCP, ContainerPort: port + 1, Scope: game.ScopeAdmin,
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			invalid := second.Clone()
+			invalid.Endpoints = append(invalid.Endpoints, test.endpoint)
+			catalog, err := New(first, invalid)
+			if err == nil || !strings.Contains(err.Error(), invalid.ID) || !strings.Contains(err.Error(), test.endpoint.Name) {
+				t.Fatalf("New() error = %v, want it to identify game %q and endpoint %q", err, invalid.ID, test.endpoint.Name)
+			}
+			if catalog != nil {
+				t.Fatal("New() returned a partial catalog for an invalid definition")
+			}
+		})
 	}
 }
 
