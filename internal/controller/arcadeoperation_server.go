@@ -56,7 +56,7 @@ func (r *ArcadeOperationReconciler) reconcileOperationServer(ctx context.Context
 		}
 		return operationError("target_changed")
 	}
-	data, err := r.operationServerData(ctx, server)
+	data, err := r.operationTargetData(ctx, o, server)
 	if err != nil {
 		return err
 	}
