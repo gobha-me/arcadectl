@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1509,5 +1510,107 @@ func assertCondition(t *testing.T, kubeClient client.Client, key types.Namespace
 	condition := meta.FindStatusCondition(server.Status.Conditions, conditionType)
 	if condition == nil || condition.Status != status || condition.Reason != reason || condition.ObservedGeneration != server.Generation {
 		t.Fatalf("%s condition = %#v, want status %q reason %q generation %d", conditionType, condition, status, reason, server.Generation)
+	}
+}
+
+func TestDigitLeadingPlayerServiceLifecycle(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "fresh"
+		if legacy {
+			name = "legacy"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			server := controllerTestServer(arcadev1alpha1.DesiredStateRunning)
+			server.Name = "7days"
+			plan, err := platformkube.Build(server, factorio.Definition())
+			if err != nil {
+				t.Fatal(err)
+			}
+			claim := plannedBoundClaim(t, server, "original-world-uid")
+			objects := []client.Object{server, claim}
+			if legacy {
+				service := plan.PlayerService.DeepCopy()
+				service.Name, service.UID = server.Name, "legacy-service-uid"
+				service.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: originalPlayerAddress}}
+				deployment := plan.Workload.DeepCopy()
+				deployment.UID, deployment.Generation = "original-deployment-uid", 1
+				deployment.Status = appsv1.DeploymentStatus{
+					ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1,
+				}
+				objects = append(objects, service, deployment, plan.Configuration)
+			}
+			r, kube := newTestReconciler(t, objects...)
+			r.Client = interceptor.NewClient(kube.(client.WithWatch), interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if service, ok := obj.(*corev1.Service); ok {
+						if problems := validation.IsDNS1035Label(service.Name); len(problems) != 0 {
+							t.Fatalf("new Service rejected by the Kubernetes 1.35 default validator: %v", problems)
+						}
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			})
+			key := client.ObjectKeyFromObject(server)
+			reconcile := func() {
+				t.Helper()
+				if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			services := func() []corev1.Service {
+				t.Helper()
+				list := &corev1.ServiceList{}
+				if err := kube.List(ctx, list, client.InNamespace(server.Namespace)); err != nil {
+					t.Fatal(err)
+				}
+				return list.Items
+			}
+			reconcile()
+			running := services()
+			if len(running) != 1 || metav1.GetControllerOf(&running[0]) == nil || metav1.GetControllerOf(&running[0]).UID != server.UID {
+				t.Fatalf("expected one Service owned by the GameServer, got %+v", running)
+			}
+			if legacy {
+				if running[0].UID != "legacy-service-uid" || running[0].Name != server.Name {
+					t.Fatal("existing legacy Service identity changed")
+				}
+				assertPlayerServiceEndpoints(t, kube, key, arcadev1alpha1.ObservedEndpoint{
+					Name: "game", Protocol: "UDP", Address: originalPlayerAddress, Port: 34197,
+				})
+			} else if problems := validation.IsDNS1035Label(running[0].Name); len(problems) != 0 {
+				t.Fatalf("fresh Service rejected by the strict validator: %v", problems)
+			}
+
+			setIntent := func(state arcadev1alpha1.DesiredState) {
+				t.Helper()
+				if err := kube.Get(ctx, key, server); err != nil {
+					t.Fatal(err)
+				}
+				server.Spec.DesiredState = state
+				server.Generation++
+				if err := kube.Update(ctx, server); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setIntent(arcadev1alpha1.DesiredStateStopped)
+			reconcile()
+			reconcile()
+			assertPhase(t, kube, key, arcadev1alpha1.PhaseStopped, metav1.ConditionFalse, arcadev1alpha1.ReasonRuntimeStopped)
+			if got := services(); len(got) != 0 {
+				t.Fatalf("stop left player Services: %+v", got)
+			}
+			setIntent(arcadev1alpha1.DesiredStateRunning)
+			reconcile()
+			restarted := services()
+			if len(restarted) != 1 || restarted[0].Name != plan.PlayerService.Name || len(validation.IsDNS1035Label(restarted[0].Name)) != 0 {
+				t.Fatalf("start did not use the portable Service name: %+v", restarted)
+			}
+			current := &arcadev1alpha1.GameServer{}
+			assertObjectExists(t, kube, key, current)
+			if current.Status.ObservedData == nil || !reflect.DeepEqual(current.Status.ObservedData, exactReattach(claim)) {
+				t.Fatalf("restart changed the retained identity: %+v", current.Status.ObservedData)
+			}
+		})
 	}
 }

@@ -562,3 +562,24 @@ func TestOperationRetainedReadTransientRecheckIsRetryable(t *testing.T) {
 		t.Fatal("transient retained evidence lookup was reported as a permanent identity rejection")
 	}
 }
+
+func TestOperationDigitLeadingServerCreateAndStart(t *testing.T) {
+	server := operationTestServer(t)
+	server.Name = "7days"
+	t.Run("running create", func(t *testing.T) {
+		boundary, _, _, _ := operationFixture(t)
+		body := testCreateBody(`{"digest":"` + server.Spec.ImageDigest + `"}`)
+		body = strings.NewReplacer("factory", server.Name, "Stopped", "Running").Replace(body)
+		response := operationHTTP(boundary, "POST", "/v1/servers", "running-create-key", "*", body)
+		if response.Code != 202 {
+			t.Fatalf("create returned %d: %s", response.Code, response.Body.String())
+		}
+	})
+	t.Run("start from stopped", func(t *testing.T) {
+		boundary, _, _, _ := operationFixture(t, server)
+		response := operationHTTP(boundary, "POST", "/v1/servers/7days/start", "stopped-start-key", serverETag(server), `{"version":"v1"}`)
+		if response.Code != 202 {
+			t.Fatalf("start returned %d: %s", response.Code, response.Body.String())
+		}
+	})
+}
