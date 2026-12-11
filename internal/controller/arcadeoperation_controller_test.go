@@ -152,12 +152,12 @@ func TestArcadeOperationRestartUsesWriteAheadAttributableStopAndStart(t *testing
 	if err := r.Get(context.Background(), types.NamespacedName{Namespace: o.Namespace, Name: platformkube.DataOperationLeaseName(o.Status.Plan.Data.Identity)}, lease); err != nil {
 		t.Fatal(err)
 	}
-	if !receiptRuntimeAllowed(context.Background(), r.reader(), running, lease) {
+	if !receiptRuntimeAllowed(o, running, lease) {
 		t.Fatal("exact receipt settlement denied")
 	}
 	tampered := running.DeepCopy()
 	tampered.Spec.ImageDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	if receiptRuntimeAllowed(context.Background(), r.reader(), tampered, lease) {
+	if receiptRuntimeAllowed(o, tampered, lease) {
 		t.Fatal("changed full spec was authorized")
 	}
 	operationTestObserve(t, r, running)
@@ -165,11 +165,11 @@ func TestArcadeOperationRestartUsesWriteAheadAttributableStopAndStart(t *testing
 	if o.Status.Phase != arcade.OperationPhaseSucceeded {
 		t.Fatal("restart not settled")
 	}
-	if !receiptRuntimeAllowed(context.Background(), r.reader(), running, lease) {
+	if !receiptRuntimeAllowed(o, running, lease) {
 		t.Fatal("completed exact Running receipt lost runtime authority before fence release")
 	}
 	for _, changed := range []*arcade.GameServer{tampered, func() *arcade.GameServer { copy := running.DeepCopy(); copy.UID = "replacement"; return copy }(), func() *arcade.GameServer { copy := running.DeepCopy(); copy.Generation++; return copy }()} {
-		if receiptRuntimeAllowed(context.Background(), r.reader(), changed, lease) {
+		if receiptRuntimeAllowed(o, changed, lease) {
 			t.Fatal("completed receipt authorized a changed spec or identity")
 		}
 	}
