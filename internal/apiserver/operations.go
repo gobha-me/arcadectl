@@ -542,7 +542,11 @@ func (api *operationAPI) bind(ctx context.Context, action arcadev1.ArcadeOperati
 		request.Image.Resolution = resolution
 		server.Spec.ImageDigest = resolution.Digest
 	}
-	if _, err := platformkube.Build(server, definition); err != nil {
+	build := platformkube.Build
+	if action == arcadev1.OperationServerStop {
+		build = platformkube.BuildStopClaims
+	}
+	if _, err := build(server, definition); err != nil {
 		return rejectOperation(422, "validation_failed")
 	}
 	return nil

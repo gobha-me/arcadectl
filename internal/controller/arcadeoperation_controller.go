@@ -302,7 +302,7 @@ func (r *ArcadeOperationReconciler) planOperation(ctx context.Context, o *arcade
 		return nil, nil, operationError("target_changed")
 	}
 	plan.Server = request.Target.DeepCopy()
-	data, err := r.operationServerData(ctx, server)
+	data, err := r.operationServerData(ctx, server, o.Spec.Action)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -342,7 +342,7 @@ func (r *ArcadeOperationReconciler) planOperation(ctx context.Context, o *arcade
 	if operationServerAction(o.Spec.Action) {
 		copy := server.DeepCopy()
 		copy.Spec = intent
-		if r.validateOperationIntent(copy) != nil {
+		if o.Spec.Action != arcade.OperationServerStop && r.validateOperationIntent(copy) != nil {
 			return nil, nil, operationError("validation_failed")
 		}
 		frozen, err := operations.ServerIntent(intent)
@@ -421,7 +421,7 @@ func (r *ArcadeOperationReconciler) validateOperationIntent(server *arcade.GameS
 func operationExactServer(server *arcade.GameServer, reference *arcade.ExactGameServerReference) bool {
 	return reference != nil && reference.Namespace == nil && server.DeletionTimestamp.IsZero() && string(server.UID) == reference.UID && server.Name == reference.Name && server.Generation == reference.Generation && server.Spec.DesiredState == reference.DesiredState
 }
-func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, server *arcade.GameServer) (*arcade.RetainedDataReference, error) {
+func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, server *arcade.GameServer, action arcade.ArcadeOperationAction) (*arcade.RetainedDataReference, error) {
 	if r.Catalog == nil {
 		return nil, operationError("unsupported")
 	}
@@ -429,7 +429,11 @@ func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, ser
 	if err != nil {
 		return nil, operationError("unsupported")
 	}
-	plan, err := platformkube.Build(server, definition)
+	build := platformkube.Build
+	if action == arcade.OperationServerStop {
+		build = platformkube.BuildStopClaims
+	}
+	plan, err := build(server, definition)
 	if err != nil {
 		return nil, operationError("validation_failed")
 	}
