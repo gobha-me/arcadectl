@@ -974,13 +974,17 @@ func workloadAvailable(deployment *appsv1.Deployment) bool {
 		deployment.Status.UnavailableReplicas == 0
 }
 
+func workloadProgressDeadlineExceeded(condition appsv1.DeploymentCondition) bool {
+	return condition.Type == appsv1.DeploymentProgressing && condition.Status == corev1.ConditionFalse &&
+		condition.Reason == "ProgressDeadlineExceeded"
+}
+
 func terminalWorkloadFailure(deployment *appsv1.Deployment) string {
 	if deployment == nil || deployment.Status.ObservedGeneration < deployment.Generation {
 		return ""
 	}
 	for _, condition := range deployment.Status.Conditions {
-		if condition.Type == appsv1.DeploymentProgressing && condition.Status == corev1.ConditionFalse &&
-			condition.Reason == "ProgressDeadlineExceeded" {
+		if workloadProgressDeadlineExceeded(condition) {
 			return "exceeded its progress deadline; inspect Pod status, workload events, and image availability"
 		}
 		if condition.Type == appsv1.DeploymentReplicaFailure && condition.Status == corev1.ConditionTrue {

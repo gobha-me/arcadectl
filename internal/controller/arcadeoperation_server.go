@@ -15,8 +15,10 @@ import (
 	"github.com/gobha-me/arcadectl/internal/operations"
 	platformdata "github.com/gobha-me/arcadectl/internal/platform/data"
 	platformkube "github.com/gobha-me/arcadectl/internal/platform/kube"
+	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -93,6 +95,15 @@ func (r *ArcadeOperationReconciler) reconcileOperationServer(ctx context.Context
 		return nil
 	}
 	if !operationRuntimeObserved(server, intent.DesiredState, plan.Data) {
+		if o.Spec.Action == arcade.OperationServerStart && intent.DesiredState == arcade.DesiredStateRunning {
+			exceeded, err := r.operationStartDeadlineExceeded(ctx, server, plan.Data)
+			if err != nil {
+				return err
+			}
+			if exceeded {
+				return operationError(operationStartDeadlineCode)
+			}
+		}
 		if server.Status.Phase == arcade.PhaseFailed || o.Status.StartedAt != nil && r.now().Time.Sub(o.Status.StartedAt.Time) > 15*time.Minute {
 			return r.operationProgressGuidance(ctx, o, "api_unavailable")
 		}
@@ -110,6 +121,35 @@ func (r *ArcadeOperationReconciler) reconcileOperationServer(ctx context.Context
 		return r.Delete(ctx, server, client.Preconditions{UID: &uid, ResourceVersion: &rv})
 	}
 	return r.operationStatus(ctx, o, arcade.OperationPhaseSucceeded, nil)
+}
+
+const operationStartDeadlineCode = "workload_progress_deadline_exceeded"
+
+// A Failed GameServer can outlive a recovered rollout. Corroborate its current
+// failure against the live, controlled Deployment before settling the receipt.
+func (r *ArcadeOperationReconciler) operationStartDeadlineExceeded(ctx context.Context, server *arcade.GameServer, data *arcade.RetainedDataReference) (bool, error) {
+	workload := meta.FindStatusCondition(server.Status.Conditions, arcade.ConditionWorkloadReady)
+	if server.Status.Phase != arcade.PhaseFailed || server.Status.ObservedGeneration != server.Generation ||
+		workload == nil || workload.ObservedGeneration != server.Generation || workload.Status != metav1.ConditionFalse ||
+		workload.Reason != arcade.ReasonWorkloadUnavailable || !sameDataSelection(data, server.Status.ObservedData) {
+		return false, nil
+	}
+
+	deployment := &appsv1.Deployment{}
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(server), deployment); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	owner := metav1.OwnerReference{APIVersion: arcade.GroupVersion.String(), Kind: "GameServer", Name: server.Name, UID: server.UID}
+	if deployment.UID == "" || !deployment.DeletionTimestamp.IsZero() ||
+		requireControlledBy(deployment, owner) != nil || deployment.Status.ObservedGeneration != deployment.Generation {
+		return false, nil
+	}
+	for _, condition := range deployment.Status.Conditions {
+		if workloadProgressDeadlineExceeded(condition) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func operationTransition(o *arcade.ArcadeOperation, step string) *arcade.OperationServerTransition {
@@ -413,7 +453,14 @@ func (r *ArcadeOperationReconciler) releaseOperationLease(ctx context.Context, o
 func receiptRuntimeAllowed(ctx context.Context, reader client.Reader, server *arcade.GameServer, lease *coordinationv1.Lease) bool {
 	o := &arcade.ArcadeOperation{}
 	if reader.Get(ctx, types.NamespacedName{Namespace: server.Namespace, Name: lease.Annotations[operationReceiptNameAnnotation]}, o) != nil ||
-		string(o.UID) != lease.Labels[operationReceiptUIDLabel] || (!o.DeletionTimestamp.IsZero() && o.Status.Phase != arcade.OperationPhaseSucceeded) || (operationTerminal(o.Status.Phase) && o.Status.Phase != arcade.OperationPhaseSucceeded) || !operationServerAction(o.Spec.Action) || o.Status.Plan == nil || o.Status.Plan.ServerIntent == nil || !containsOperationFinalizer(o) {
+		string(o.UID) != lease.Labels[operationReceiptUIDLabel] || (!o.DeletionTimestamp.IsZero() && o.Status.Phase != arcade.OperationPhaseSucceeded) || !operationServerAction(o.Spec.Action) || o.Status.Plan == nil || o.Status.Plan.ServerIntent == nil || !containsOperationFinalizer(o) {
+		return false
+	}
+	// During cleanup, keep the exact failed start from triggering an implicit
+	// drain. A subsequent stop receipt owns the change to stopped intent.
+	if operationTerminal(o.Status.Phase) && o.Status.Phase != arcade.OperationPhaseSucceeded &&
+		!(o.Spec.Action == arcade.OperationServerStart && o.Status.Phase == arcade.OperationPhaseFailed &&
+			o.Status.Failure != nil && o.Status.Failure.Code == operationStartDeadlineCode) {
 		return false
 	}
 	intent, err := operations.ServerSpec(*o.Status.Plan.ServerIntent)
