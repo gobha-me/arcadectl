@@ -227,14 +227,14 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 	}
 	draining, drainErr := r.runtimeReplacementDraining(ctx, server, plan.Workload)
 	if drainErr != nil {
-		return ctrl.Result{}, r.reportFailure(ctx, server, progress, runtimeDrainFailure(drainErr))
+		return ctrl.Result{}, r.reportFailureWithData(ctx, server, progress, storage.data, runtimeDrainFailure(drainErr))
 	}
 	if draining {
 		setRuntimeStopping(progress)
-		return ctrl.Result{RequeueAfter: time.Second}, r.updateStatus(ctx, server, arcadev1alpha1.PhaseStopping, progress, nil)
+		return ctrl.Result{RequeueAfter: time.Second}, r.updateStatusWithData(ctx, server, arcadev1alpha1.PhaseStopping, progress, nil, storage.data)
 	}
 	if err := r.clearColdBackupMarkers(ctx, server, plan.DataClaims); err != nil {
-		return ctrl.Result{}, r.reportFailure(ctx, server, progress, newReconcileFailure(
+		return ctrl.Result{}, r.reportFailureWithData(ctx, server, progress, storage.data, newReconcileFailure(
 			arcadev1alpha1.ConditionStorageReady,
 			arcadev1alpha1.ReasonRetainedDataConflict,
 			"prior cold-backup evidence cannot be invalidated before runtime activation; inspect the exact retained claims",
@@ -252,7 +252,7 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 			err,
 			true,
 		)
-		return ctrl.Result{}, r.reportFailure(ctx, server, progress, failure)
+		return ctrl.Result{}, r.reportFailureWithData(ctx, server, progress, storage.data, failure)
 	}
 	progress.set(arcadev1alpha1.ConditionConfigurationReady, metav1.ConditionTrue, arcadev1alpha1.ReasonConfigurationReady,
 		"the current rendered game configuration is applied")
@@ -261,7 +261,7 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 	if err != nil {
 		if errors.Is(err, errRuntimeDraining) {
 			setRuntimeStopping(progress)
-			return ctrl.Result{RequeueAfter: time.Second}, r.updateStatus(ctx, server, arcadev1alpha1.PhaseStopping, progress, nil)
+			return ctrl.Result{RequeueAfter: time.Second}, r.updateStatusWithData(ctx, server, arcadev1alpha1.PhaseStopping, progress, nil, storage.data)
 		}
 		key := client.ObjectKeyFromObject(plan.Workload)
 		failure := newReconcileFailure(
@@ -271,7 +271,7 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 			err,
 			true,
 		)
-		return ctrl.Result{}, r.reportFailure(ctx, server, progress, failure)
+		return ctrl.Result{}, r.reportFailureWithData(ctx, server, progress, storage.data, failure)
 	}
 	available := workloadAvailable(deployment)
 	if failureMessage := terminalWorkloadFailure(deployment); failureMessage != "" {
@@ -283,7 +283,7 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 			errors.New("Deployment reported a terminal availability condition"),
 			false,
 		)
-		return ctrl.Result{}, r.reportFailure(ctx, server, progress, failure)
+		return ctrl.Result{}, r.reportFailureWithData(ctx, server, progress, storage.data, failure)
 	} else if available {
 		progress.set(arcadev1alpha1.ConditionWorkloadReady, metav1.ConditionTrue, arcadev1alpha1.ReasonWorkloadAvailable,
 			"the current singleton game workload is observed available")
@@ -301,7 +301,7 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 			err,
 			true,
 		)
-		return ctrl.Result{}, r.reportFailure(ctx, server, progress, failure)
+		return ctrl.Result{}, r.reportFailureWithData(ctx, server, progress, storage.data, failure)
 	}
 	endpoints := observedEndpoints(service, plan.PlayerService)
 	networkReady := len(endpoints) > 0
@@ -329,7 +329,7 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 		readyMessage = "waiting for the player Service to publish a certified reachable endpoint"
 	}
 	progress.set(arcadev1alpha1.ConditionReady, metav1.ConditionFalse, readyReason, readyMessage)
-	return ctrl.Result{}, r.updateStatus(ctx, server, phase, progress, nil)
+	return ctrl.Result{}, r.updateStatusWithData(ctx, server, phase, progress, nil, storage.data)
 }
 
 func (r *GameServerReconciler) dataOperationLocked(ctx context.Context, server *arcadev1alpha1.GameServer, dataIdentity string) (bool, *reconcileFailure) {
