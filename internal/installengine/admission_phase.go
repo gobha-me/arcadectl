@@ -368,7 +368,12 @@ func capturePhaseLeader(namespace string, lease *coordinationv1.Lease, state adm
 	// server assigns creation afterward. These clocks have no valid ordering
 	// constraint. Bookkeeping still requires acquire <= renew; acquisition and
 	// server creation stay in the immutable whole-row hash across renewals.
-	if !state.Executing || state.Deployment == nil || !installsafety.ControllerElectionBookkeeping(namespace, lease) || lease.CreationTimestamp.After(now.Add(time.Second)) || lease.Spec.RenewTime.After(now.Add(time.Second)) || now.Sub(lease.Spec.RenewTime.Time) > 15*time.Second {
+	if !state.Executing || state.Deployment == nil || lease == nil {
+		return zero, ErrAdmission
+	}
+	normalized := normalizeLeaseTimes(*lease)
+	lease = &normalized
+	if !installsafety.ControllerElectionBookkeeping(namespace, lease) || lease.CreationTimestamp.After(now.Add(time.Second)) || lease.Spec.RenewTime.After(now.Add(time.Second)) || now.Sub(lease.Spec.RenewTime.Time) > 15*time.Second {
 		return zero, ErrAdmission
 	}
 	var podUID, setUID types.UID
@@ -395,7 +400,7 @@ func capturePhaseLeader(namespace string, lease *coordinationv1.Lease, state adm
 		field := &copy.ManagedFields[index]
 		// Native field management and REST creation stamp independent times;
 		// creation is not a lower bound for the original managed-field stamp.
-		if field.Time == nil || field.Time.IsZero() || field.Time.Year() < 1 || field.Time.Year() > 9999 || field.Time.Time.After(now.Add(time.Second)) || field.Manager == "" || field.Operation != metav1.ManagedFieldsOperationUpdate || field.APIVersion != "coordination.k8s.io/v1" || field.Subresource != "" || field.FieldsType != "FieldsV1" || field.FieldsV1 == nil {
+		if field.Time == nil || field.Time.IsZero() || field.Time.UTC().Year() < 1 || field.Time.UTC().Year() > 9999 || field.Time.Time.After(now.Add(time.Second)) || field.Manager == "" || field.Operation != metav1.ManagedFieldsOperationUpdate || field.APIVersion != "coordination.k8s.io/v1" || field.Subresource != "" || field.FieldsType != "FieldsV1" || field.FieldsV1 == nil {
 			return zero, ErrAdmission
 		}
 		times[index] = field.Time.UTC().Format(time.RFC3339Nano)
