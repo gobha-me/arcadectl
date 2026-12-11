@@ -217,6 +217,15 @@ func operationFailure(code string) *arcade.OperationFailure {
 	case "invalid_reference":
 		message = "Exact retained-world or verified-backup evidence is unavailable."
 		action = "Reattach the exact retained world and create a fresh leave-stopped verified backup before destruction."
+	case "retained_world_required":
+		message = "Retained storage already occupies a generated claim name."
+		action = "Select the exact decommission receipt with --retained-world and submit a new create request."
+	case "storage_claim_conflict":
+		message = "An existing claim occupies a generated claim name."
+		action = "Inspect the conflicting claim and use a different server name for a fresh world."
+	case "retained_storage_conflict":
+		message = "The requested storage does not match the exact retained claims."
+		action = "Inspect the exact retained claims and use their observed --storage-class, size, and claim references before retrying."
 	case "secret_unavailable":
 		message = "The named immutable repository Secret metadata is unavailable."
 		action = "Create a valid immutable repository Secret and submit a new receipt."
@@ -269,8 +278,8 @@ func (r *ArcadeOperationReconciler) planOperation(ctx context.Context, o *arcade
 			intent.Storage.Reattach = plan.Data.DeepCopy()
 		}
 		server := &arcade.GameServer{ObjectMeta: metav1.ObjectMeta{Name: request.ServerName, Namespace: o.Namespace, UID: o.UID}, Spec: intent}
-		if r.validateOperationIntent(server) != nil {
-			return nil, nil, operationError("validation_failed")
+		if err := r.preflightOperationCreate(ctx, server); err != nil {
+			return nil, nil, err
 		}
 		frozen, err := operations.ServerIntent(intent)
 		if err != nil {
