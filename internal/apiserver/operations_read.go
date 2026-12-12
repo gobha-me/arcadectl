@@ -5,6 +5,7 @@ package apiserver
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -201,6 +202,33 @@ func operationOutput(input *arcadev1.ArcadeOperation) adminv1.Operation {
 	}
 	return output
 }
+
+// The receipt's immutable child reference pins the creation generation.
+// For an exact parent read, expose the observed confirmation generation
+// only when both sides have reached the same post-confirmation phase.
+func (api *operationAPI) projectDestroyGeneration(ctx context.Context, parent *arcadev1.ArcadeOperation, output *adminv1.Operation) error {
+	child := output.Child
+	if parent.Spec.Action != arcadev1.OperationWorldDestroyPreview || parent.Status.ObservedGeneration != parent.Generation ||
+		child == nil || child.Kind != "GameDestroy" || child.Generation != 1 {
+		return nil
+	}
+	switch parent.Status.Phase {
+	case arcadev1.OperationPhaseVerifying, arcadev1.OperationPhaseDeleting, arcadev1.OperationPhaseSucceeded:
+	default:
+		return nil
+	}
+	d := &arcadev1.GameDestroy{}
+	if err := api.store.Get(ctx, client.ObjectKey{Namespace: parent.Namespace, Name: child.Name}, d); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if string(d.UID) == child.UID && d.DeletionTimestamp.IsZero() && d.Generation == child.Generation+1 &&
+		d.Status.ObservedGeneration == d.Generation && string(d.Status.Phase) == output.Phase &&
+		d.Spec.Mode == arcadev1.DestroyModeVerifiedBackup && d.Spec.ConfirmationChallenge != "" && !d.Spec.CancelRequested {
+		child.Generation = d.Generation
+	}
+	return nil
+}
+
 func (api *operationAPI) read(w http.ResponseWriter, r *http.Request) {
 	if r.URL.RawQuery != "" {
 		operationError(w, 400, "invalid_request", "")
@@ -286,8 +314,13 @@ func (api *operationAPI) read(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("ETag", retainedETag(receipt))
 			operationJSON(w, 200, output)
 		} else {
+			output := operationOutput(receipt)
+			if err := api.projectDestroyGeneration(ctx, receipt, &output); err != nil {
+				api.readError(w, err)
+				return
+			}
 			w.Header().Set("ETag", operationETag(receipt))
-			operationJSON(w, 200, operationOutput(receipt))
+			operationJSON(w, 200, output)
 		}
 	case "/v1/backups/{name}", "/v1/restores/{name}", "/v1/destroys/{name}":
 		if key.Name == "" || len(validation.IsDNS1123Subdomain(key.Name)) != 0 {
