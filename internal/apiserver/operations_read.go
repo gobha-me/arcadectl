@@ -14,6 +14,7 @@ import (
 	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
 	arcadev1 "github.com/gobha-me/arcadectl/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -68,12 +69,13 @@ func storageOutput(input arcadev1.StorageSpec) adminv1.Storage {
 	return adminv1.Storage{Size: input.Size.String(), StorageClassName: input.StorageClassName}
 }
 func serverOutput(input *arcadev1.GameServer) adminv1.Server {
-	endpoints := make([]adminv1.Endpoint, 0, len(input.Status.Endpoints))
-	for _, endpoint := range input.Status.Endpoints {
-		if len(endpoints) == 16 {
-			break
+	endpoints := []adminv1.Endpoint{}
+	ready := meta.FindStatusCondition(input.Status.Conditions, arcadev1.ConditionReady)
+	if input.Status.ObservedGeneration == input.Generation &&
+		ready != nil && ready.Status == metav1.ConditionTrue && ready.ObservedGeneration == input.Generation {
+		for _, endpoint := range input.Status.Endpoints[:min(len(input.Status.Endpoints), 16)] {
+			endpoints = append(endpoints, adminv1.Endpoint{Name: endpoint.Name, Protocol: endpoint.Protocol, Address: endpoint.Address, Port: endpoint.Port})
 		}
-		endpoints = append(endpoints, adminv1.Endpoint{Name: endpoint.Name, Protocol: endpoint.Protocol, Address: endpoint.Address, Port: endpoint.Port})
 	}
 	return adminv1.Server{Version: "v1", Name: input.Name, UID: string(input.UID), Generation: input.Generation, Game: input.Spec.Game, ImageDigest: input.Spec.ImageDigest, DesiredState: string(input.Spec.DesiredState), Compute: computeOutput(input.Spec.Compute), Storage: storageOutput(input.Spec.Storage), Settings: input.Spec.Settings.Raw, Phase: phaseOutput(string(input.Status.Phase)), ObservedGeneration: input.Status.ObservedGeneration, Conditions: conditionOutput(input.Status.Conditions), Endpoints: endpoints}
 }
