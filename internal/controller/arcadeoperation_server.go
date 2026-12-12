@@ -63,9 +63,6 @@ func (r *ArcadeOperationReconciler) reconcileOperationServer(ctx context.Context
 	if !sameDataSelection(data, plan.Data) {
 		return operationError("target_changed")
 	}
-	if err := r.acquireOperationLease(ctx, o, server.Name, data.Identity); err != nil {
-		return err
-	}
 	intent, err := operations.ServerSpec(*plan.ServerIntent)
 	if err != nil {
 		return operationError("receipt_invalid")
@@ -80,10 +77,14 @@ func (r *ArcadeOperationReconciler) reconcileOperationServer(ctx context.Context
 		intent.DesiredState = arcade.DesiredStateRunning
 	}
 	transition := operationTransition(o, step)
+	// Reject a stale target before taking the initial world fence.
+	if transition == nil && !operationExactServer(server, plan.Server) {
+		return operationError("target_changed")
+	}
+	if err := r.acquireOperationLease(ctx, o, server.Name, data.Identity); err != nil {
+		return err
+	}
 	if transition == nil {
-		if !operationExactServer(server, plan.Server) {
-			return operationError("target_changed")
-		}
 		return r.journalOperationTransition(ctx, o, server, step, intent)
 	}
 	if err := r.applyOperationTransition(ctx, o, server, transition, intent); err != nil {
@@ -407,10 +408,9 @@ func (r *ArcadeOperationReconciler) releaseOperationLease(ctx context.Context, o
 	return client.IgnoreNotFound(r.Delete(ctx, lease, client.Preconditions{UID: &uid, ResourceVersion: &rv}))
 }
 
-// receiptRuntimeAllowed permits only the journaled, fully attributed server
-// generation under a receipt-owned world fence. A name/state match alone is not
-// authorization, and a native data-operation lease never enters this branch.
-func receiptRuntimeAllowed(ctx context.Context, reader client.Reader, server *arcade.GameServer, lease *coordinationv1.Lease) bool {
+// receiptRuntimeAllowed permits exact receipt settlement and keeps an unchanged
+// configure running while its receipt marker is pending.
+func (r *GameServerReconciler) receiptRuntimeAllowed(ctx context.Context, reader client.Reader, server *arcade.GameServer, lease *coordinationv1.Lease, plan platformkube.Plan) bool {
 	o := &arcade.ArcadeOperation{}
 	if reader.Get(ctx, types.NamespacedName{Namespace: server.Namespace, Name: lease.Annotations[operationReceiptNameAnnotation]}, o) != nil ||
 		string(o.UID) != lease.Labels[operationReceiptUIDLabel] || (!o.DeletionTimestamp.IsZero() && o.Status.Phase != arcade.OperationPhaseSucceeded) || (operationTerminal(o.Status.Phase) && o.Status.Phase != arcade.OperationPhaseSucceeded) || !operationServerAction(o.Spec.Action) || o.Status.Plan == nil || o.Status.Plan.ServerIntent == nil || !containsOperationFinalizer(o) {
@@ -441,6 +441,20 @@ func receiptRuntimeAllowed(ctx context.Context, reader client.Reader, server *ar
 	}
 	if o.Status.Plan.Server == nil || o.Status.Plan.Server.UID != string(server.UID) || o.Status.Plan.Server.Name != server.Name || o.Status.Plan.Data == nil || o.Status.Plan.Data.Identity != identity {
 		return false
+	}
+	// Lease creation can enqueue the server before even the Apply journal is
+	// visible. Prove the no-op from the frozen intent and the live exact world.
+	if o.Spec.Action == arcade.OperationServerConfigure && !operationTerminal(o.Status.Phase) &&
+		intent.DesiredState == arcade.DesiredStateRunning &&
+		operationExactServer(server, o.Status.Plan.Server) && operationSpecsEqual(server.Spec, intent) {
+		apply := operationTransition(o, "Apply")
+		digest, err := operations.SpecDigest(intent)
+		if err != nil || apply != nil && (apply.FromGeneration != server.Generation || apply.ToGeneration != server.Generation ||
+			apply.DesiredState != intent.DesiredState || apply.SpecDigest != digest) {
+			return false
+		}
+		storage, failure := r.observeStorage(ctx, plan.DataClaims)
+		return failure == nil && storage.ready && sameDataSelection(storage.data, o.Status.Plan.Data)
 	}
 	step := server.Annotations[operationStepAnnotation]
 	transition := operationTransition(o, step)

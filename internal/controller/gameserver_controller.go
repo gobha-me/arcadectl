@@ -140,7 +140,7 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 	}
 	progress.set(arcadev1alpha1.ConditionSpecValid, metav1.ConditionTrue, arcadev1alpha1.ReasonValid,
 		"the current GameServer generation passed adapter and platform validation")
-	locked, lockFailure := r.dataOperationLocked(ctx, server, plan.DataIdentity)
+	locked, lockFailure := r.dataOperationLocked(ctx, server, plan)
 	if lockFailure != nil {
 		return ctrl.Result{}, r.reportFailure(ctx, server, progress, lockFailure)
 	}
@@ -332,7 +332,8 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 	return ctrl.Result{}, r.updateStatusWithData(ctx, server, phase, progress, nil, storage.data)
 }
 
-func (r *GameServerReconciler) dataOperationLocked(ctx context.Context, server *arcadev1alpha1.GameServer, dataIdentity string) (bool, *reconcileFailure) {
+func (r *GameServerReconciler) dataOperationLocked(ctx context.Context, server *arcadev1alpha1.GameServer, plan platformkube.Plan) (bool, *reconcileFailure) {
+	dataIdentity := plan.DataIdentity
 	lease := &coordinationv1.Lease{}
 	key := types.NamespacedName{Namespace: server.Namespace, Name: platformkube.DataOperationLeaseName(dataIdentity)}
 	reader := r.APIReader
@@ -356,7 +357,7 @@ func (r *GameServerReconciler) dataOperationLocked(ctx context.Context, server *
 		return true, nil
 	}
 	if lease.Labels[operationReceiptUIDLabel] != "" {
-		return !receiptRuntimeAllowed(ctx, reader, server, lease), nil
+		return !r.receiptRuntimeAllowed(ctx, reader, server, lease, plan), nil
 	}
 	wantGeneration := strconv.FormatInt(server.Generation, 10)
 	if lease.Labels[platformkube.LabelRestoreUID] != "" {

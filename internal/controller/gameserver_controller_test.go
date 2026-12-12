@@ -1217,7 +1217,7 @@ func newTestReconciler(t *testing.T, objects ...client.Object) (*GameServerRecon
 	}
 	kubeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&arcadev1alpha1.GameServer{}, &appsv1.Deployment{}, &corev1.Service{}, &corev1.PersistentVolumeClaim{}).
+		WithStatusSubresource(&arcadev1alpha1.GameServer{}, &arcadev1alpha1.ArcadeOperation{}, &appsv1.Deployment{}, &corev1.Service{}, &corev1.PersistentVolumeClaim{}).
 		WithInterceptorFuncs(interceptor.Funcs{Create: createWithDeploymentMetadata, Patch: applyPatchAsUpdate}).
 		WithObjects(objects...).
 		Build()
