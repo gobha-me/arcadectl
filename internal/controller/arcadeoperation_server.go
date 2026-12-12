@@ -17,6 +17,7 @@ import (
 	platformkube "github.com/gobha-me/arcadectl/internal/platform/kube"
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -240,6 +241,50 @@ func (r *ArcadeOperationReconciler) patchOperationObject(ctx context.Context, ob
 	return r.Patch(ctx, object, client.RawPatch(types.JSONPatchType, encoded))
 }
 
+// Preflight uses the receipt UID only to build the plan. Fresh claims must
+// be absent because the new GameServer will have a different, API-assigned UID.
+func (r *ArcadeOperationReconciler) preflightOperationCreate(ctx context.Context, server *arcade.GameServer) error {
+	if r.Catalog == nil {
+		return operationError("unsupported")
+	}
+	definition, err := r.Catalog.Get(server.Spec.Game)
+	if err != nil {
+		return operationError("validation_failed")
+	}
+	plan, err := platformkube.Build(server, definition)
+	if err != nil {
+		return operationError("validation_failed")
+	}
+	if plan.Reattach {
+		native := GameServerReconciler{APIReader: r.reader()}
+		if failure := native.preflightStorage(ctx, server, plan); failure != nil {
+			if failure.reason == arcade.ReasonStorageOperationFailed {
+				return failure
+			}
+			if failure.reason == arcade.ReasonRetainedDataMissing {
+				return operationError("invalid_reference")
+			}
+			return operationError("retained_storage_conflict")
+		}
+		return nil
+	}
+	for _, claim := range plan.DataClaims {
+		existing := &corev1.PersistentVolumeClaim{}
+		err := r.reader().Get(ctx, client.ObjectKeyFromObject(claim.Desired), existing)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if existing.Labels[platformkube.LabelDataIdentity] != "" && validateDataClaimMetadata(existing, claim.Desired) == nil {
+			return operationError("retained_world_required")
+		}
+		return operationError("storage_claim_conflict")
+	}
+	return nil
+}
+
 func (r *ArcadeOperationReconciler) reconcileOperationCreate(ctx context.Context, o *arcade.ArcadeOperation) error {
 	intent, err := operations.ServerSpec(*o.Status.Plan.ServerIntent)
 	if err != nil {
@@ -256,14 +301,19 @@ func (r *ArcadeOperationReconciler) reconcileOperationCreate(ctx context.Context
 		if o.Status.Child != nil {
 			return operationError("child_changed")
 		}
+		server = &arcade.GameServer{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, UID: o.UID,
+			Labels:      map[string]string{operationReceiptUIDLabel: string(o.UID)},
+			Annotations: map[string]string{operationReceiptNameAnnotation: o.Name, operationStepAnnotation: "Create", operationSpecDigestAnnotation: digest}}, Spec: intent}
+		// Recheck frozen intent on the write path, including resumed receipts.
+		if err := r.preflightOperationCreate(ctx, server); err != nil {
+			return err
+		}
 		if o.Status.Plan.Data != nil {
-			if err := r.acquireOperationLease(ctx, o, o.Spec.Request.ServerName, o.Status.Plan.Data.Identity); err != nil {
+			if err := r.acquireOperationLease(ctx, o, key.Name, o.Status.Plan.Data.Identity); err != nil {
 				return err
 			}
 		}
-		server = &arcade.GameServer{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace,
-			Labels:      map[string]string{operationReceiptUIDLabel: string(o.UID)},
-			Annotations: map[string]string{operationReceiptNameAnnotation: o.Name, operationStepAnnotation: "Create", operationSpecDigestAnnotation: digest}}, Spec: intent}
+		server.UID = ""
 		// No ownerReference: removing a receipt must never remove a server/world.
 		return r.Create(ctx, server)
 	}

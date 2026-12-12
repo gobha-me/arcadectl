@@ -747,6 +747,26 @@ func validateExistingDataClaim(existing *corev1.PersistentVolumeClaim, claim pla
 
 func validateExistingDataClaimBase(existing *corev1.PersistentVolumeClaim, claim platformkube.DataClaimPlan) error {
 	desired := claim.Desired
+	if err := validateDataClaimMetadata(existing, desired); err != nil {
+		return err
+	}
+	if !storageClassCompatible(existing.Spec.StorageClassName, desired.Spec.StorageClassName, claim.ExternallySelected) {
+		return errors.New("storage class does not match")
+	}
+	if !slices.Equal(existing.Spec.AccessModes, desired.Spec.AccessModes) {
+		return errors.New("access modes do not match")
+	}
+	if claim.ExternallySelected {
+		existingSize := existing.Spec.Resources.Requests[corev1.ResourceStorage]
+		desiredSize := desired.Spec.Resources.Requests[corev1.ResourceStorage]
+		if existingSize.Cmp(desiredSize) < 0 {
+			return errors.New("referenced claim is smaller than requested")
+		}
+	}
+	return nil
+}
+
+func validateDataClaimMetadata(existing, desired *corev1.PersistentVolumeClaim) error {
 	if !existing.DeletionTimestamp.IsZero() {
 		return errors.New("retained claim is terminating")
 	}
@@ -763,19 +783,6 @@ func validateExistingDataClaimBase(existing *corev1.PersistentVolumeClaim, claim
 	} {
 		if existing.Labels[label] != desired.Labels[label] {
 			return fmt.Errorf("identity label %q does not match", label)
-		}
-	}
-	if !storageClassCompatible(existing.Spec.StorageClassName, desired.Spec.StorageClassName, claim.ExternallySelected) {
-		return errors.New("storage class does not match")
-	}
-	if !slices.Equal(existing.Spec.AccessModes, desired.Spec.AccessModes) {
-		return errors.New("access modes do not match")
-	}
-	if claim.ExternallySelected {
-		existingSize := existing.Spec.Resources.Requests[corev1.ResourceStorage]
-		desiredSize := desired.Spec.Resources.Requests[corev1.ResourceStorage]
-		if existingSize.Cmp(desiredSize) < 0 {
-			return errors.New("referenced claim is smaller than requested")
 		}
 	}
 	return nil
