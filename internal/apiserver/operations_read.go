@@ -4,12 +4,14 @@
 package apiserver
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
 	arcadev1 "github.com/gobha-me/arcadectl/api/v1alpha1"
@@ -68,6 +70,54 @@ func computeOutput(input arcadev1.ComputeSpec) adminv1.Compute {
 func storageOutput(input arcadev1.StorageSpec) adminv1.Storage {
 	return adminv1.Storage{Size: input.Size.String(), StorageClassName: input.StorageClassName}
 }
+
+// Native settings can exceed the admin response decoder's limits. Keep the
+// server identity readable for an exact configure precondition in that case.
+func settingsOutput(raw json.RawMessage) json.RawMessage {
+	if len(raw) > maxOperationBody || !utf8.Valid(raw) || !json.Valid(raw) {
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	// A list response nests settings under the list, items array and server.
+	if !settingsFitResponse(decoder, 3) {
+		return nil
+	}
+	return raw
+}
+
+func settingsFitResponse(decoder *json.Decoder, depth int) bool {
+	if depth > 32 {
+		return false
+	}
+	token, err := decoder.Token()
+	if err != nil {
+		return false
+	}
+	switch value := token.(type) {
+	case json.Number:
+		return len(value) <= 128
+	case json.Delim:
+		seen := map[string]bool{}
+		for decoder.More() {
+			if value == '{' {
+				key, err := decoder.Token()
+				name, ok := key.(string)
+				if err != nil || !ok || len(name) > 128 || seen[name] {
+					return false
+				}
+				seen[name] = true
+			}
+			if !settingsFitResponse(decoder, depth+1) {
+				return false
+			}
+		}
+		_, err := decoder.Token()
+		return err == nil
+	}
+	return true
+}
+
 func serverOutput(input *arcadev1.GameServer) adminv1.Server {
 	endpoints := []adminv1.Endpoint{}
 	ready := meta.FindStatusCondition(input.Status.Conditions, arcadev1.ConditionReady)
@@ -77,7 +127,7 @@ func serverOutput(input *arcadev1.GameServer) adminv1.Server {
 			endpoints = append(endpoints, adminv1.Endpoint{Name: endpoint.Name, Protocol: endpoint.Protocol, Address: endpoint.Address, Port: endpoint.Port})
 		}
 	}
-	return adminv1.Server{Version: "v1", Name: input.Name, UID: string(input.UID), Generation: input.Generation, Game: input.Spec.Game, ImageDigest: input.Spec.ImageDigest, DesiredState: string(input.Spec.DesiredState), Compute: computeOutput(input.Spec.Compute), Storage: storageOutput(input.Spec.Storage), Settings: input.Spec.Settings.Raw, Phase: phaseOutput(string(input.Status.Phase)), ObservedGeneration: input.Status.ObservedGeneration, Conditions: conditionOutput(input.Status.Conditions), Endpoints: endpoints}
+	return adminv1.Server{Version: "v1", Name: input.Name, UID: string(input.UID), Generation: input.Generation, Game: input.Spec.Game, ImageDigest: input.Spec.ImageDigest, DesiredState: string(input.Spec.DesiredState), Compute: computeOutput(input.Spec.Compute), Storage: storageOutput(input.Spec.Storage), Settings: settingsOutput(input.Spec.Settings.Raw), Phase: phaseOutput(string(input.Status.Phase)), ObservedGeneration: input.Status.ObservedGeneration, Conditions: conditionOutput(input.Status.Conditions), Endpoints: endpoints}
 }
 func previewOutput(input *arcadev1.GameDestroyPreview, namespace string, target *arcadev1.GameDestroyTarget, backup *arcadev1.ExactLocalReference) *adminv1.DestroyPreview {
 	if input == nil || !challengeSyntax.MatchString(input.Challenge) || !namespaceID.MatchString(namespace) || target == nil || backup == nil || !validPreviewReference(target.GameServer) || !validPreviewReference(*backup) || !operationName.MatchString(target.Game) || !operationName.MatchString(target.Data.Identity) || len(target.Data.Claims) == 0 || len(target.Data.Claims) > 16 || input.ExpiresAt.IsZero() {
