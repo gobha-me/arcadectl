@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -41,6 +42,12 @@ func check(c Case, clone func(game.Definition) game.Definition) []error {
 	if err := d.Validate(); err != nil {
 		return []error{fmt.Errorf("invalid definition: %w", err)}
 	}
+	var schema struct {
+		Properties map[string]json.RawMessage
+	}
+	if err := json.Unmarshal(d.SettingsSchema, &schema); err != nil {
+		return []error{fmt.Errorf("read settings properties: %w", err)}
+	}
 	errs := checkClone(d, clone)
 	for i, raw := range c.Valid {
 		if err := checkRender(d, raw); err != nil {
@@ -48,12 +55,17 @@ func check(c Case, clone func(game.Definition) game.Definition) []error {
 		}
 		// Preserve the original keys and number representations.
 		object := bytes.TrimSpace(raw)
-		if !json.Valid(object) || object[0] != '{' {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(object, &fields); err != nil || fields == nil {
 			errs = append(errs, fmt.Errorf("valid sample %d must be a JSON object", i))
 			continue
 		}
-		extra := json.RawMessage(`{"unknown":1`)
-		if len(bytes.TrimSpace(object[1:len(object)-1])) > 0 {
+		key := "unknown"
+		for fields[key] != nil || schema.Properties[key] != nil {
+			key += "_"
+		}
+		extra := json.RawMessage(`{"` + key + `":1`)
+		if len(fields) > 0 {
 			extra = append(extra, ',')
 		}
 		extra = append(extra, object[1:]...)
@@ -92,7 +104,17 @@ func checkRender(d game.Definition, raw json.RawMessage) error {
 	if err != nil {
 		return fmt.Errorf("second render: %w", err)
 	}
+	return compareFiles(first, second)
+}
+
+func compareFiles(first, second []game.ConfigurationFile) error {
+	if len(first) != len(second) {
+		return fmt.Errorf("second render produced %d files, expected %d", len(second), len(first))
+	}
 	for i, file := range first {
+		if file.Name != second[i].Name {
+			return fmt.Errorf("second render produced file %q, expected %q", second[i].Name, file.Name)
+		}
 		if !bytes.Equal(file.Contents, second[i].Contents) {
 			return fmt.Errorf("second render produced different bytes for %q", file.Name)
 		}
@@ -100,6 +122,18 @@ func checkRender(d game.Definition, raw json.RawMessage) error {
 	return nil
 }
 
+func matchesDefinition(got, want game.Definition) bool {
+	// Functions cannot be compared for equality. Check renderer presence separately.
+	if (got.RenderSettings == nil) != (want.RenderSettings == nil) {
+		return false
+	}
+	got.RenderSettings, want.RenderSettings = nil, nil
+	return reflect.DeepEqual(got, want)
+}
+
+// Aliasing probes cover populated slices and a non-nil policy only. Their
+// elements currently contain only values. If nested mutable fields are added,
+// isolate and mutate those fields too.
 func checkClone(d game.Definition, clone func(game.Definition) game.Definition) []error {
 	// Work on independent storage so even a shallow Clone cannot damage
 	// the caller's fixture. Keep d as the reference for field comparisons.
@@ -113,6 +147,9 @@ func checkClone(d game.Definition, clone func(game.Definition) game.Definition) 
 		original.VersionPolicy = &policy
 	}
 	copyDef := clone(original)
+	if !matchesDefinition(copyDef, d) {
+		return []error{fmt.Errorf("clone differs from original definition")}
+	}
 	for i := range copyDef.Endpoints {
 		copyDef.Endpoints[i].Name += "!"
 	}
