@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
@@ -150,17 +151,20 @@ func duplicateTopLevelKey(contents []byte) bool {
 	if err != nil || opening != json.Delim('{') {
 		return true
 	}
-	seen := map[string]struct{}{}
+	var seen []string
 	for decoder.More() {
 		keyToken, err := decoder.Token()
 		key, ok := keyToken.(string)
 		if err != nil || !ok {
 			return true
 		}
-		if _, exists := seen[key]; exists {
-			return true
+		// Match encoding/json's case-insensitive struct field lookup.
+		for _, previous := range seen {
+			if strings.EqualFold(previous, key) {
+				return true
+			}
 		}
-		seen[key] = struct{}{}
+		seen = append(seen, key)
 		var value any
 		if err := decoder.Decode(&value); err != nil {
 			return true
