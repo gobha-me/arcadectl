@@ -231,6 +231,9 @@ func operationFailure(code string) *arcade.OperationFailure {
 		action = "Create a valid immutable repository Secret and submit a new receipt."
 	case "validation_failed", "unsupported":
 		message = "The server intent does not satisfy its installed adapter contract."
+	case operationStartDeadlineCode:
+		message = "The server workload exceeded its deployment progress deadline."
+		action = "Read the current server, then submit server stop with a new idempotency key to drain the workload and preserve its retained world."
 	case "api_unavailable":
 		message = "The recorded server intent has not reached its requested observed runtime state."
 		action = "Inspect server readiness and Kubernetes availability; the applied intent may still converge and waiting does not cancel it."
@@ -311,7 +314,7 @@ func (r *ArcadeOperationReconciler) planOperation(ctx context.Context, o *arcade
 		return nil, nil, operationError("target_changed")
 	}
 	plan.Server = request.Target.DeepCopy()
-	data, err := r.operationServerData(ctx, server)
+	data, err := r.operationTargetData(ctx, o, server)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -340,7 +343,7 @@ func (r *ArcadeOperationReconciler) planOperation(ctx context.Context, o *arcade
 			intent.Storage.Reattach = reattach
 		}
 		if input.SettingsJSON != nil {
-			intent.Settings.Raw = []byte(*input.SettingsJSON)
+			intent.Settings = runtime.RawExtension{Raw: []byte(*input.SettingsJSON)}
 		}
 	case arcade.OperationServerUpdate:
 		if err := r.validateOperationImage(server.Spec.Game, request.Image); err != nil {
@@ -430,6 +433,17 @@ func (r *ArcadeOperationReconciler) validateOperationIntent(server *arcade.GameS
 func operationExactServer(server *arcade.GameServer, reference *arcade.ExactGameServerReference) bool {
 	return reference != nil && reference.Namespace == nil && server.DeletionTimestamp.IsZero() && string(server.UID) == reference.UID && server.Name == reference.Name && server.Generation == reference.Generation && server.Spec.DesiredState == reference.DesiredState
 }
+
+// Validate the replacement settings while resolving claims for the current
+// server. Its original storage spec and retained-data status define the fence.
+func (r *ArcadeOperationReconciler) operationTargetData(ctx context.Context, o *arcade.ArcadeOperation, server *arcade.GameServer) (*arcade.RetainedDataReference, error) {
+	if input := o.Spec.Request.Configure; o.Spec.Action == arcade.OperationServerConfigure && input != nil && input.SettingsJSON != nil {
+		server = server.DeepCopy()
+		server.Spec.Settings = runtime.RawExtension{Raw: []byte(*input.SettingsJSON)}
+	}
+	return r.operationServerData(ctx, server)
+}
+
 func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, server *arcade.GameServer) (*arcade.RetainedDataReference, error) {
 	if r.Catalog == nil {
 		return nil, operationError("unsupported")

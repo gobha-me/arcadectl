@@ -324,7 +324,14 @@ func TestColdBoundProviderBracketsWorldPolicyAndJournalIdentity(t *testing.T) {
 						items = append(items, copy)
 					case "Lease":
 						if scenario == "leader-renewal" {
-							items = append(items, map[string]any{"metadata": map[string]any{"name": "arcadectl-controller-leader-election", "namespace": ns.Name, "uid": "leader", "resourceVersion": string(rune('1' + observations))}, "spec": map[string]any{"holderIdentity": "controller"}})
+							now := time.Date(2026, time.July, 1, 12, 0, 0, 123456000, time.UTC)
+							pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name, Name: "controller-pod"}}
+							lease := phaseLeaderFixture(pod, 0, now)
+							if observations >= 2 {
+								lease.ResourceVersion = "102"
+								lease.Spec.RenewTime.Time = lease.Spec.RenewTime.Add(time.Second)
+							}
+							items = append(items, &lease)
 						}
 						if observations >= 2 && scenario == "phase-data-lease-second" {
 							items = append(items, map[string]any{"metadata": map[string]any{"name": "data-operation", "namespace": ns.Name, "uid": "phase-fence", "resourceVersion": "1", "labels": map[string]any{platformkube.LabelDestroyUID: "operation"}}, "spec": map[string]any{"holderIdentity": "operation"}})

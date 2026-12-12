@@ -9,6 +9,7 @@ import (
 
 	"github.com/gobha-me/arcadectl/internal/installobserve"
 	"github.com/gobha-me/arcadectl/internal/installsafety"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -59,6 +60,22 @@ func (p *ClusterPrerequisites) collectOriginalObservation(ctx context.Context, r
 		return nil, ErrPrerequisites
 	}
 	return observation, nil
+}
+
+// Kubernetes decodes Lease timestamps in time.Local. Validate their UTC
+// instants so offset and calendar bounds are independent of the caller's TZ.
+// Copy the MicroTime values to keep the original observation intact.
+func normalizeLeaseTimes(lease coordinationv1.Lease) coordinationv1.Lease {
+	lease.CreationTimestamp.Time = lease.CreationTimestamp.UTC()
+	if acquire := lease.Spec.AcquireTime; acquire != nil {
+		normalized := metav1.NewMicroTime(acquire.UTC())
+		lease.Spec.AcquireTime = &normalized
+	}
+	if renew := lease.Spec.RenewTime; renew != nil {
+		normalized := metav1.NewMicroTime(renew.UTC())
+		lease.Spec.RenewTime = &normalized
+	}
+	return lease
 }
 
 // closeDescendantUIDs is order-independent and linear in the sealed, bounded
