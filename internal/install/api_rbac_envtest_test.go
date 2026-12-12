@@ -91,6 +91,7 @@ func assertAPIAdmissionAndRBAC(t *testing.T, ctx context.Context, config *rest.C
 			t.Errorf("remove test-only API native role: %v", err)
 		}
 	})
+	assertAPIResourceAccess(t, ctx, access, "arcade.gobha.me", "gamedestroys", "", probeRole.Namespace, "create", true)
 	waitDestroyAdmissionDenied(t, func() error {
 		return api.Create(ctx, unsafe.DeepCopy(), &client.CreateOptions{DryRun: []string{metav1.DryRunAll}})
 	}, "distinct Arcadectl destroy admin identity")
@@ -98,10 +99,15 @@ func assertAPIAdmissionAndRBAC(t *testing.T, ctx context.Context, config *rest.C
 
 func assertAPIResourceAccess(t *testing.T, ctx context.Context, access kubernetes.Interface, group, resource, subresource, namespace, verb string, want bool) {
 	t.Helper()
-	review, err := access.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, &authorizationv1.SelfSubjectAccessReview{Spec: authorizationv1.SelfSubjectAccessReviewSpec{
-		ResourceAttributes: &authorizationv1.ResourceAttributes{Namespace: namespace, Verb: verb, Group: group, Resource: resource, Subresource: subresource},
-	}}, metav1.CreateOptions{})
-	if err != nil || review.Status.Allowed != want {
-		t.Fatalf("API %s %s/%s sub=%s ns=%s allowed=%v want=%v err=%v", verb, group, resource, subresource, namespace, review, want, err)
-	}
+	// RoleBindings reach the authorizer asynchronously. Wait only for
+	// expected grants and fail immediately on any unexpected permission.
+	waitDestroyAdmission(t, func() (bool, error) {
+		review, err := access.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, &authorizationv1.SelfSubjectAccessReview{Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+			ResourceAttributes: &authorizationv1.ResourceAttributes{Namespace: namespace, Verb: verb, Group: group, Resource: resource, Subresource: subresource},
+		}}, metav1.CreateOptions{})
+		if err != nil || (!want && review.Status.Allowed) {
+			t.Fatalf("API %s %s/%s sub=%s ns=%s allowed=%v want=%v err=%v", verb, group, resource, subresource, namespace, review, want, err)
+		}
+		return review.Status.Allowed == want, nil
+	})
 }
