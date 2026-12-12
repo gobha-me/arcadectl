@@ -59,13 +59,6 @@ func (r *ArcadeOperationReconciler) reconcileOperationServer(ctx context.Context
 		}
 		return operationError("target_changed")
 	}
-	data, err := r.operationTargetData(ctx, o, server)
-	if err != nil {
-		return err
-	}
-	if !sameDataSelection(data, plan.Data) {
-		return operationError("target_changed")
-	}
 	intent, err := operations.ServerSpec(*plan.ServerIntent)
 	if err != nil {
 		return operationError("receipt_invalid")
@@ -84,7 +77,20 @@ func (r *ArcadeOperationReconciler) reconcileOperationServer(ctx context.Context
 	if transition == nil && !operationExactServer(server, plan.Server) {
 		return operationError("target_changed")
 	}
-	if err := r.acquireOperationLease(ctx, o, server.Name, data.Identity); err != nil {
+	stop := o.Spec.Action == arcade.OperationServerStop
+	stopApplied := stop && transition != nil && operationTransitionApplied(o, server, transition, intent)
+	// Once our stop is applied, native runtime and storage observations settle
+	// the receipt. PVC protection may finish deleting the claim during drain.
+	if !stopApplied {
+		data, err := r.operationTargetData(ctx, o, server)
+		if err != nil {
+			return err
+		}
+		if !sameDataSelection(data, plan.Data) {
+			return operationError("target_changed")
+		}
+	}
+	if err := r.acquireOperationLease(ctx, o, server.Name, plan.Data.Identity); err != nil {
 		return err
 	}
 	if transition == nil {
@@ -95,6 +101,15 @@ func (r *ArcadeOperationReconciler) reconcileOperationServer(ctx context.Context
 	}
 	if !operationTransitionApplied(o, server, transition, intent) {
 		return nil
+	}
+	if stop && operationStopStorageFaultObserved(server, plan.Data) {
+		return r.operationStatus(ctx, o, arcade.OperationPhaseFailed, func(copy *arcade.ArcadeOperation) {
+			copy.Status.Child = &arcade.OperationChildReference{Kind: "GameServer", ExactLocalReference: plan.Server.ExactLocalReference, Generation: server.Generation}
+			copy.Status.Failure = &arcade.OperationFailure{
+				Code: "invalid_reference", Message: "The game runtime is stopped. Retained storage requires attention.",
+				SuggestedAction: "Inspect the exact GameServer's StorageReady condition and the retained claim and volume events before restarting.",
+			}
+		})
 	}
 	if !operationRuntimeObserved(server, intent.DesiredState, plan.Data) {
 		if o.Spec.Action == arcade.OperationServerStart && intent.DesiredState == arcade.DesiredStateRunning {
@@ -123,6 +138,23 @@ func (r *ArcadeOperationReconciler) reconcileOperationServer(ctx context.Context
 		return r.Delete(ctx, server, client.Preconditions{UID: &uid, ResourceVersion: &rv})
 	}
 	return r.operationStatus(ctx, o, arcade.OperationPhaseSucceeded, nil)
+}
+
+func operationStopStorageFaultObserved(server *arcade.GameServer, data *arcade.RetainedDataReference) bool {
+	if server.Status.ObservedGeneration != server.Generation || server.Status.Phase != arcade.PhaseFailed ||
+		!sameDataSelection(data, server.Status.ObservedData) {
+		return false
+	}
+	for _, conditionType := range []string{arcade.ConditionWorkloadReady, arcade.ConditionNetworkReady, arcade.ConditionConfigurationReady} {
+		condition := meta.FindStatusCondition(server.Status.Conditions, conditionType)
+		if condition == nil || condition.ObservedGeneration != server.Generation ||
+			condition.Status != metav1.ConditionFalse || condition.Reason != arcade.ReasonRuntimeStopped {
+			return false
+		}
+	}
+	storage := meta.FindStatusCondition(server.Status.Conditions, arcade.ConditionStorageReady)
+	return storage != nil && storage.ObservedGeneration == server.Generation && storage.Status == metav1.ConditionFalse &&
+		storage.Reason != arcade.ReasonBlocked
 }
 
 const operationStartDeadlineCode = "workload_progress_deadline_exceeded"
@@ -277,7 +309,7 @@ func (r *ArcadeOperationReconciler) preflightOperationCreate(ctx context.Context
 		if err != nil {
 			return err
 		}
-		if existing.Labels[platformkube.LabelDataIdentity] != "" && validateDataClaimMetadata(existing, claim.Desired) == nil {
+		if existing.Labels[platformkube.LabelDataIdentity] != "" && validateDataClaimMetadata(existing, claim.Desired, false) == nil {
 			return operationError("retained_world_required")
 		}
 		return operationError("storage_claim_conflict")
@@ -342,7 +374,7 @@ func (r *ArcadeOperationReconciler) reconcileOperationCreate(ctx context.Context
 	if err := r.acquireOperationLease(ctx, o, server.Name, identity); err != nil {
 		return err
 	}
-	data, err := r.operationServerData(ctx, server)
+	data, err := r.operationServerData(ctx, server, false)
 	if err != nil {
 		var issue *operationIssue
 		if errors.As(err, &issue) && issue.code == "invalid_reference" {
@@ -500,10 +532,8 @@ func (r *ArcadeOperationReconciler) releaseOperationLease(ctx context.Context, o
 
 // receiptRuntimeAllowed permits exact receipt settlement and keeps an unchanged
 // configure running while its receipt marker is pending.
-func (r *GameServerReconciler) receiptRuntimeAllowed(ctx context.Context, reader client.Reader, server *arcade.GameServer, lease *coordinationv1.Lease, plan platformkube.Plan) bool {
-	o := &arcade.ArcadeOperation{}
-	if reader.Get(ctx, types.NamespacedName{Namespace: server.Namespace, Name: lease.Annotations[operationReceiptNameAnnotation]}, o) != nil ||
-		string(o.UID) != lease.Labels[operationReceiptUIDLabel] || (!o.DeletionTimestamp.IsZero() && o.Status.Phase != arcade.OperationPhaseSucceeded) || !operationServerAction(o.Spec.Action) || o.Status.Plan == nil || o.Status.Plan.ServerIntent == nil || !containsOperationFinalizer(o) {
+func (r *GameServerReconciler) receiptRuntimeAllowed(ctx context.Context, o *arcade.ArcadeOperation, server *arcade.GameServer, lease *coordinationv1.Lease, plan platformkube.Plan) bool {
+	if string(o.UID) != lease.Labels[operationReceiptUIDLabel] || (!o.DeletionTimestamp.IsZero() && o.Status.Phase != arcade.OperationPhaseSucceeded) || !operationServerAction(o.Spec.Action) || o.Status.Plan == nil || o.Status.Plan.ServerIntent == nil || !containsOperationFinalizer(o) {
 		return false
 	}
 	// During cleanup, keep the exact failed start from triggering an implicit
