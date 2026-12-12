@@ -111,7 +111,7 @@ func failureOutput(input *arcadev1.OperationFailure) *adminv1.Failure {
 	}
 	code := input.Code
 	switch code {
-	case "invalid_request", "target_changed", "operation_conflict", "invalid_reference", "secret_unavailable", "unsupported", "image_unavailable", "validation_failed", "worker_failed", "verification_failed", "too_late", "confirmation_expired", "child_changed", "api_unavailable", "receipt_invalid":
+	case "invalid_request", "target_changed", "operation_conflict", "invalid_reference", "secret_unavailable", "unsupported", "image_unavailable", "validation_failed", "worker_failed", "verification_failed", "too_late", "confirmation_expired", "child_changed", "api_unavailable", "receipt_invalid", "workload_progress_deadline_exceeded":
 	default:
 		code = "receipt_invalid"
 	}
@@ -119,6 +119,9 @@ func failureOutput(input *arcadev1.OperationFailure) *adminv1.Failure {
 	message := "The admitted operation could not complete (" + code + ")."
 	guidance := "Inspect this receipt and its exact native child before deciding on another intent."
 	switch code {
+	case "workload_progress_deadline_exceeded":
+		message = "The server workload exceeded its deployment progress deadline."
+		guidance = "Read the current server, then submit server stop with a new idempotency key to drain the workload and preserve its retained world."
 	case "verification_failed", "worker_failed":
 		guidance = "Preserve the original world and inspect this receipt and its exact native child; do not delete retained storage."
 	case "target_changed", "child_changed", "invalid_reference":

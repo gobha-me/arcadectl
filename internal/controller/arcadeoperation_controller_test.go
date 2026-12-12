@@ -21,6 +21,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -41,8 +42,13 @@ func newOperationTest(t *testing.T, action arcade.ArcadeOperationAction, extras 
 			Target: &arcade.ExactGameServerReference{ExactLocalReference: arcade.ExactLocalReference{Name: server.Name, UID: string(server.UID)}, Generation: server.Generation, DesiredState: server.Spec.DesiredState}}}}
 	objects := []client.Object{receipt, server, claim}
 	objects = append(objects, extras...)
-	kube := fake.NewClientBuilder().WithScheme(base.Scheme).
-		WithStatusSubresource(&arcade.ArcadeOperation{}, &arcade.GameServer{}, &arcade.GameBackup{}, &arcade.GameRestore{}, &arcade.GameDestroy{}, &corev1.PersistentVolumeClaim{}).
+	kube := operationTestClient(base.Scheme, objects...)
+	return &ArcadeOperationReconciler{Client: kube, APIReader: kube, Scheme: base.Scheme, Catalog: base.Catalog, Now: func() metav1.Time { return metav1.NewTime(time.Unix(1_800_000_000, 0)) }}, receipt, server
+}
+
+func operationTestClient(scheme *runtime.Scheme, objects ...client.Object) client.Client {
+	return fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&appsv1.Deployment{}, &corev1.Service{}, &arcade.ArcadeOperation{}, &arcade.GameServer{}, &arcade.GameBackup{}, &arcade.GameRestore{}, &arcade.GameDestroy{}, &corev1.PersistentVolumeClaim{}).
 		WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.CreateOption) error {
 			if object.GetUID() == "" {
@@ -54,6 +60,9 @@ func newOperationTest(t *testing.T, action arcade.ArcadeOperationAction, extras 
 			return c.Create(ctx, object, opts...)
 		},
 		Patch: func(ctx context.Context, c client.WithWatch, object client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if patch.Type() == types.ApplyPatchType {
+				return applyPatchAsUpdate(ctx, c, object, patch, opts...)
+			}
 			prior := object.DeepCopyObject().(client.Object)
 			if err := c.Get(ctx, client.ObjectKeyFromObject(object), prior); err != nil {
 				return err
@@ -75,7 +84,6 @@ func newOperationTest(t *testing.T, action arcade.ArcadeOperationAction, extras 
 			return nil
 		},
 	}).Build()
-	return &ArcadeOperationReconciler{Client: kube, APIReader: kube, Scheme: base.Scheme, Catalog: base.Catalog, Now: func() metav1.Time { return metav1.NewTime(time.Unix(1_800_000_000, 0)) }}, receipt, server
 }
 func operationTestStep(t *testing.T, r *ArcadeOperationReconciler, o *arcade.ArcadeOperation) *arcade.ArcadeOperation {
 	t.Helper()
@@ -905,6 +913,8 @@ type operationFailingReader struct {
 func (r *operationFailingReader) Get(ctx context.Context, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
 	kind := ""
 	switch object.(type) {
+	case *appsv1.Deployment:
+		kind = "deployment"
 	case *arcade.GameServer:
 		kind = "server"
 	case *arcade.ArcadeOperation:

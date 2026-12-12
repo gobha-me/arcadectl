@@ -222,6 +222,9 @@ func operationFailure(code string) *arcade.OperationFailure {
 		action = "Create a valid immutable repository Secret and submit a new receipt."
 	case "validation_failed", "unsupported":
 		message = "The server intent does not satisfy its installed adapter contract."
+	case operationStartDeadlineCode:
+		message = "The server workload exceeded its deployment progress deadline."
+		action = "Read the current server, then submit server stop with a new idempotency key to drain the workload and preserve its retained world."
 	case "api_unavailable":
 		message = "The recorded server intent has not reached its requested observed runtime state."
 		action = "Inspect server readiness and Kubernetes availability; the applied intent may still converge and waiting does not cancel it."
