@@ -18,6 +18,7 @@ import (
 	"github.com/gobha-me/arcadectl/internal/installstate"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -440,6 +441,31 @@ func TestAdmissionInitialPhaseRenewalFloorsAndAddressUniqueness(t *testing.T) {
 		}
 		if public.validate(ns) != ErrFixtures {
 			t.Fatal("typed/leader/Secret kind admitted in public inventory", kind)
+		}
+	}
+}
+
+func TestPendingPodCPUUpdate(t *testing.T) {
+	start := metav1.Now()
+	pods := &corev1.PodList{Items: make([]corev1.Pod, 2)}
+	status := &pods.Items[1].Status
+	status.StartTime = &start
+	status.AllocatedResources = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("50m")}
+	status.Resources = &corev1.ResourceRequirements{Requests: status.AllocatedResources.DeepCopy()}
+	if !pendingPodCPUUpdate(pods, start.Add(time.Minute)) {
+		t.Fatal("initial CPU report could be sealed before kubelet sync")
+	}
+	if pendingPodCPUUpdate(pods, start.Add(90*time.Second)) {
+		t.Fatal("unchanged CPU request blocked capture past startup")
+	}
+	for _, cpu := range []string{"28m", ""} {
+		if cpu == "" {
+			delete(status.Resources.Requests, corev1.ResourceCPU)
+		} else {
+			status.Resources.Requests[corev1.ResourceCPU] = resource.MustParse(cpu)
+		}
+		if pendingPodCPUUpdate(pods, start.Add(time.Minute)) {
+			t.Fatalf("effective CPU request %q still blocked capture", cpu)
 		}
 	}
 }

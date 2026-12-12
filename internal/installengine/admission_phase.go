@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/gobha-me/arcadectl/internal/installobserve"
+	"github.com/gobha-me/arcadectl/internal/installrender"
 	"github.com/gobha-me/arcadectl/internal/installsafety"
 	"github.com/gobha-me/arcadectl/internal/installstate"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -167,6 +169,28 @@ func (b *fixturePhaseBaseline) validate(namespace string) error {
 	return nil
 }
 
+// On 1.37 the kubelet can initially report the allocated CPU request and
+// publish the effective cgroup value on its next sync, even after Ready.
+// Allow one minute plus jitter for that startup update. Some nodes report
+// identical values indefinitely, so equality alone cannot block admission.
+// This only delays initial capture. Once sealed, every Pod change still fails.
+func pendingPodCPUUpdate(pods *corev1.PodList, now time.Time) bool {
+	if pods == nil {
+		return false
+	}
+	for i := range pods.Items {
+		status := &pods.Items[i].Status
+		if status.Resources == nil || status.StartTime == nil || now.Sub(status.StartTime.Time) >= 90*time.Second {
+			continue
+		}
+		allocated := status.AllocatedResources.Cpu()
+		if allocated.Sign() > 0 && allocated.Equal(*status.Resources.Requests.Cpu()) {
+			return true
+		}
+	}
+	return false
+}
+
 // Capture before WAL intent. Every row comes from the SAME complete snapshot
 // that independently passed ValidateCold. Repeat both worlds and the entire
 // normalized nonfixture membership inside original policy/journal barriers.
@@ -193,6 +217,9 @@ func (a *ClusterAdmission) captureInitialPhase(ctx context.Context, request Life
 		traceAdmissionPhase(ctx, admissionPhaseInitialCold, -1)
 		tuple, observation, _, hash, err := cold.collectEvidence(ctx, coldRequest)
 		if err != nil {
+			return nil, [32]byte{}, fixturePhaseBaseline{}, ErrAdmission
+		}
+		if request.Target.Profile().ID == installrender.Profile137 && pendingPodCPUUpdate(observation.Snapshot().Pods, time.Now()) {
 			return nil, [32]byte{}, fixturePhaseBaseline{}, ErrAdmission
 		}
 		traceAdmissionPhase(ctx, admissionPhaseInitialControllers, -1)
