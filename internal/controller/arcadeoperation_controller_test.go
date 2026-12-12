@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -16,8 +17,10 @@ import (
 	"github.com/gobha-me/arcadectl/internal/operations"
 	platformkube "github.com/gobha-me/arcadectl/internal/platform/kube"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1248,5 +1251,119 @@ func TestArcadeOperationConfirmCannotUseStalePreviewChallenge(t *testing.T) {
 	}
 	if operationTerminal(o.Status.Phase) || stored.Spec.ConfirmationChallenge != "" || stored.Annotations[operationConfirmAnnotation] != "" {
 		t.Fatal("stale preview challenge mutated native child or falsely settled")
+	}
+}
+
+type journalBeforeCancel struct {
+	client.Client
+	wrote bool
+	exact bool
+}
+
+func (c *journalBeforeCancel) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if d, ok := obj.(*arcade.GameDestroy); ok && !c.wrote {
+		data, err := patch.Data(obj)
+		if err != nil {
+			return err
+		}
+		var ops []operationJSONPatch
+		c.exact = json.Unmarshal(data, &ops) == nil && len(ops) >= 2 &&
+			ops[0] == (operationJSONPatch{Op: "test", Path: "/metadata/uid", Value: string(d.UID)}) &&
+			ops[1] == (operationJSONPatch{Op: "test", Path: "/metadata/resourceVersion", Value: d.ResourceVersion})
+		current := d.DeepCopy()
+		claim := d.Spec.Target.Data.Claims[0]
+		current.Status.DeletionJournal = []arcade.GameDestroyClaimDeletion{{Path: claim.Path, ClaimRef: claim.ClaimRef, RequestedAt: metav1.Now()}}
+		if err := c.Status().Update(ctx, current); err != nil {
+			return err
+		}
+		c.wrote = true
+	}
+	return c.Client.Patch(ctx, obj, patch, opts...)
+}
+
+func TestArcadeOperationDestroyConfirmedCancelRace(t *testing.T) {
+	for _, scenario := range []string{"verifying", "deleting", "journal-first"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			r, confirm, d := newOperationDestroyCommandTest(t, arcade.OperationWorldDestroyConfirm)
+			key := client.ObjectKeyFromObject(d)
+			for i := 0; i < 4; i++ {
+				confirm = operationTestStep(t, r, confirm)
+			}
+			if err := r.Get(ctx, key, d); err != nil {
+				t.Fatal(err)
+			}
+			if d.Generation != 2 || d.Spec.ConfirmationChallenge != d.Status.Preview.Challenge {
+				t.Fatal("confirmation did not advance the exact child")
+			}
+			d.Status.ObservedGeneration = d.Generation
+			d.Status.Phase = arcade.DestroyPhaseVerifying
+			if scenario != "verifying" {
+				d.Status.Phase = arcade.DestroyPhaseDeleting
+			}
+			if err := r.Status().Update(ctx, d); err != nil {
+				t.Fatal(err)
+			}
+			if operationTestStep(t, r, confirm).Status.Phase != arcade.OperationPhaseSucceeded {
+				t.Fatal("confirmation did not settle")
+			}
+			cancel := &arcade.ArcadeOperation{ObjectMeta: metav1.ObjectMeta{Name: "cancel", Namespace: d.Namespace}, Spec: *confirm.Spec.DeepCopy()}
+			cancel.Spec.Action = arcade.OperationWorldDestroyCancel
+			cancel.Spec.Request.DestroyCommand.Challenge = ""
+			if err := r.Create(ctx, cancel); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 3; i++ {
+				cancel = operationTestStep(t, r, cancel)
+			}
+			if scenario == "journal-first" {
+				race := &journalBeforeCancel{Client: r.Client}
+				r.Client = race
+				_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cancel)})
+				if !race.exact || !race.wrote || err == nil {
+					t.Fatal("expected stale resource version to reject cancel patch")
+				}
+				cancel = operationTestStep(t, r, cancel)
+				if err := r.Get(ctx, key, d); err != nil {
+					t.Fatal(err)
+				}
+				if cancel.Status.Phase != arcade.OperationPhaseFailed || cancel.Status.Failure.Code != "too_late" || d.Spec.CancelRequested || d.Annotations[operationCancelAnnotation] != "" || len(d.Status.DeletionJournal) != 1 {
+					t.Fatal("journal winner did not reject cancellation on reread")
+				}
+				return
+			}
+			cancel = operationTestStep(t, r, cancel)
+			cancel = operationTestStep(t, r, cancel)
+			if err := r.Get(ctx, key, d); err != nil {
+				t.Fatal(err)
+			}
+			if operationTerminal(cancel.Status.Phase) || !d.Spec.CancelRequested || d.Annotations[operationCancelAnnotation] != string(cancel.UID) {
+				t.Fatal("expected attributed cancellation pending native settlement")
+			}
+			if err := batchv1.AddToScheme(r.Scheme); err != nil {
+				t.Fatal(err)
+			}
+			if err := rbacv1.AddToScheme(r.Scheme); err != nil {
+				t.Fatal(err)
+			}
+			native := GameDestroyReconciler{Client: r.Client, Now: r.Now}
+			for i := 0; i < 2; i++ {
+				if _, err := native.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cancel = operationTestStep(t, r, cancel)
+			if err := r.Get(ctx, key, d); err != nil {
+				t.Fatal(err)
+			}
+			if cancel.Status.Phase != arcade.OperationPhaseSucceeded || d.Status.Phase != arcade.DestroyPhaseCancelled || len(d.Status.DeletionJournal) != 0 {
+				t.Fatal("cancel did not settle before journaling")
+			}
+			ref := d.Spec.Target.Data.Claims[0].ClaimRef
+			claim := &corev1.PersistentVolumeClaim{}
+			if err := r.Get(ctx, client.ObjectKey{Namespace: d.Namespace, Name: ref.Name}, claim); err != nil || string(claim.UID) != ref.UID || !claim.DeletionTimestamp.IsZero() {
+				t.Fatalf("claim not intact: %v", err)
+			}
+		})
 	}
 }

@@ -326,16 +326,21 @@ func (r *ArcadeOperationReconciler) reconcileDestroyCommand(ctx context.Context,
 		annotations = map[string]string{}
 	}
 	if o.Spec.Action == arcade.OperationWorldDestroyCancel {
+		// Deleting begins before the first durable PVC deletion request.
+		// The resource-version test on the patch fences a concurrent journal write.
+		if len(destroy.Status.DeletionJournal) > 0 {
+			return operationError("too_late")
+		}
 		if destroy.Spec.CancelRequested && destroy.Annotations[operationCancelAnnotation] == string(o.UID) {
 			if destroy.Status.Phase == arcade.DestroyPhaseCancelled {
 				return r.operationStatus(ctx, o, arcade.OperationPhaseSucceeded, nil)
 			}
-			if len(destroy.Status.DeletionJournal) > 0 || destroyTerminal(destroy.Status.Phase) {
+			if destroyTerminal(destroy.Status.Phase) {
 				return operationError("too_late")
 			}
 			return nil
 		}
-		if destroyTerminal(destroy.Status.Phase) || destroy.Status.Phase == arcade.DestroyPhaseDeleting || len(destroy.Status.DeletionJournal) > 0 || destroy.Spec.CancelRequested {
+		if destroyTerminal(destroy.Status.Phase) || destroy.Spec.CancelRequested {
 			return operationError("too_late")
 		}
 		annotations[operationCancelAnnotation] = string(o.UID)
