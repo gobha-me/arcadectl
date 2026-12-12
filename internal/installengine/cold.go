@@ -113,8 +113,8 @@ func (c *ClusterCold) evaluateEvidence(ctx context.Context, request LifecycleChe
 	}
 	s := observation.Snapshot()
 	r := observation.Runtime()
-	volumes, err := c.prerequisites.coldVolumes(ctx, s, r)
-	if err != nil || installsafety.ValidateCold(request.Target, s, r, request.Snapshot.Document().Resources, volumes, c.games) != nil {
+	volumes, err := c.validateCold(ctx, request, s, r)
+	if err != nil {
 		return nil, nil, nil, zero, ErrColdSafety
 	}
 	tuple, err := captureColdWorldTuple(observation, volumes)
@@ -126,6 +126,23 @@ func (c *ClusterCold) evaluateEvidence(ctx context.Context, request LifecycleChe
 		return nil, nil, nil, zero, ErrColdSafety
 	}
 	return tuple, observation, volumes, hash, nil
+}
+
+// Callers pass a private snapshot copied from the sealed observation.
+func (c *ClusterCold) validateCold(ctx context.Context, request LifecycleCheck, s *installsafety.Snapshot, r *installsafety.RuntimeSnapshot) ([]*corev1.PersistentVolume, error) {
+	volumes, err := c.prerequisites.coldVolumes(ctx, s, r)
+	if err != nil {
+		return nil, ErrColdSafety
+	}
+	if s.Leases != nil {
+		for i := range s.Leases.Items {
+			s.Leases.Items[i] = normalizeLeaseTimes(s.Leases.Items[i])
+		}
+	}
+	if installsafety.ValidateCold(request.Target, s, r, request.Snapshot.Document().Resources, volumes, c.games) != nil {
+		return nil, ErrColdSafety
+	}
+	return volumes, nil
 }
 
 // Each PV read is an exact-name GET derived from the complete live namespace

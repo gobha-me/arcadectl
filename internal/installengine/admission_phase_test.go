@@ -5,7 +5,11 @@ package installengine
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -31,6 +35,72 @@ func phaseLeaderFixture(pod *corev1.Pod, index int, now time.Time) coordinationv
 		Name: name, Namespace: pod.Namespace, UID: uid, ResourceVersion: "101", CreationTimestamp: created,
 		ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "manager", Operation: metav1.ManagedFieldsOperationUpdate, APIVersion: "coordination.k8s.io/v1", Time: &managed, FieldsType: "FieldsV1", FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:acquireTime":{},"f:holderIdentity":{},"f:leaseDurationSeconds":{},"f:leaseTransitions":{},"f:renewTime":{}}}`)}}},
 	}, Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To(pod.Name + "_10000000-0000-4000-8000-000000000099"), LeaseDurationSeconds: ptr.To[int32](15), LeaseTransitions: ptr.To[int32](0), AcquireTime: &acquire, RenewTime: &renew}}
+}
+
+func TestInstallerLeaseTimezones(t *testing.T) {
+	const resultPathEnv = "ARCADECLT_TEST_LEASE_BASELINE"
+	if path := os.Getenv(resultPathEnv); path != "" {
+		now := time.Date(2026, time.July, 1, 12, 0, 0, 123456000, time.UTC)
+		_, offset := now.Local().Zone()
+		wantOffset := 0
+		if os.Getenv("TZ") == "America/New_York" {
+			wantOffset = -4 * 60 * 60
+		}
+		if offset != wantOffset {
+			t.Fatalf("subprocess timezone offset = %d, want %d", offset, wantOffset)
+		}
+		plan := fixturePlan(t)
+		v, ns, lists := readyControllerFixture(t, plan)
+		pods := lists["Pod"].(*corev1.PodList).DeepCopy()
+		d := admissionPauseFamilies(t, v, lists, [2]bool{true, false})
+		lease := phaseLeaderFixture(&pods.Items[0], 0, now)
+		lists["Lease"] = &coordinationv1.LeaseList{Items: []coordinationv1.Lease{lease}}
+		states, observation, err := admissionClassifyObservationTest(t, v, ns, lists, d, plan, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		baseline, err := capturePhaseBaseline(observation, states, now)
+		if err != nil || len(baseline.Leaders) != 1 {
+			t.Fatalf("capture live leader baseline: %v", err)
+		}
+		if got := baseline.Leaders[0].RenewTime; got != "2026-07-01T11:59:58.123456Z" {
+			t.Fatalf("normalized renewal = %q", got)
+		}
+		body, err := json.Marshal(baseline.Leaders[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, body, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	dir := t.TempDir()
+	var utc []byte
+	for _, zone := range []string{"UTC", "America/New_York"} {
+		path := filepath.Join(dir, "leader.json")
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^Test(InstallerLeaseTimezones|ColdBoundProviderBracketsWorldPolicyAndJournalIdentity)$/^leader-renewal$")
+		cmd.Env = append(os.Environ(), "TZ="+zone, resultPathEnv+"="+path)
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err != nil {
+			t.Fatalf("TZ=%s: %v\n%s", zone, err, out)
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if utc == nil {
+			utc = body
+		} else if !bytes.Equal(body, utc) {
+			t.Fatalf("TZ=%s captured a different normalized leader: %s vs %s", zone, body, utc)
+		}
+	}
 }
 
 // These test the internal initial baseline from an actual sealed HTTP observer;
@@ -206,6 +276,7 @@ func TestAdmissionInitialPhaseLeaderClockDomainsRemainBounded(t *testing.T) {
 				changed.Spec.AcquireTime = &metav1.MicroTime{}
 			case "non-utc-acquire":
 				changed.Spec.AcquireTime.Time = changed.Spec.AcquireTime.In(time.FixedZone("foreign", 3600))
+				wantValid = true
 			case "submicro-acquire":
 				changed.Spec.AcquireTime.Time = changed.Spec.AcquireTime.Add(time.Nanosecond)
 			case "acquire-after-renew":
@@ -244,8 +315,8 @@ func TestAdmissionInitialPhaseLeaderClockDomainsRemainBounded(t *testing.T) {
 			if wantValid {
 				before := fixturePhaseBaseline{Version: "admission-phase-v1", Leaders: []fixturePhaseLeader{original}}
 				after := fixturePhaseBaseline{Version: "admission-phase-v1", Leaders: []fixturePhaseLeader{observed}}
-				if samePhaseBaseline(before, after) {
-					t.Fatal("immutable acquisition/server creation changed between original reads")
+				if samePhaseBaseline(before, after) != (scenario == "non-utc-acquire") {
+					t.Fatal("baseline did not distinguish an instant change from a timezone change")
 				}
 			}
 		})

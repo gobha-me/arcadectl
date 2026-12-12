@@ -71,6 +71,10 @@ func newReconcileFailure(conditionType, reason, message string, _ error, retry b
 }
 
 func (r *GameServerReconciler) reportFailure(ctx context.Context, server *arcadev1alpha1.GameServer, progress conditionProgress, failure *reconcileFailure) error {
+	return r.reportFailureWithData(ctx, server, progress, nil, failure)
+}
+
+func (r *GameServerReconciler) reportFailureWithData(ctx context.Context, server *arcadev1alpha1.GameServer, progress conditionProgress, data *arcadev1alpha1.RetainedDataReference, failure *reconcileFailure) error {
 	progress.set(failure.conditionType, metav1.ConditionFalse, failure.reason, failure.message)
 	progress.fillBlocked(failure.reason)
 	readyReason := arcadev1alpha1.ReasonReconcileFailed
@@ -85,7 +89,7 @@ func (r *GameServerReconciler) reportFailure(ctx context.Context, server *arcade
 	}
 	progress.set(arcadev1alpha1.ConditionReady, metav1.ConditionFalse, readyReason,
 		"the game server is not ready; follow the failed condition's safe operator action")
-	statusErr := r.updateStatus(ctx, server, arcadev1alpha1.PhaseFailed, progress, nil)
+	statusErr := r.updateStatusWithData(ctx, server, arcadev1alpha1.PhaseFailed, progress, nil, data)
 	if !failure.retry {
 		return statusErr
 	}

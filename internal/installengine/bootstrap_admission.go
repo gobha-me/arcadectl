@@ -123,8 +123,8 @@ func (a *ClusterAdmission) VerifyBootstrap(ctx context.Context, request Lifecycl
 		if !bootstrapRuntimeAbsent(s, r) || !bootstrapCredentials(request.Snapshot.Document(), s) {
 			return [32]byte{}, ErrAdmission
 		}
-		volumes, err := p.coldVolumes(ctx, s, r)
-		if err != nil || installsafety.ValidateCold(request.Target, s, r, request.Snapshot.Document().Resources, volumes, cold.games) != nil {
+		volumes, err := cold.validateCold(ctx, request, s, r)
+		if err != nil {
 			return [32]byte{}, ErrAdmission
 		}
 		return coldWorldWitness(observation, volumes)
