@@ -432,10 +432,10 @@ func (r *ArcadeOperationReconciler) operationTargetData(ctx context.Context, o *
 		server = server.DeepCopy()
 		server.Spec.Settings = runtime.RawExtension{Raw: []byte(*input.SettingsJSON)}
 	}
-	return r.operationServerData(ctx, server)
+	return r.operationServerData(ctx, server, o.Spec.Action == arcade.OperationServerStop)
 }
 
-func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, server *arcade.GameServer) (*arcade.RetainedDataReference, error) {
+func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, server *arcade.GameServer, allowTerminating bool) (*arcade.RetainedDataReference, error) {
 	if r.Catalog == nil {
 		return nil, operationError("unsupported")
 	}
@@ -448,15 +448,21 @@ func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, ser
 		return nil, operationError("validation_failed")
 	}
 	data := &arcade.RetainedDataReference{Identity: plan.DataIdentity}
+	terminating := false
 	for _, claim := range plan.DataClaims {
 		pvc := &corev1.PersistentVolumeClaim{}
 		if err := r.operationReference(ctx, client.ObjectKeyFromObject(claim.Desired), pvc, "invalid_reference"); err != nil {
 			return nil, err
 		}
-		if pvc.UID == "" || validateExistingDataClaim(pvc, claim) != nil || pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
+		terminating = terminating || !pvc.DeletionTimestamp.IsZero()
+		if pvc.UID == "" || validateDataClaim(pvc, claim, allowTerminating) != nil || pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
 			return nil, operationError("invalid_reference")
 		}
 		data.Claims = append(data.Claims, arcade.RetainedDataClaimReference{Path: claim.Desired.Labels[platformkube.LabelDataPath], ClaimRef: arcade.ExactLocalReference{Name: pvc.Name, UID: string(pvc.UID)}})
+	}
+	// A terminating claim is usable only as an identity for a stop fence.
+	if terminating && !sameDataSelection(data, server.Status.ObservedData) {
+		return nil, operationError("invalid_reference")
 	}
 	if server.Status.ActiveData != nil && (!sameDataSelection(data, server.Status.ActiveData) || !sameDataSelection(data, server.Status.ObservedData)) {
 		return nil, operationError("target_changed")

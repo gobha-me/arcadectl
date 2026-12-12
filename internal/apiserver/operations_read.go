@@ -189,6 +189,13 @@ func failureOutput(input *arcadev1.OperationFailure) *adminv1.Failure {
 }
 func operationOutput(input *arcadev1.ArcadeOperation) adminv1.Operation {
 	output := adminv1.Operation{Version: "v1", OperationID: input.Name, UID: string(input.UID), Generation: input.Generation, Action: string(input.Spec.Action), Phase: phaseOutput(string(input.Status.Phase)), ObservedGeneration: input.Status.ObservedGeneration, StartedAt: timeOutput(input.Status.StartedAt), CompletedAt: timeOutput(input.Status.CompletedAt), Failure: failureOutput(input.Status.Failure), DestroyPreview: operationPreviewOutput(input), PollURL: "/v1/operations/" + input.Name}
+	// A stop records its exact server child on a storage fault after drain.
+	if input.Spec.Action == arcadev1.OperationServerStop && input.Status.Phase == arcadev1.OperationPhaseFailed &&
+		input.Status.Child != nil && input.Status.Child.Kind == "GameServer" &&
+		output.Failure != nil && output.Failure.Code == "invalid_reference" {
+		output.Failure.Message = "The game runtime is stopped. Retained storage requires attention."
+		output.Failure.SuggestedAction = "Inspect the exact GameServer's StorageReady condition and the retained claim and volume events before restarting."
+	}
 	if input.Status.Phase == "" {
 		output.Phase = "Accepted"
 	}
