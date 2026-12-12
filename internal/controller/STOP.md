@@ -8,6 +8,5 @@ existing bound claims and changes only the desired state in the server spec.
 If the stored settings fail adapter validation, the server still reports
 `SpecValid=False` with reason `InvalidSpec` and remains unready. A successful
 stop only confirms shutdown. Starting the server requires valid settings.
-Once the corrective configure path in #263 is available, submit valid
-replacement settings with configure against the current server before starting
-it again.
+Use configure to submit valid replacement settings against the current server
+before starting it again.
