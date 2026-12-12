@@ -189,3 +189,17 @@ func writeServerCA(t *testing.T, server *httptest.Server) string {
 	}
 	return path
 }
+
+func TestParseSelfResponseRejectsDuplicateFields(t *testing.T) {
+	const fields = `"version":"v1","principalId":"admin","credentialId":"c1","expiresAt":"2030-01-01T00:00:00Z","namespace":"n"`
+	for _, duplicate := range []string{
+		`"credentialId":"c2"`,
+		`"CREDENTIALID":"c2"`,
+		`"NameSpace":"other"`,
+		`"ver\u017fion":"v2"`, // Unicode long s folds to s.
+	} {
+		if _, err := parseSelfResponse([]byte("{" + fields + "," + duplicate + "}")); err != ErrActivationIncomplete {
+			t.Errorf("duplicate %s returned %v, want ErrActivationIncomplete", duplicate, err)
+		}
+	}
+}
