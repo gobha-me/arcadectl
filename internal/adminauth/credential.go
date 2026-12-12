@@ -294,7 +294,7 @@ func inspectJSONValue(decoder *json.Decoder) error {
 	}
 	switch delimiter {
 	case '{':
-		seen := make(map[string]struct{})
+		var seen []string
 		for decoder.More() {
 			keyToken, err := decoder.Token()
 			if err != nil {
@@ -304,10 +304,13 @@ func inspectJSONValue(decoder *json.Decoder) error {
 			if !ok {
 				return errInvalidCredential
 			}
-			if _, exists := seen[key]; exists {
-				return errInvalidCredential
+			// Match encoding/json's case-insensitive struct field lookup.
+			for _, previous := range seen {
+				if strings.EqualFold(previous, key) {
+					return errInvalidCredential
+				}
 			}
-			seen[key] = struct{}{}
+			seen = append(seen, key)
 			if err := inspectJSONValue(decoder); err != nil {
 				return err
 			}
