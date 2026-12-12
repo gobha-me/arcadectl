@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -560,5 +561,27 @@ func TestOperationRetainedReadTransientRecheckIsRetryable(t *testing.T) {
 	_ = json.Unmarshal(response.Body.Bytes(), &problem)
 	if response.Code != 503 || problem.Code != "api_unavailable" || !problem.Retryable || strings.Contains(response.Body.String()+audit.String(), "SECRET-CANARY") {
 		t.Fatal("transient retained evidence lookup was reported as a permanent identity rejection")
+	}
+}
+
+func TestAuthenticatedStopStorageFaultOutput(t *testing.T) {
+	receipt := &arcadev1.ArcadeOperation{
+		ObjectMeta: metav1.ObjectMeta{Name: "stop-receipt", Namespace: "arcadectl-system", UID: "stop-uid"},
+		Spec:       arcadev1.ArcadeOperationSpec{Action: arcadev1.OperationServerStop},
+		Status: arcadev1.ArcadeOperationStatus{
+			Phase:   arcadev1.OperationPhaseFailed,
+			Child:   &arcadev1.OperationChildReference{Kind: "GameServer"},
+			Failure: &arcadev1.OperationFailure{Code: "invalid_reference", Message: "untrusted text"},
+		},
+	}
+	boundary, _, _, _ := operationFixture(t, receipt)
+	response := operationHTTP(boundary, "GET", "/v1/operations/stop-receipt", "", "", "")
+	var output adminv1.Operation
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &output) != nil {
+		t.Fatalf("stop status = %d %s", response.Code, response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), "untrusted text") || output.Failure == nil || output.Failure.Code != "invalid_reference" || !strings.Contains(output.Failure.Message, "runtime is stopped") ||
+		!strings.Contains(output.Failure.SuggestedAction, "StorageReady") {
+		t.Fatalf("expected bounded offline storage guidance, got %#v", output.Failure)
 	}
 }
