@@ -15,6 +15,7 @@ import (
 	"github.com/gobha-me/arcadectl/internal/operations"
 	platformdata "github.com/gobha-me/arcadectl/internal/platform/data"
 	platformkube "github.com/gobha-me/arcadectl/internal/platform/kube"
+	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -71,12 +72,16 @@ func (r *ArcadeOperationReconciler) reconcileOperationServer(ctx context.Context
 		intent.DesiredState = arcade.DesiredStateRunning
 	}
 	transition := operationTransition(o, step)
+	// Reject a stale target before taking the initial world fence.
+	if transition == nil && !operationExactServer(server, plan.Server) {
+		return operationError("target_changed")
+	}
 	stop := o.Spec.Action == arcade.OperationServerStop
 	stopApplied := stop && transition != nil && operationTransitionApplied(o, server, transition, intent)
 	// Once our stop is applied, native runtime and storage observations settle
 	// the receipt. PVC protection may finish deleting the claim during drain.
 	if !stopApplied {
-		data, err := r.operationServerData(ctx, server, stop)
+		data, err := r.operationTargetData(ctx, o, server)
 		if err != nil {
 			return err
 		}
@@ -88,9 +93,6 @@ func (r *ArcadeOperationReconciler) reconcileOperationServer(ctx context.Context
 		return err
 	}
 	if transition == nil {
-		if !operationExactServer(server, plan.Server) {
-			return operationError("target_changed")
-		}
 		return r.journalOperationTransition(ctx, o, server, step, intent)
 	}
 	if err := r.applyOperationTransition(ctx, o, server, transition, intent); err != nil {
@@ -109,6 +111,15 @@ func (r *ArcadeOperationReconciler) reconcileOperationServer(ctx context.Context
 		})
 	}
 	if !operationRuntimeObserved(server, intent.DesiredState, plan.Data) {
+		if o.Spec.Action == arcade.OperationServerStart && intent.DesiredState == arcade.DesiredStateRunning {
+			exceeded, err := r.operationStartDeadlineExceeded(ctx, server, plan.Data)
+			if err != nil {
+				return err
+			}
+			if exceeded {
+				return operationError(operationStartDeadlineCode)
+			}
+		}
 		if server.Status.Phase == arcade.PhaseFailed || o.Status.StartedAt != nil && r.now().Time.Sub(o.Status.StartedAt.Time) > 15*time.Minute {
 			return r.operationProgressGuidance(ctx, o, "api_unavailable")
 		}
@@ -143,6 +154,35 @@ func operationStopStorageFaultObserved(server *arcade.GameServer, data *arcade.R
 	storage := meta.FindStatusCondition(server.Status.Conditions, arcade.ConditionStorageReady)
 	return storage != nil && storage.ObservedGeneration == server.Generation && storage.Status == metav1.ConditionFalse &&
 		storage.Reason != arcade.ReasonBlocked
+}
+
+const operationStartDeadlineCode = "workload_progress_deadline_exceeded"
+
+// A Failed GameServer can outlive a recovered rollout. Corroborate its current
+// failure against the live, controlled Deployment before settling the receipt.
+func (r *ArcadeOperationReconciler) operationStartDeadlineExceeded(ctx context.Context, server *arcade.GameServer, data *arcade.RetainedDataReference) (bool, error) {
+	workload := meta.FindStatusCondition(server.Status.Conditions, arcade.ConditionWorkloadReady)
+	if server.Status.Phase != arcade.PhaseFailed || server.Status.ObservedGeneration != server.Generation ||
+		workload == nil || workload.ObservedGeneration != server.Generation || workload.Status != metav1.ConditionFalse ||
+		workload.Reason != arcade.ReasonWorkloadUnavailable || !sameDataSelection(data, server.Status.ObservedData) {
+		return false, nil
+	}
+
+	deployment := &appsv1.Deployment{}
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(server), deployment); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	owner := metav1.OwnerReference{APIVersion: arcade.GroupVersion.String(), Kind: "GameServer", Name: server.Name, UID: server.UID}
+	if deployment.UID == "" || !deployment.DeletionTimestamp.IsZero() ||
+		requireControlledBy(deployment, owner) != nil || deployment.Status.ObservedGeneration != deployment.Generation {
+		return false, nil
+	}
+	for _, condition := range deployment.Status.Conditions {
+		if workloadProgressDeadlineExceeded(condition) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func operationTransition(o *arcade.ArcadeOperation, step string) *arcade.OperationServerTransition {
@@ -440,11 +480,17 @@ func (r *ArcadeOperationReconciler) releaseOperationLease(ctx context.Context, o
 	return client.IgnoreNotFound(r.Delete(ctx, lease, client.Preconditions{UID: &uid, ResourceVersion: &rv}))
 }
 
-// receiptRuntimeAllowed permits only the journaled, fully attributed server
-// generation under a receipt-owned world fence. A name/state match alone is not
-// authorization, and a native data-operation lease never enters this branch.
-func receiptRuntimeAllowed(o *arcade.ArcadeOperation, server *arcade.GameServer, lease *coordinationv1.Lease) bool {
-	if string(o.UID) != lease.Labels[operationReceiptUIDLabel] || (!o.DeletionTimestamp.IsZero() && o.Status.Phase != arcade.OperationPhaseSucceeded) || (operationTerminal(o.Status.Phase) && o.Status.Phase != arcade.OperationPhaseSucceeded) || !operationServerAction(o.Spec.Action) || o.Status.Plan == nil || o.Status.Plan.ServerIntent == nil || !containsOperationFinalizer(o) {
+// receiptRuntimeAllowed permits exact receipt settlement and keeps an unchanged
+// configure running while its receipt marker is pending.
+func (r *GameServerReconciler) receiptRuntimeAllowed(ctx context.Context, o *arcade.ArcadeOperation, server *arcade.GameServer, lease *coordinationv1.Lease, plan platformkube.Plan) bool {
+	if string(o.UID) != lease.Labels[operationReceiptUIDLabel] || (!o.DeletionTimestamp.IsZero() && o.Status.Phase != arcade.OperationPhaseSucceeded) || !operationServerAction(o.Spec.Action) || o.Status.Plan == nil || o.Status.Plan.ServerIntent == nil || !containsOperationFinalizer(o) {
+		return false
+	}
+	// During cleanup, keep the exact failed start from triggering an implicit
+	// drain. A subsequent stop receipt owns the change to stopped intent.
+	if operationTerminal(o.Status.Phase) && o.Status.Phase != arcade.OperationPhaseSucceeded &&
+		!(o.Spec.Action == arcade.OperationServerStart && o.Status.Phase == arcade.OperationPhaseFailed &&
+			o.Status.Failure != nil && o.Status.Failure.Code == operationStartDeadlineCode) {
 		return false
 	}
 	intent, err := operations.ServerSpec(*o.Status.Plan.ServerIntent)
@@ -472,6 +518,20 @@ func receiptRuntimeAllowed(o *arcade.ArcadeOperation, server *arcade.GameServer,
 	}
 	if o.Status.Plan.Server == nil || o.Status.Plan.Server.UID != string(server.UID) || o.Status.Plan.Server.Name != server.Name || o.Status.Plan.Data == nil || o.Status.Plan.Data.Identity != identity {
 		return false
+	}
+	// Lease creation can enqueue the server before even the Apply journal is
+	// visible. Prove the no-op from the frozen intent and the live exact world.
+	if o.Spec.Action == arcade.OperationServerConfigure && !operationTerminal(o.Status.Phase) &&
+		intent.DesiredState == arcade.DesiredStateRunning &&
+		operationExactServer(server, o.Status.Plan.Server) && operationSpecsEqual(server.Spec, intent) {
+		apply := operationTransition(o, "Apply")
+		digest, err := operations.SpecDigest(intent)
+		if err != nil || apply != nil && (apply.FromGeneration != server.Generation || apply.ToGeneration != server.Generation ||
+			apply.DesiredState != intent.DesiredState || apply.SpecDigest != digest) {
+			return false
+		}
+		storage, failure := r.observeStorage(ctx, plan.DataClaims)
+		return failure == nil && storage.ready && sameDataSelection(storage.data, o.Status.Plan.Data)
 	}
 	step := server.Annotations[operationStepAnnotation]
 	transition := operationTransition(o, step)

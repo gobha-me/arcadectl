@@ -12,12 +12,16 @@ import (
 	"time"
 
 	arcade "github.com/gobha-me/arcadectl/api/v1alpha1"
+	"github.com/gobha-me/arcadectl/internal/games/factorio"
 	"github.com/gobha-me/arcadectl/internal/operations"
 	platformkube "github.com/gobha-me/arcadectl/internal/platform/kube"
+	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -38,8 +42,13 @@ func newOperationTest(t *testing.T, action arcade.ArcadeOperationAction, extras 
 			Target: &arcade.ExactGameServerReference{ExactLocalReference: arcade.ExactLocalReference{Name: server.Name, UID: string(server.UID)}, Generation: server.Generation, DesiredState: server.Spec.DesiredState}}}}
 	objects := []client.Object{receipt, server, claim}
 	objects = append(objects, extras...)
-	kube := fake.NewClientBuilder().WithScheme(base.Scheme).
-		WithStatusSubresource(&arcade.ArcadeOperation{}, &arcade.GameServer{}, &arcade.GameBackup{}, &arcade.GameRestore{}, &arcade.GameDestroy{}, &corev1.PersistentVolumeClaim{}).
+	kube := operationTestClient(base.Scheme, objects...)
+	return &ArcadeOperationReconciler{Client: kube, APIReader: kube, Scheme: base.Scheme, Catalog: base.Catalog, Now: func() metav1.Time { return metav1.NewTime(time.Unix(1_800_000_000, 0)) }}, receipt, server
+}
+
+func operationTestClient(scheme *runtime.Scheme, objects ...client.Object) client.Client {
+	return fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&appsv1.Deployment{}, &corev1.Service{}, &arcade.ArcadeOperation{}, &arcade.GameServer{}, &arcade.GameBackup{}, &arcade.GameRestore{}, &arcade.GameDestroy{}, &corev1.PersistentVolumeClaim{}).
 		WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.CreateOption) error {
 			if object.GetUID() == "" {
@@ -51,6 +60,9 @@ func newOperationTest(t *testing.T, action arcade.ArcadeOperationAction, extras 
 			return c.Create(ctx, object, opts...)
 		},
 		Patch: func(ctx context.Context, c client.WithWatch, object client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if patch.Type() == types.ApplyPatchType {
+				return applyPatchAsUpdate(ctx, c, object, patch, opts...)
+			}
 			prior := object.DeepCopyObject().(client.Object)
 			if err := c.Get(ctx, client.ObjectKeyFromObject(object), prior); err != nil {
 				return err
@@ -72,7 +84,6 @@ func newOperationTest(t *testing.T, action arcade.ArcadeOperationAction, extras 
 			return nil
 		},
 	}).Build()
-	return &ArcadeOperationReconciler{Client: kube, APIReader: kube, Scheme: base.Scheme, Catalog: base.Catalog, Now: func() metav1.Time { return metav1.NewTime(time.Unix(1_800_000_000, 0)) }}, receipt, server
 }
 func operationTestStep(t *testing.T, r *ArcadeOperationReconciler, o *arcade.ArcadeOperation) *arcade.ArcadeOperation {
 	t.Helper()
@@ -122,6 +133,129 @@ func operationTestObserve(t *testing.T, r *ArcadeOperationReconciler, server *ar
 	}
 }
 
+func TestArcadeOperationConfigurePreservesReadyRuntime(t *testing.T) {
+	for _, scenario := range []string{"unchanged", "stale"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			games, kube, _, request := readyPlayerServiceFixture(t)
+			games.Client = kube
+			receipts := &ArcadeOperationReconciler{Client: kube, APIReader: kube, Catalog: games.Catalog}
+			endpoint := arcade.ObservedEndpoint{Name: "game", Protocol: "UDP", Address: originalPlayerAddress, Port: 34197}
+			server := assertPlayerServiceEndpoints(t, kube, request.NamespacedName, endpoint)
+			plan, err := platformkube.Build(server, factorio.Definition())
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := plan.Configuration
+			assertObjectExists(t, kube, client.ObjectKeyFromObject(config), config)
+			config.UID = "original-configuration-uid"
+			if err := kube.Update(ctx, config); err != nil {
+				t.Fatal(err)
+			}
+			o := &arcade.ArcadeOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "configure", Namespace: server.Namespace, UID: "configure-uid"},
+				Spec: arcade.ArcadeOperationSpec{Version: "v1", Action: arcade.OperationServerConfigure,
+					Request: arcade.OperationRequest{
+						Precondition: fmt.Sprintf("\"server:%s:%d\"", server.UID, server.Generation),
+						ServerName:   server.Name,
+						Target:       &arcade.ExactGameServerReference{ExactLocalReference: arcade.ExactLocalReference{Name: server.Name, UID: string(server.UID)}, Generation: server.Generation, DesiredState: server.Spec.DesiredState},
+						Configure:    &arcade.OperationConfigureInput{Compute: server.Spec.Compute.DeepCopy()},
+					},
+				},
+			}
+			if err := kube.Create(ctx, o); err != nil {
+				t.Fatal(err)
+			}
+			o = operationTestPlanned(t, receipts, o)
+			reconcileGame := func() {
+				t.Helper()
+				if _, err := games.Reconcile(ctx, request); err != nil {
+					t.Fatal(err)
+				}
+			}
+			deployment := &appsv1.Deployment{}
+			deploymentKey := client.ObjectKeyFromObject(plan.Workload)
+			assertObjectExists(t, kube, deploymentKey, deployment)
+			deploymentUID := deployment.UID
+			if scenario == "stale" {
+				server.Spec.Compute.CPURequest = resource.MustParse("750m")
+				server.Generation++
+				if err := kube.Update(ctx, server); err != nil {
+					t.Fatal(err)
+				}
+				reconcileGame()
+				assertObjectExists(t, kube, deploymentKey, deployment)
+				deployment.Status.ObservedGeneration = deployment.Generation
+				if err := kube.Status().Update(ctx, deployment); err != nil {
+					t.Fatal(err)
+				}
+				reconcileGame()
+				server = assertPlayerServiceEndpoints(t, kube, request.NamespacedName, endpoint)
+			}
+			assertRuntime := func() {
+				t.Helper()
+				for _, runtime := range []struct {
+					key    client.ObjectKey
+					object client.Object
+					uid    types.UID
+				}{
+					{deploymentKey, &appsv1.Deployment{}, deploymentUID},
+					{client.ObjectKeyFromObject(config), &corev1.ConfigMap{}, config.UID},
+					{client.ObjectKeyFromObject(plan.PlayerService), &corev1.Service{}, "original-player-service-uid"},
+				} {
+					assertObjectExists(t, kube, runtime.key, runtime.object)
+					if runtime.object.GetUID() != runtime.uid || runtime.object.GetDeletionTimestamp() != nil {
+						t.Fatalf("%T %s was replaced or is terminating", runtime.object, runtime.key)
+					}
+				}
+				current := assertPlayerServiceEndpoints(t, kube, request.NamespacedName, endpoint)
+				if current.UID != server.UID || current.Generation != server.Generation ||
+					!operationSpecsEqual(current.Spec, server.Spec) || !operationRuntimeObserved(current, arcade.DesiredStateRunning, o.Status.Plan.Data) {
+					t.Fatalf("Ready server changed during configure: %#v", current.Status)
+				}
+			}
+			assertRuntime()
+			o = operationTestStep(t, receipts, o)
+			leaseKey := client.ObjectKey{Namespace: o.Namespace, Name: platformkube.DataOperationLeaseName(o.Status.Plan.Data.Identity)}
+			if scenario == "unchanged" {
+				assertObjectExists(t, kube, leaseKey, &coordinationv1.Lease{})
+				transition := operationTransition(o, "Apply")
+				if transition == nil || transition.FromGeneration != server.Generation || transition.ToGeneration != server.Generation ||
+					operationTestGetServer(t, receipts, server).Labels[operationReceiptUIDLabel] == string(o.UID) {
+					t.Fatal("expected a leased, journaled no-op before applying its marker")
+				}
+			}
+			reconcileGame()
+			assertRuntime()
+			if scenario == "unchanged" {
+				o = operationTestStep(t, receipts, o)
+				reconcileGame()
+				assertRuntime()
+				o = operationTestStep(t, receipts, o)
+				if o.Status.Phase != arcade.OperationPhaseSucceeded || !operationTransitionApplied(o, operationTestGetServer(t, receipts, server), operationTransition(o, "Apply"), server.Spec) {
+					t.Fatalf("configure did not settle with an attributable marker: %#v", o.Status)
+				}
+			} else if o.Status.Phase != arcade.OperationPhaseFailed || o.Status.Failure == nil || o.Status.Failure.Code != "target_changed" {
+				t.Fatalf("stale configure did not reject the changed target: %#v", o.Status)
+			}
+			// Run the GameServer with terminal status before cleanup, then replay the receipt.
+			for range 2 {
+				reconcileGame()
+				assertRuntime()
+				replay := operationTestStep(t, receipts, o)
+				if replay.Status.Phase != o.Status.Phase {
+					t.Fatalf("replay changed terminal phase to %s", replay.Status.Phase)
+				}
+			}
+			if err := kube.Get(ctx, leaseKey, &coordinationv1.Lease{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("configure lease remained after cleanup: %v", err)
+			}
+			reconcileGame()
+			assertRuntime()
+		})
+	}
+}
+
 func TestArcadeOperationRestartUsesWriteAheadAttributableStopAndStart(t *testing.T) {
 	r, o, server := newOperationTest(t, arcade.OperationServerRestart)
 	o = operationTestPlanned(t, r, o)
@@ -152,12 +286,17 @@ func TestArcadeOperationRestartUsesWriteAheadAttributableStopAndStart(t *testing
 	if err := r.Get(context.Background(), types.NamespacedName{Namespace: o.Namespace, Name: platformkube.DataOperationLeaseName(o.Status.Plan.Data.Identity)}, lease); err != nil {
 		t.Fatal(err)
 	}
-	if !receiptRuntimeAllowed(o, running, lease) {
+	games := &GameServerReconciler{Client: r.Client, APIReader: r.APIReader}
+	plan, err := platformkube.Build(running, factorio.Definition())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !games.receiptRuntimeAllowed(context.Background(), o, running, lease, plan) {
 		t.Fatal("exact receipt settlement denied")
 	}
 	tampered := running.DeepCopy()
 	tampered.Spec.ImageDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	if receiptRuntimeAllowed(o, tampered, lease) {
+	if games.receiptRuntimeAllowed(context.Background(), o, tampered, lease, plan) {
 		t.Fatal("changed full spec was authorized")
 	}
 	operationTestObserve(t, r, running)
@@ -165,11 +304,11 @@ func TestArcadeOperationRestartUsesWriteAheadAttributableStopAndStart(t *testing
 	if o.Status.Phase != arcade.OperationPhaseSucceeded {
 		t.Fatal("restart not settled")
 	}
-	if !receiptRuntimeAllowed(o, running, lease) {
+	if !games.receiptRuntimeAllowed(context.Background(), o, running, lease, plan) {
 		t.Fatal("completed exact Running receipt lost runtime authority before fence release")
 	}
 	for _, changed := range []*arcade.GameServer{tampered, func() *arcade.GameServer { copy := running.DeepCopy(); copy.UID = "replacement"; return copy }(), func() *arcade.GameServer { copy := running.DeepCopy(); copy.Generation++; return copy }()} {
-		if receiptRuntimeAllowed(o, changed, lease) {
+		if games.receiptRuntimeAllowed(context.Background(), o, changed, lease, plan) {
 			t.Fatal("completed receipt authorized a changed spec or identity")
 		}
 	}
@@ -774,6 +913,8 @@ type operationFailingReader struct {
 func (r *operationFailingReader) Get(ctx context.Context, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
 	kind := ""
 	switch object.(type) {
+	case *appsv1.Deployment:
+		kind = "deployment"
 	case *arcade.GameServer:
 		kind = "server"
 	case *arcade.ArcadeOperation:

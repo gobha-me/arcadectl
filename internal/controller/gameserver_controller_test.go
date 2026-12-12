@@ -1217,7 +1217,7 @@ func newTestReconciler(t *testing.T, objects ...client.Object) (*GameServerRecon
 	}
 	kubeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&arcadev1alpha1.GameServer{}, &appsv1.Deployment{}, &corev1.Service{}, &corev1.PersistentVolumeClaim{}).
+		WithStatusSubresource(&arcadev1alpha1.GameServer{}, &arcadev1alpha1.ArcadeOperation{}, &appsv1.Deployment{}, &corev1.Service{}, &corev1.PersistentVolumeClaim{}).
 		WithInterceptorFuncs(interceptor.Funcs{Create: createWithDeploymentMetadata, Patch: applyPatchAsUpdate}).
 		WithObjects(objects...).
 		Build()
@@ -1510,4 +1510,63 @@ func assertCondition(t *testing.T, kubeClient client.Client, key types.Namespace
 	if condition == nil || condition.Status != status || condition.Reason != reason || condition.ObservedGeneration != server.Generation {
 		t.Fatalf("%s condition = %#v, want status %q reason %q generation %d", conditionType, condition, status, reason, server.Generation)
 	}
+}
+
+func TestReconcilePinsRunningWorldBeforeReady(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	server := controllerTestServer(arcadev1alpha1.DesiredStateRunning)
+	reconciler, kubeClient := newTestReconciler(t, server)
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(server)}
+	claimKey := types.NamespacedName{Namespace: server.Namespace, Name: "factory-factorio-world"}
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	markClaimBound(t, kubeClient, claimKey, resource.MustParse("10Gi"))
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	assertPhase(t, kubeClient, request.NamespacedName, arcadev1alpha1.PhaseStarting, metav1.ConditionFalse, arcadev1alpha1.ReasonWorkloadPending)
+	assertCondition(t, kubeClient, request.NamespacedName, arcadev1alpha1.ConditionStorageReady, metav1.ConditionTrue, arcadev1alpha1.ReasonClaimsReady)
+
+	claim := &corev1.PersistentVolumeClaim{}
+	if err := kubeClient.Get(ctx, claimKey, claim); err != nil {
+		t.Fatal(err)
+	}
+	stored := &arcadev1alpha1.GameServer{}
+	if err := kubeClient.Get(ctx, request.NamespacedName, stored); err != nil {
+		t.Fatal(err)
+	}
+	wantClaim := arcadev1alpha1.RetainedDataClaimReference{
+		Path:     "world",
+		ClaimRef: arcadev1alpha1.ExactLocalReference{Name: claim.Name, UID: string(claim.UID)},
+	}
+	data := stored.Status.ObservedData
+	if data == nil || data.Identity != claim.Labels[platformkube.LabelDataIdentity] ||
+		len(data.Claims) != 1 || data.Claims[0] != wantClaim {
+		t.Errorf("starting status observed data = %#v, want exact claim %#v", data, wantClaim)
+	}
+	if len(stored.Status.Endpoints) != 0 {
+		t.Fatalf("starting status published endpoints: %#v", stored.Status.Endpoints)
+	}
+
+	if err := kubeClient.Delete(ctx, claim); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconciler.Reconcile(ctx, request); err == nil {
+		t.Fatal("missing claim was accepted before the server ever became ready")
+	}
+	assertNotFound(t, kubeClient, claimKey, &corev1.PersistentVolumeClaim{})
+	assertCondition(t, kubeClient, request.NamespacedName, arcadev1alpha1.ConditionStorageReady, metav1.ConditionFalse, arcadev1alpha1.ReasonRetainedDataMissing)
+
+	claim.ResourceVersion = ""
+	claim.UID = "replacement-uid"
+	if err := kubeClient.Create(ctx, claim); err != nil {
+		t.Fatal(err)
+	}
+	markClaimBound(t, kubeClient, claimKey, resource.MustParse("10Gi"))
+	if _, err := reconciler.Reconcile(ctx, request); err == nil {
+		t.Fatal("same-name claim with a different UID was accepted")
+	}
+	assertCondition(t, kubeClient, request.NamespacedName, arcadev1alpha1.ConditionStorageReady, metav1.ConditionFalse, arcadev1alpha1.ReasonRetainedDataConflict)
 }
