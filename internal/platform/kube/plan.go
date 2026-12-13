@@ -41,7 +41,7 @@ const (
 	AnnotationConfigurationHash = "arcade.gobha.me/configuration-sha256"
 	ManagerName                 = "arcadectl"
 	maxSettingsLen              = 64 * 1024
-	configurationVolumeName     = "arcadectl-configuration"
+	configurationVolumeName     = game.ConfigurationVolumeName
 	configurationSourcePath     = "/arcadectl/configuration"
 	privateReadinessPath        = "/arcadectl/readiness"
 	configurationMaterializer   = "busybox@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0"
@@ -198,9 +198,6 @@ func validateIntent(server *arcadev1alpha1.GameServer, definition game.Definitio
 		return invalid(ValidationSettings, err)
 	}
 	for _, persistentPath := range definition.PersistentPaths {
-		if persistentPath.Name == configurationVolumeName {
-			return invalid(ValidationGame, fmt.Errorf("persistent path name %q is reserved by the platform", persistentPath.Name))
-		}
 		if _, err := dataClaimName(server.Name, definition.ID, persistentPath.Name); err != nil {
 			return invalid(ValidationIdentity, err)
 		}

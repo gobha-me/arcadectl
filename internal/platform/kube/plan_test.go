@@ -784,6 +784,10 @@ func TestBuildRejectsReservedPersistentVolumeName(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "reserved by the platform") {
 		t.Fatalf("Build() error = %v, want reserved volume-name refusal", err)
 	}
+	var validationErr *ValidationError
+	if !errors.As(err, &validationErr) || validationErr.Category != ValidationGame {
+		t.Fatalf("Build() error = %v, want validation category %q", err, ValidationGame)
+	}
 }
 
 func testServer(name, gameID string, desiredState arcadev1alpha1.DesiredState) *arcadev1alpha1.GameServer {
