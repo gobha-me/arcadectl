@@ -565,7 +565,7 @@ func (r *GameRestoreReconciler) releaseRestoreLeases(ctx context.Context, restor
 		if !platformkube.RestoreOperationLeaseMatches(lease, operation, restore.Spec.Target.Name, identity) {
 			return errors.New("refuse to release a foreign retained-data restore lease")
 		}
-		if err := r.Delete(ctx, lease); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Delete(ctx, lease, cleanupPreconditions(lease)); err != nil && !apierrors.IsNotFound(err) {
 			return errors.New("release retained-data restore lease failed")
 		}
 	}
@@ -1029,8 +1029,7 @@ func (r *GameRestoreReconciler) deleteRestoreWorkerAndWait(ctx context.Context, 
 		if !restoreControlledBy(job, restore) {
 			return false, errors.New("refuse to delete foreign restore Job")
 		}
-		foreground := metav1.DeletePropagationForeground
-		if err := r.Delete(ctx, job, &client.DeleteOptions{PropagationPolicy: &foreground}); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Delete(ctx, job, cleanupPreconditions(job), client.PropagationPolicy(metav1.DeletePropagationForeground)); err != nil && !apierrors.IsNotFound(err) {
 			return false, errors.New("stop owned restore Job failed")
 		}
 		return true, nil
@@ -1090,7 +1089,7 @@ func (r *GameRestoreReconciler) deleteRestoreStageAuthorityAndWait(ctx context.C
 		if !restoreControlledBy(object, restore) || object.GetLabels()[platformkube.LabelRestoreStage] != string(stage) {
 			return false, errors.New("refuse to delete foreign restore worker authority")
 		}
-		if err := r.Delete(ctx, object); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Delete(ctx, object, cleanupPreconditions(object)); err != nil && !apierrors.IsNotFound(err) {
 			return false, errors.New("remove scoped restore worker authority failed")
 		}
 		return true, nil
@@ -1106,7 +1105,7 @@ func (r *GameRestoreReconciler) deleteRestoreStageAuthorityAndWait(ctx context.C
 	if !restoreControlledBy(input, restore) || input.Labels[platformkube.LabelRestoreStage] != string(stage) {
 		return false, errors.New("refuse to delete foreign restore worker input")
 	}
-	if err := r.Delete(ctx, input); err != nil && !apierrors.IsNotFound(err) {
+	if err := r.Delete(ctx, input, cleanupPreconditions(input)); err != nil && !apierrors.IsNotFound(err) {
 		return false, errors.New("remove scoped restore worker input failed")
 	}
 	return true, nil

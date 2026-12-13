@@ -178,6 +178,21 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 		}
 		return ctrl.Result{RequeueAfter: requeue}, nil
 	}
+	// Once a stopped server has observed an exact world, a missing or
+	// replaced claim is a storage fault, not an opportunity to provision it.
+	if server.Spec.DesiredState == arcadev1alpha1.DesiredStateStopped {
+		if data := server.Status.ObservedData; data != nil && data.Identity == plan.DataIdentity {
+			for i := range plan.DataClaims {
+				claim := &plan.DataClaims[i]
+				for _, observed := range data.Claims {
+					if claim.RequiredUID == "" && observed.ClaimRef.Name == claim.Desired.Name &&
+						observed.Path == claim.Desired.Labels[platformkube.LabelDataPath] {
+						claim.RequiredUID = types.UID(observed.ClaimRef.UID)
+					}
+				}
+			}
+		}
+	}
 	if failure := r.preflightStorage(ctx, server, plan); failure != nil {
 		return ctrl.Result{}, r.reportFailure(ctx, server, progress, failure)
 	}
@@ -186,7 +201,7 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 			failure := newReconcileFailure(
 				arcadev1alpha1.ConditionNetworkReady,
 				arcadev1alpha1.ReasonNetworkOperationFailed,
-				"the legacy player Service could not be inspected; inspect cluster API availability",
+				"player Services could not be reconciled; inspect cluster API availability and permissions",
 				err,
 				true,
 			)
@@ -367,7 +382,23 @@ func (r *GameServerReconciler) dataOperationLocked(ctx context.Context, server *
 		return true, nil
 	}
 	if lease.Labels[operationReceiptUIDLabel] != "" {
-		return !r.receiptRuntimeAllowed(ctx, reader, server, lease, plan), nil
+		receipt := &arcadev1alpha1.ArcadeOperation{}
+		key := types.NamespacedName{Namespace: server.Namespace, Name: lease.Annotations[operationReceiptNameAnnotation]}
+		if err := reader.Get(ctx, key, receipt); err != nil {
+			return false, newReconcileFailure(arcadev1alpha1.ConditionWorkloadReady, arcadev1alpha1.ReasonDataOperationActive,
+				"the lifecycle receipt owning the retained-data fence could not be inspected; verify the receipt and cluster API", err, true)
+		}
+		if r.receiptRuntimeAllowed(ctx, receipt, server, lease, plan) {
+			return false, nil
+		}
+		// A stop fence serializes intent. Only the exact stopped spec can
+		// authorize its drain, even if a replacement selects the same world.
+		if receipt.Spec.Action == arcadev1alpha1.OperationServerStop && operationLeaseMatches(lease, receipt, server.Name, dataIdentity) {
+			return false, newReconcileFailure(arcadev1alpha1.ConditionWorkloadReady, arcadev1alpha1.ReasonDataOperationActive,
+				"an authenticated stop owns the retained-data fence; wait for its exact server intent or for the fence to be released",
+				errors.New("authenticated stop intent is not attributed to this server generation"), true)
+		}
+		return true, nil
 	}
 	wantGeneration := strconv.FormatInt(server.Generation, 10)
 	if lease.Labels[platformkube.LabelRestoreUID] != "" {
@@ -427,7 +458,7 @@ func (r *GameServerReconciler) preflightStorage(ctx context.Context, server *arc
 			)
 		}
 		if claim.RequiredUID == "" && existing.Labels[platformkube.LabelDataIdentity] != desired.Labels[platformkube.LabelDataIdentity] {
-			if err := validateExistingDataClaimBase(existing, claim); err != nil {
+			if err := validateExistingDataClaimBase(existing, claim, false); err != nil {
 				return collisionFailure(arcadev1alpha1.ConditionStorageReady, "PersistentVolumeClaim", key,
 					"Arcadectl will not adopt or modify it; inspect ownership and identity before retrying",
 					fmt.Errorf("preflight foreign retained data claim %s: %w", key, err))
@@ -486,10 +517,25 @@ func (r *GameServerReconciler) selectPlayerService(ctx context.Context, server *
 	if err := r.runtimeReader().Get(ctx, client.ObjectKeyFromObject(server), legacy); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if requireControlledBy(legacy, desired.OwnerReferences[0]) == nil {
-		desired.Name = legacy.Name
+	owner := desired.OwnerReferences[0]
+	if requireControlledBy(legacy, owner) != nil {
+		return nil
 	}
-	return nil
+
+	// A rollback can recreate the legacy Service alongside our portable one.
+	// Keep the legacy endpoint and only remove the exact duplicate we read.
+	key := client.ObjectKeyFromObject(desired)
+	desired.Name = legacy.Name
+	portable := &corev1.Service{}
+	if err := r.runtimeReader().Get(ctx, key, portable); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if requireControlledBy(portable, owner) != nil || !deletionNotRequested(portable) {
+		return nil
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, portable, client.Preconditions{
+		UID: &portable.UID, ResourceVersion: &portable.ResourceVersion,
+	}))
 }
 
 func (r *GameServerReconciler) preflightRuntime(ctx context.Context, server *arcadev1alpha1.GameServer, playerService *corev1.Service) *reconcileFailure {
@@ -562,7 +608,9 @@ func setRuntimeStopped(progress conditionProgress) {
 }
 
 func retainedDataFailure(reason, message string, cause error) *reconcileFailure {
-	return newReconcileFailure(arcadev1alpha1.ConditionStorageReady, reason, message, cause, true)
+	failure := newReconcileFailure(arcadev1alpha1.ConditionStorageReady, reason, message, cause, true)
+	failure.cause = cause
+	return failure
 }
 
 func collisionFailure(conditionType, kind string, key client.ObjectKey, action string, cause error) *reconcileFailure {
@@ -646,7 +694,7 @@ func (r *GameServerReconciler) reconcileDataClaim(ctx context.Context, claim pla
 	}
 
 	if claim.RequiredUID == "" && existing.Labels[platformkube.LabelDataIdentity] != desired.Labels[platformkube.LabelDataIdentity] {
-		if err := validateExistingDataClaimBase(existing, claim); err != nil {
+		if err := validateExistingDataClaimBase(existing, claim, false); err != nil {
 			return fmt.Errorf("%w: claim %s is not a valid Arcadectl retained claim: %v", errDataClaimCollision, key, err)
 		}
 		if existing.Labels[platformkube.LabelDataIdentity] == "" {
@@ -767,11 +815,22 @@ func (r *GameServerReconciler) observeStorage(ctx context.Context, desiredClaims
 	}, nil
 }
 
+var (
+	errClaimTerminating = errors.New("retained claim is terminating")
+	errClaimClass       = errors.New("storage class does not match")
+	errClaimModes       = errors.New("access modes do not match")
+	errClaimSize        = errors.New("referenced claim is smaller than requested")
+)
+
 func validateExistingDataClaim(existing *corev1.PersistentVolumeClaim, claim platformkube.DataClaimPlan) error {
+	return validateDataClaim(existing, claim, false)
+}
+
+func validateDataClaim(existing *corev1.PersistentVolumeClaim, claim platformkube.DataClaimPlan, allowTerminating bool) error {
 	if claim.RequiredUID != "" && existing.UID != claim.RequiredUID {
 		return errors.New("claim UID does not match exact reference")
 	}
-	if err := validateExistingDataClaimBase(existing, claim); err != nil {
+	if err := validateExistingDataClaimBase(existing, claim, allowTerminating); err != nil {
 		return err
 	}
 	if existing.Labels[platformkube.LabelDataIdentity] != claim.Desired.Labels[platformkube.LabelDataIdentity] {
@@ -780,10 +839,30 @@ func validateExistingDataClaim(existing *corev1.PersistentVolumeClaim, claim pla
 	return nil
 }
 
-func validateExistingDataClaimBase(existing *corev1.PersistentVolumeClaim, claim platformkube.DataClaimPlan) error {
+func validateExistingDataClaimBase(existing *corev1.PersistentVolumeClaim, claim platformkube.DataClaimPlan, allowTerminating bool) error {
 	desired := claim.Desired
-	if !existing.DeletionTimestamp.IsZero() {
-		return errors.New("retained claim is terminating")
+	if err := validateDataClaimMetadata(existing, desired, allowTerminating); err != nil {
+		return err
+	}
+	if !storageClassCompatible(existing.Spec.StorageClassName, desired.Spec.StorageClassName, claim.ExternallySelected) {
+		return errClaimClass
+	}
+	if !slices.Equal(existing.Spec.AccessModes, desired.Spec.AccessModes) {
+		return errClaimModes
+	}
+	if claim.ExternallySelected {
+		existingSize := existing.Spec.Resources.Requests[corev1.ResourceStorage]
+		desiredSize := desired.Spec.Resources.Requests[corev1.ResourceStorage]
+		if existingSize.Cmp(desiredSize) < 0 {
+			return errClaimSize
+		}
+	}
+	return nil
+}
+
+func validateDataClaimMetadata(existing, desired *corev1.PersistentVolumeClaim, allowTerminating bool) error {
+	if !allowTerminating && !existing.DeletionTimestamp.IsZero() {
+		return errClaimTerminating
 	}
 	if len(existing.OwnerReferences) != 0 {
 		return errors.New("retained claims must not have owner references")
@@ -798,19 +877,6 @@ func validateExistingDataClaimBase(existing *corev1.PersistentVolumeClaim, claim
 	} {
 		if existing.Labels[label] != desired.Labels[label] {
 			return fmt.Errorf("identity label %q does not match", label)
-		}
-	}
-	if !storageClassCompatible(existing.Spec.StorageClassName, desired.Spec.StorageClassName, claim.ExternallySelected) {
-		return errors.New("storage class does not match")
-	}
-	if !slices.Equal(existing.Spec.AccessModes, desired.Spec.AccessModes) {
-		return errors.New("access modes do not match")
-	}
-	if claim.ExternallySelected {
-		existingSize := existing.Spec.Resources.Requests[corev1.ResourceStorage]
-		desiredSize := desired.Spec.Resources.Requests[corev1.ResourceStorage]
-		if existingSize.Cmp(desiredSize) < 0 {
-			return errors.New("referenced claim is smaller than requested")
 		}
 	}
 	return nil

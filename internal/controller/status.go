@@ -51,6 +51,7 @@ func (progress conditionProgress) fillBlocked(reason string) {
 }
 
 type reconcileFailure struct {
+	cause         error // Internal classification only, never included in status.
 	conditionType string
 	reason        string
 	message       string

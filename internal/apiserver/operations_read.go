@@ -5,6 +5,7 @@ package apiserver
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -161,7 +162,7 @@ func failureOutput(input *arcadev1.OperationFailure) *adminv1.Failure {
 	}
 	code := input.Code
 	switch code {
-	case "invalid_request", "target_changed", "operation_conflict", "invalid_reference", "secret_unavailable", "unsupported", "image_unavailable", "validation_failed", "worker_failed", "verification_failed", "too_late", "confirmation_expired", "child_changed", "api_unavailable", "receipt_invalid", "workload_progress_deadline_exceeded":
+	case "invalid_request", "target_changed", "operation_conflict", "invalid_reference", "secret_unavailable", "unsupported", "image_unavailable", "validation_failed", "worker_failed", "verification_failed", "too_late", "confirmation_expired", "child_changed", "api_unavailable", "receipt_invalid", "workload_progress_deadline_exceeded", "retained_world_required", "storage_claim_conflict", "retained_storage_conflict":
 	default:
 		code = "receipt_invalid"
 	}
@@ -176,6 +177,12 @@ func failureOutput(input *arcadev1.OperationFailure) *adminv1.Failure {
 		guidance = "Preserve the original world and inspect this receipt and its exact native child; do not delete retained storage."
 	case "target_changed", "child_changed", "invalid_reference":
 		guidance = "Read the exact target and native child identities before deciding on another intent."
+	case "retained_world_required":
+		guidance = "Select the exact decommission receipt with --retained-world and submit a new create request with a new idempotency key. See https://github.com/gobha-me/arcadectl/blob/main/docs/RETAINED_WORLD_RECOVERY.md"
+	case "storage_claim_conflict":
+		guidance = "Ask the cluster administrator to inspect the existing claim. Use a different server name for a fresh world. See https://github.com/gobha-me/arcadectl/blob/main/docs/RETAINED_WORLD_RECOVERY.md"
+	case "retained_storage_conflict":
+		guidance = "Ask the cluster administrator to verify the complete claim set, UIDs, labels, ownership and access modes. Match the observed class with --storage-class (omit the flag if the class is unset), check the claim sizes and references, then retry with a new idempotency key."
 	case "secret_unavailable":
 		guidance = "Have the cluster administrator check the referenced repository credential; never put credentials in a request or diagnostic."
 	case "confirmation_expired", "too_late":
@@ -189,6 +196,16 @@ func failureOutput(input *arcadev1.OperationFailure) *adminv1.Failure {
 }
 func operationOutput(input *arcadev1.ArcadeOperation) adminv1.Operation {
 	output := adminv1.Operation{Version: "v1", OperationID: input.Name, UID: string(input.UID), Generation: input.Generation, Action: string(input.Spec.Action), Phase: phaseOutput(string(input.Status.Phase)), ObservedGeneration: input.Status.ObservedGeneration, StartedAt: timeOutput(input.Status.StartedAt), CompletedAt: timeOutput(input.Status.CompletedAt), Failure: failureOutput(input.Status.Failure), DestroyPreview: operationPreviewOutput(input), PollURL: "/v1/operations/" + input.Name}
+	if input.Spec.Action == arcadev1.OperationServerCreate && output.Failure != nil && output.Failure.Code == "invalid_reference" {
+		output.Failure.SuggestedAction = "Verify the exact decommission receipt, data identity and complete set of claim names and UIDs before retrying."
+	}
+	// A stop records its exact server child on a storage fault after drain.
+	if input.Spec.Action == arcadev1.OperationServerStop && input.Status.Phase == arcadev1.OperationPhaseFailed &&
+		input.Status.Child != nil && input.Status.Child.Kind == "GameServer" &&
+		output.Failure != nil && output.Failure.Code == "invalid_reference" {
+		output.Failure.Message = "The game runtime is stopped. Retained storage requires attention."
+		output.Failure.SuggestedAction = "Inspect the exact GameServer's StorageReady condition and the retained claim and volume events before restarting."
+	}
 	if input.Status.Phase == "" {
 		output.Phase = "Accepted"
 	}
@@ -201,6 +218,33 @@ func operationOutput(input *arcadev1.ArcadeOperation) adminv1.Operation {
 	}
 	return output
 }
+
+// The receipt's immutable child reference pins the creation generation.
+// For an exact parent read, expose the observed confirmation generation
+// only when both sides have reached the same post-confirmation phase.
+func (api *operationAPI) projectDestroyGeneration(ctx context.Context, parent *arcadev1.ArcadeOperation, output *adminv1.Operation) error {
+	child := output.Child
+	if parent.Spec.Action != arcadev1.OperationWorldDestroyPreview || parent.Status.ObservedGeneration != parent.Generation ||
+		child == nil || child.Kind != "GameDestroy" || child.Generation != 1 {
+		return nil
+	}
+	switch parent.Status.Phase {
+	case arcadev1.OperationPhaseVerifying, arcadev1.OperationPhaseDeleting, arcadev1.OperationPhaseSucceeded:
+	default:
+		return nil
+	}
+	d := &arcadev1.GameDestroy{}
+	if err := api.store.Get(ctx, client.ObjectKey{Namespace: parent.Namespace, Name: child.Name}, d); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if string(d.UID) == child.UID && d.DeletionTimestamp.IsZero() && d.Generation == child.Generation+1 &&
+		d.Status.ObservedGeneration == d.Generation && string(d.Status.Phase) == output.Phase &&
+		d.Spec.Mode == arcadev1.DestroyModeVerifiedBackup && d.Spec.ConfirmationChallenge != "" && !d.Spec.CancelRequested {
+		child.Generation = d.Generation
+	}
+	return nil
+}
+
 func (api *operationAPI) read(w http.ResponseWriter, r *http.Request) {
 	if r.URL.RawQuery != "" {
 		operationError(w, 400, "invalid_request", "")
@@ -286,8 +330,13 @@ func (api *operationAPI) read(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("ETag", retainedETag(receipt))
 			operationJSON(w, 200, output)
 		} else {
+			output := operationOutput(receipt)
+			if err := api.projectDestroyGeneration(ctx, receipt, &output); err != nil {
+				api.readError(w, err)
+				return
+			}
 			w.Header().Set("ETag", operationETag(receipt))
-			operationJSON(w, 200, operationOutput(receipt))
+			operationJSON(w, 200, output)
 		}
 	case "/v1/backups/{name}", "/v1/restores/{name}", "/v1/destroys/{name}":
 		if key.Name == "" || len(validation.IsDNS1123Subdomain(key.Name)) != 0 {

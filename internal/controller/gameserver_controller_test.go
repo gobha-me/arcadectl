@@ -1514,12 +1514,15 @@ func assertCondition(t *testing.T, kubeClient client.Client, key types.Namespace
 }
 
 func TestDigitLeadingPlayerServiceLifecycle(t *testing.T) {
-	for _, legacy := range []bool{false, true} {
-		name := "fresh"
-		if legacy {
-			name = "legacy"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		legacy, portable bool
+	}{
+		{name: "fresh"},
+		{name: "legacy", legacy: true},
+		{name: "rollback", legacy: true, portable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			server := controllerTestServer(arcadev1alpha1.DesiredStateRunning)
 			server.Name = "7days"
@@ -1529,7 +1532,7 @@ func TestDigitLeadingPlayerServiceLifecycle(t *testing.T) {
 			}
 			claim := plannedBoundClaim(t, server, "original-world-uid")
 			objects := []client.Object{server, claim}
-			if legacy {
+			if tc.legacy {
 				service := plan.PlayerService.DeepCopy()
 				service.Name, service.UID = server.Name, "legacy-service-uid"
 				service.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: originalPlayerAddress}}
@@ -1539,6 +1542,11 @@ func TestDigitLeadingPlayerServiceLifecycle(t *testing.T) {
 					ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1,
 				}
 				objects = append(objects, service, deployment, plan.Configuration)
+			}
+			if tc.portable {
+				portable := plan.PlayerService.DeepCopy()
+				portable.UID = "portable-service-uid"
+				objects = append(objects, portable)
 			}
 			r, kube := newTestReconciler(t, objects...)
 			r.Client = interceptor.NewClient(kube.(client.WithWatch), interceptor.Funcs{
@@ -1571,7 +1579,7 @@ func TestDigitLeadingPlayerServiceLifecycle(t *testing.T) {
 			if len(running) != 1 || metav1.GetControllerOf(&running[0]) == nil || metav1.GetControllerOf(&running[0]).UID != server.UID {
 				t.Fatalf("expected one Service owned by the GameServer, got %+v", running)
 			}
-			if legacy {
+			if tc.legacy {
 				if running[0].UID != "legacy-service-uid" || running[0].Name != server.Name {
 					t.Fatal("existing legacy Service identity changed")
 				}
