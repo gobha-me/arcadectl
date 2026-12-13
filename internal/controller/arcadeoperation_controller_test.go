@@ -753,6 +753,38 @@ func TestArcadeOperationBlockedNativeChildStaysNonterminal(t *testing.T) {
 	}
 }
 
+func TestArcadeOperationCreateFailsClosedOnInvalidIntent(t *testing.T) {
+	for _, tc := range []string{"invalid settings", "missing catalog"} {
+		t.Run(tc, func(t *testing.T) {
+			r, o, baseline := newOperationTest(t, arcade.OperationServerCreate)
+			spec := baseline.Spec
+			o.Spec.Request = arcade.OperationRequest{Precondition: "absent", ServerName: "newfactory",
+				Create: &arcade.OperationCreateInput{Game: spec.Game, DesiredState: arcade.DesiredStateStopped, Compute: spec.Compute, Storage: spec.Storage, SettingsJSON: string(spec.Settings.Raw)},
+				Image:  &arcade.OperationImageInput{Digest: spec.ImageDigest, Resolution: arcade.OperationImageResolution{Repository: "ghcr.io/gobha-me/arcadectl-factorio", Digest: spec.ImageDigest, ResolvedAt: r.now(), ResolverVersion: "digest-v1"}}}
+			if tc == "missing catalog" {
+				r.Catalog = nil
+			} else {
+				o.Spec.Request.Create.SettingsJSON = `{"name":"factory","visibility":"invalid"}`
+			}
+			if err := r.Update(t.Context(), o); err != nil {
+				t.Fatal(err)
+			}
+			for range 5 {
+				o = operationTestStep(t, r, o)
+				if operationTerminal(o.Status.Phase) {
+					break
+				}
+			}
+			if o.Status.Phase != arcade.OperationPhaseFailed || o.Status.Failure == nil || o.Status.Failure.Code != "validation_failed" || o.Status.Plan != nil || o.Status.Child != nil {
+				t.Fatalf("invalid intent was not refused before planning: %+v", o.Status)
+			}
+			if err := r.Get(t.Context(), client.ObjectKey{Namespace: o.Namespace, Name: o.Spec.Request.ServerName}, &arcade.GameServer{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("invalid create occupied name: %v", err)
+			}
+		})
+	}
+}
+
 func TestArcadeOperationCreateUsesFrozenSpecAndNeverOwnsServer(t *testing.T) {
 	for _, foreign := range []bool{false, true} {
 		t.Run(fmt.Sprint(foreign), func(t *testing.T) {

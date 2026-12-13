@@ -196,6 +196,9 @@ func (r *ArcadeOperationReconciler) operationProgressGuidance(ctx context.Contex
 	return r.operationStatus(ctx, o, o.Status.Phase, func(copy *arcade.ArcadeOperation) { copy.Status.Failure = failure })
 }
 func (r *ArcadeOperationReconciler) operationResultError(ctx context.Context, o *arcade.ArcadeOperation, err error) (ctrl.Result, error) {
+	if errors.Is(err, errClaimTerminating) {
+		return operationRetry(), nil
+	}
 	var issue *operationIssue
 	if errors.As(err, &issue) {
 		return r.failOperation(ctx, o, issue.code)
@@ -219,13 +222,13 @@ func operationFailure(code string) *arcade.OperationFailure {
 		action = "Reattach the exact retained world and create a fresh leave-stopped verified backup before destruction."
 	case "retained_world_required":
 		message = "Retained storage already occupies a generated claim name."
-		action = "Select the exact decommission receipt with --retained-world and submit a new create request."
+		action = "Select the exact decommission receipt with --retained-world and submit a new create request. See https://github.com/gobha-me/arcadectl/blob/main/docs/RETAINED_WORLD_RECOVERY.md"
 	case "storage_claim_conflict":
 		message = "An existing claim occupies a generated claim name."
-		action = "Inspect the conflicting claim and use a different server name for a fresh world."
+		action = "Inspect the conflicting claim and use a different server name for a fresh world. See https://github.com/gobha-me/arcadectl/blob/main/docs/RETAINED_WORLD_RECOVERY.md"
 	case "retained_storage_conflict":
 		message = "The requested storage does not match the exact retained claims."
-		action = "Inspect the exact retained claims and use their observed --storage-class, size, and claim references before retrying."
+		action = "Verify the complete claim set, UIDs, identity labels, ownership, access modes, --storage-class and size before retrying."
 	case "secret_unavailable":
 		message = "The named immutable repository Secret metadata is unavailable."
 		action = "Create a valid immutable repository Secret and submit a new receipt."
@@ -250,7 +253,12 @@ func operationFailure(code string) *arcade.OperationFailure {
 	return &arcade.OperationFailure{Code: code, Message: message, SuggestedAction: action}
 }
 func (r *ArcadeOperationReconciler) failOperation(ctx context.Context, o *arcade.ArcadeOperation, code string) (ctrl.Result, error) {
-	err := r.operationStatus(ctx, o, arcade.OperationPhaseFailed, func(copy *arcade.ArcadeOperation) { copy.Status.Failure = operationFailure(code) })
+	err := r.operationStatus(ctx, o, arcade.OperationPhaseFailed, func(copy *arcade.ArcadeOperation) {
+		copy.Status.Failure = operationFailure(code)
+		if copy.Spec.Action == arcade.OperationServerCreate && code == "invalid_reference" {
+			copy.Status.Failure.SuggestedAction = "Verify the exact decommission receipt, data identity and complete set of claim names and UIDs before retrying."
+		}
+	})
 	return operationRetry(), err
 }
 
@@ -261,6 +269,9 @@ func (r *ArcadeOperationReconciler) planOperation(ctx context.Context, o *arcade
 		return r.planDestroyCommand(ctx, o)
 	}
 	if o.Spec.Action == arcade.OperationServerCreate {
+		if r.Catalog == nil {
+			return nil, nil, operationError("validation_failed")
+		}
 		if request.Create.Storage.Reattach != nil {
 			return nil, nil, operationError("invalid_request")
 		}
@@ -354,8 +365,8 @@ func (r *ArcadeOperationReconciler) planOperation(ctx context.Context, o *arcade
 	if operationServerAction(o.Spec.Action) {
 		copy := server.DeepCopy()
 		copy.Spec = intent
-		if r.validateOperationIntent(copy) != nil {
-			return nil, nil, operationError("validation_failed")
+		if _, err := r.validateOperationIntent(copy); err != nil {
+			return nil, nil, err
 		}
 		frozen, err := operations.ServerIntent(intent)
 		if err != nil {
@@ -419,16 +430,19 @@ func (r *ArcadeOperationReconciler) validateOperationImage(gameID string, image 
 	return nil
 }
 
-func (r *ArcadeOperationReconciler) validateOperationIntent(server *arcade.GameServer) error {
+func (r *ArcadeOperationReconciler) validateOperationIntent(server *arcade.GameServer) (platformkube.Plan, error) {
 	if r.Catalog == nil {
-		return operationError("unsupported")
+		return platformkube.Plan{}, operationError("validation_failed")
 	}
 	definition, err := r.Catalog.Get(server.Spec.Game)
 	if err != nil {
-		return err
+		return platformkube.Plan{}, operationError("validation_failed")
 	}
-	_, err = platformkube.Build(server, definition)
-	return err
+	plan, err := platformkube.Build(server, definition)
+	if err != nil {
+		return platformkube.Plan{}, operationError("validation_failed")
+	}
+	return plan, nil
 }
 func operationExactServer(server *arcade.GameServer, reference *arcade.ExactGameServerReference) bool {
 	return reference != nil && reference.Namespace == nil && server.DeletionTimestamp.IsZero() && string(server.UID) == reference.UID && server.Name == reference.Name && server.Generation == reference.Generation && server.Spec.DesiredState == reference.DesiredState

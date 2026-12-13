@@ -558,7 +558,9 @@ func setRuntimeStopped(progress conditionProgress) {
 }
 
 func retainedDataFailure(reason, message string, cause error) *reconcileFailure {
-	return newReconcileFailure(arcadev1alpha1.ConditionStorageReady, reason, message, cause, true)
+	failure := newReconcileFailure(arcadev1alpha1.ConditionStorageReady, reason, message, cause, true)
+	failure.cause = cause
+	return failure
 }
 
 func collisionFailure(conditionType, kind string, key client.ObjectKey, action string, cause error) *reconcileFailure {
@@ -763,6 +765,13 @@ func (r *GameServerReconciler) observeStorage(ctx context.Context, desiredClaims
 	}, nil
 }
 
+var (
+	errClaimTerminating = errors.New("retained claim is terminating")
+	errClaimClass       = errors.New("storage class does not match")
+	errClaimModes       = errors.New("access modes do not match")
+	errClaimSize        = errors.New("referenced claim is smaller than requested")
+)
+
 func validateExistingDataClaim(existing *corev1.PersistentVolumeClaim, claim platformkube.DataClaimPlan) error {
 	return validateDataClaim(existing, claim, false)
 }
@@ -786,16 +795,16 @@ func validateExistingDataClaimBase(existing *corev1.PersistentVolumeClaim, claim
 		return err
 	}
 	if !storageClassCompatible(existing.Spec.StorageClassName, desired.Spec.StorageClassName, claim.ExternallySelected) {
-		return errors.New("storage class does not match")
+		return errClaimClass
 	}
 	if !slices.Equal(existing.Spec.AccessModes, desired.Spec.AccessModes) {
-		return errors.New("access modes do not match")
+		return errClaimModes
 	}
 	if claim.ExternallySelected {
 		existingSize := existing.Spec.Resources.Requests[corev1.ResourceStorage]
 		desiredSize := desired.Spec.Resources.Requests[corev1.ResourceStorage]
 		if existingSize.Cmp(desiredSize) < 0 {
-			return errors.New("referenced claim is smaller than requested")
+			return errClaimSize
 		}
 	}
 	return nil
@@ -803,7 +812,7 @@ func validateExistingDataClaimBase(existing *corev1.PersistentVolumeClaim, claim
 
 func validateDataClaimMetadata(existing, desired *corev1.PersistentVolumeClaim, allowTerminating bool) error {
 	if !allowTerminating && !existing.DeletionTimestamp.IsZero() {
-		return errors.New("retained claim is terminating")
+		return errClaimTerminating
 	}
 	if len(existing.OwnerReferences) != 0 {
 		return errors.New("retained claims must not have owner references")

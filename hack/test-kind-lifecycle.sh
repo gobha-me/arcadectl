@@ -1872,7 +1872,7 @@ spec:
                 secretKeyRef: {name: $repository_secret_name, key: awsSecretAccessKey}
           resources:
             requests: {cpu: 25m, memory: 32Mi}
-            limits: {cpu: 250m, memory: 256Mi}
+            limits: {cpu: 250m, memory: 128Mi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

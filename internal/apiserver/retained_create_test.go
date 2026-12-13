@@ -18,6 +18,7 @@ import (
 	platformkube "github.com/gobha-me/arcadectl/internal/platform/kube"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -25,6 +26,20 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
+
+// Override only the operation controller's live reads. The backing store
+// remains available for independent assertions about writes.
+type createReadView struct {
+	client.Reader
+	observe func(client.ObjectKey, client.Object) error
+}
+
+func (v createReadView) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := v.Reader.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	return v.observe(key, obj)
+}
 
 func TestAuthenticatedCreateAfterDecommission(t *testing.T) {
 	ctx := context.Background()
@@ -132,12 +147,14 @@ func TestAuthenticatedCreateAfterDecommission(t *testing.T) {
 		}
 		return admit("/v1/servers", key, "*", string(payload))
 	}
-	checkRefusal := func(key, code, guidance string) {
+	checkRefusal := func(receipt adminv1.Operation, key, code, guidance string) {
 		t.Helper()
-		receipt := create(key)
 		refused := advance(receipt.OperationID, "Failed")
 		if refused.Failure == nil || refused.Failure.Retryable || refused.Failure.Code != code || !strings.Contains(refused.Failure.SuggestedAction, guidance) {
 			t.Fatalf("unexpected refusal: %+v", refused.Failure)
+		}
+		if (code == "retained_world_required" || code == "storage_claim_conflict") && !strings.Contains(refused.Failure.SuggestedAction, "docs/RETAINED_WORLD_RECOVERY.md") {
+			t.Fatalf("missing recovery link: %+v", refused.Failure)
 		}
 		if replay := create(key); replay.OperationID != receipt.OperationID || replay.Phase != "Failed" {
 			t.Fatalf("replay changed refusal: %+v", replay)
@@ -149,17 +166,76 @@ func TestAuthenticatedCreateAfterDecommission(t *testing.T) {
 			t.Fatal("refusal changed retained claim")
 		}
 	}
+	observeClaim := func(mutate func(*corev1.PersistentVolumeClaim) error) {
+		operations.APIReader = createReadView{store, func(key client.ObjectKey, obj client.Object) error {
+			if pvc, ok := obj.(*corev1.PersistentVolumeClaim); ok && key == claimKey {
+				return mutate(pvc)
+			}
+			return nil
+		}}
+	}
+	checkTerminating := func(key string) adminv1.Operation {
+		t.Helper()
+		receipt := create(key)
+		advance(receipt.OperationID, "Accepted")
+		observed := false
+		observeClaim(func(pvc *corev1.PersistentVolumeClaim) error {
+			observed = true
+			now := metav1.Now()
+			pvc.DeletionTimestamp = &now
+			return nil
+		})
+		req := ctrl.Request{NamespacedName: client.ObjectKey{Namespace: original.Namespace, Name: receipt.OperationID}}
+		// Install the receipt finalizer, then attempt planning.
+		for range 2 {
+			result, err := operations.Reconcile(ctx, req)
+			if err != nil || result.RequeueAfter == 0 {
+				t.Fatalf("terminating PVC did not requeue: %v, %v", result, err)
+			}
+		}
+		operations.APIReader = store
+		if !observed {
+			t.Fatal("planning did not read terminating claim")
+		}
+		pending := &arcade.ArcadeOperation{}
+		if err := store.Get(ctx, req.NamespacedName, pending); err != nil || pending.Status.Phase != arcade.OperationPhaseAccepted || pending.Status.Plan != nil || pending.Status.Failure != nil || pending.Status.Child != nil {
+			t.Fatalf("terminating PVC changed receipt: %+v, %v", pending.Status, err)
+		}
+		if err := store.Get(ctx, serverKey, &arcade.GameServer{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("terminating PVC occupied name: %v", err)
+		}
+		return receipt
+	}
 	request.Storage.StorageClassName = nil
-	checkRefusal("plain", "retained_world_required", "--retained-world")
+	checkRefusal(checkTerminating("plain"), "plain", "retained_world_required", "--retained-world")
+	observeClaim(func(pvc *corev1.PersistentVolumeClaim) error {
+		delete(pvc.Labels, platformkube.LabelDataIdentity)
+		return nil
+	})
+	checkRefusal(create("unlabeled"), "unlabeled", "storage_claim_conflict", "different server name")
+	operations.APIReader = store
 	request.RetainedWorld = &adminv1.RetainedSelector{
 		DecommissionOperationRef: adminv1.ExactReference{Name: world.OperationID, UID: world.OperationUID},
 		SnapshotDigest:           world.SnapshotDigest,
 	}
-	checkRefusal("omitted-class", "retained_storage_conflict", "--storage-class")
+	checkRefusal(create("omitted-class"), "omitted-class", "retained_storage_conflict", "--storage-class")
 	wrongClass := "different-class"
 	request.Storage.StorageClassName = &wrongClass
-	checkRefusal("wrong-class", "retained_storage_conflict", "--storage-class")
+	checkRefusal(create("wrong-class"), "wrong-class", "retained_storage_conflict", "--storage-class")
 	request.Storage.StorageClassName = before.Spec.StorageClassName
+	lateReattach := checkTerminating("late-reattach")
+	advance(lateReattach.OperationID, "Planning")
+	observeClaim(func(pvc *corev1.PersistentVolumeClaim) error {
+		return apierrors.NewNotFound(corev1.Resource("persistentvolumeclaims"), pvc.Name)
+	})
+	checkRefusal(lateReattach, "late-reattach", "invalid_reference", "claim names and UIDs")
+	checkRefusal(create("missing-claim"), "missing-claim", "invalid_reference", "claim names and UIDs")
+	observeClaim(func(pvc *corev1.PersistentVolumeClaim) error {
+		pvc.UID = "replacement"
+		return nil
+	})
+	checkRefusal(create("replaced-claim"), "replaced-claim", "invalid_reference", "claim names and UIDs")
+	operations.APIReader = store
 	advance(create("reattach").OperationID, "Succeeded")
 	reattached := &arcade.GameServer{}
 	if err := store.Get(ctx, serverKey, reattached); err != nil {
@@ -218,7 +294,14 @@ func TestAuthenticatedCreateAfterDecommission(t *testing.T) {
 	request.Name = "fresh"
 	serverKey.Name = request.Name
 	fresh := create("fresh")
-	advance(fresh.OperationID, "Running")
+	advance(fresh.OperationID, "Planning")
+	freshKey := client.ObjectKey{Namespace: original.Namespace, Name: fresh.OperationID}
+	if _, err := operations.Reconcile(ctx, ctrl.Request{NamespacedName: freshKey}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := native.Reconcile(ctx, ctrl.Request{NamespacedName: serverKey}); err != nil {
+		t.Fatal(err)
+	}
 	created := &arcade.GameServer{}
 	if err := store.Get(ctx, serverKey, created); err != nil {
 		t.Fatal(err)
@@ -231,6 +314,20 @@ func TestAuthenticatedCreateAfterDecommission(t *testing.T) {
 	if err := store.Get(ctx, client.ObjectKeyFromObject(plan.DataClaims[0].Desired), freshClaim); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate a missed server read after Create but before journaling.
+	missed := false
+	operations.APIReader = createReadView{store, func(key client.ObjectKey, obj client.Object) error {
+		if _, ok := obj.(*arcade.GameServer); ok && key == serverKey && !missed {
+			missed = true
+			return apierrors.NewNotFound(arcade.GroupVersion.WithResource("gameservers").GroupResource(), key.Name)
+		}
+		return nil
+	}}
+	running := advance(fresh.OperationID, "Running")
+	operations.APIReader = store
+	if !missed || running.Child == nil || running.Child.UID != string(created.UID) {
+		t.Fatalf("failed to resume exact child: %+v", running)
+	}
 	freshClaim.Spec.VolumeName = "fresh-volume"
 	if err := store.Client.Update(ctx, freshClaim); err != nil {
 		t.Fatal(err)
@@ -241,7 +338,13 @@ func TestAuthenticatedCreateAfterDecommission(t *testing.T) {
 		t.Fatal(err)
 	}
 	advance(fresh.OperationID, "Succeeded")
-	if freshClaim.UID == before.UID || !reflect.DeepEqual(before, readClaim()) {
+	if err := store.Get(ctx, serverKey, created); err != nil {
+		t.Fatal(err)
+	}
+	data := created.Status.ObservedData
+	if freshClaim.UID == "" || freshClaim.UID == before.UID || !reflect.DeepEqual(before, readClaim()) ||
+		data == nil || data.Identity != freshClaim.Labels[platformkube.LabelDataIdentity] || data.Identity == before.Labels[platformkube.LabelDataIdentity] ||
+		len(data.Claims) != 1 || data.Claims[0].ClaimRef.Name != freshClaim.Name || data.Claims[0].ClaimRef.UID != string(freshClaim.UID) {
 		t.Fatal("fresh create did not use independent storage")
 	}
 }

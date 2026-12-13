@@ -276,27 +276,29 @@ func (r *ArcadeOperationReconciler) patchOperationObject(ctx context.Context, ob
 // Preflight uses the receipt UID only to build the plan. Fresh claims must
 // be absent because the new GameServer will have a different, API-assigned UID.
 func (r *ArcadeOperationReconciler) preflightOperationCreate(ctx context.Context, server *arcade.GameServer) error {
-	if r.Catalog == nil {
-		return operationError("unsupported")
-	}
-	definition, err := r.Catalog.Get(server.Spec.Game)
+	plan, err := r.validateOperationIntent(server)
 	if err != nil {
-		return operationError("validation_failed")
-	}
-	plan, err := platformkube.Build(server, definition)
-	if err != nil {
-		return operationError("validation_failed")
+		return err
 	}
 	if plan.Reattach {
 		native := GameServerReconciler{APIReader: r.reader()}
 		if failure := native.preflightStorage(ctx, server, plan); failure != nil {
-			if failure.reason == arcade.ReasonStorageOperationFailed {
+			switch failure.reason {
+			case arcade.ReasonRetainedDataMissing:
+				return operationError("invalid_reference")
+			case arcade.ReasonRetainedDataConflict:
+				switch {
+				case errors.Is(failure.cause, errClaimTerminating):
+					return errClaimTerminating
+				case errors.Is(failure.cause, errClaimClass), errors.Is(failure.cause, errClaimModes), errors.Is(failure.cause, errClaimSize):
+					return operationError("retained_storage_conflict")
+				default:
+					// A replaced, foreign or ambiguous claim set invalidates the exact reference.
+					return operationError("invalid_reference")
+				}
+			default:
 				return failure
 			}
-			if failure.reason == arcade.ReasonRetainedDataMissing {
-				return operationError("invalid_reference")
-			}
-			return operationError("retained_storage_conflict")
 		}
 		return nil
 	}
@@ -309,7 +311,11 @@ func (r *ArcadeOperationReconciler) preflightOperationCreate(ctx context.Context
 		if err != nil {
 			return err
 		}
-		if existing.Labels[platformkube.LabelDataIdentity] != "" && validateDataClaimMetadata(existing, claim.Desired, false) == nil {
+		metadataErr := validateDataClaimMetadata(existing, claim.Desired, false)
+		if errors.Is(metadataErr, errClaimTerminating) {
+			return metadataErr
+		}
+		if existing.Labels[platformkube.LabelDataIdentity] != "" && metadataErr == nil {
 			return operationError("retained_world_required")
 		}
 		return operationError("storage_claim_conflict")
@@ -328,6 +334,8 @@ func (r *ArcadeOperationReconciler) reconcileOperationCreate(ctx context.Context
 	}
 	server := &arcade.GameServer{}
 	key := types.NamespacedName{Namespace: o.Namespace, Name: o.Spec.Request.ServerName}
+	// Use the same live API reader as claim preflight. A successful create
+	// can already have PVCs before this receipt journals its child.
 	err = r.reader().Get(ctx, key, server)
 	if apierrors.IsNotFound(err) {
 		if o.Status.Child != nil {
@@ -338,6 +346,15 @@ func (r *ArcadeOperationReconciler) reconcileOperationCreate(ctx context.Context
 			Annotations: map[string]string{operationReceiptNameAnnotation: o.Name, operationStepAnnotation: "Create", operationSpecDigestAnnotation: digest}}, Spec: intent}
 		// Recheck frozen intent on the write path, including resumed receipts.
 		if err := r.preflightOperationCreate(ctx, server); err != nil {
+			// A concurrent create may have landed between the server and PVC reads.
+			// Reconcile its markers on the next pass before refusing the receipt.
+			var issue *operationIssue
+			if errors.As(err, &issue) {
+				liveErr := r.reader().Get(ctx, key, &arcade.GameServer{})
+				if !apierrors.IsNotFound(liveErr) {
+					return liveErr
+				}
+			}
 			return err
 		}
 		if o.Status.Plan.Data != nil {

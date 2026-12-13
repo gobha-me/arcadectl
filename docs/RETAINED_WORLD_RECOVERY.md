@@ -1,6 +1,12 @@
-# Recover a name stranded by an earlier create
+# Resolve a server name blocked by storage
 
-Use this procedure if an earlier create receipt is still waiting and its GameServer occupies the name needed to reattach a decommissioned world. This is cluster administrator recovery for an already stranded name. A create refused before the GameServer was created can go directly to step 4.
+For `storage_claim_conflict`, ask the cluster administrator to inspect the existing claim and its ownership. Use a different server name for a fresh world. Do not delete or relabel the conflicting claim.
+
+For `retained_world_required`, verify the original decommission receipt and its claims in step 1, then follow step 4. If a prior create already occupies the server name, follow all four steps.
+
+## Recover a name stranded by an earlier create
+
+Use this procedure if an earlier create receipt is still waiting and its GameServer occupies the name needed to reattach a decommissioned world. This is cluster administrator recovery for an already stranded name.
 
 1. Run `arcadectl retained-world status DECOMMISSION_ID` for the original successful decommission and record every claim name and UID. Read those exact PVCs in the controller namespace and verify their UIDs, retained data identity, bound state, storage class and absence of owner references. Preserve the original receipt, PVCs and volumes.
 2. Read the stalled create receipt and the same-name GameServer. Verify that the receipt's journaled GameServer child matches the live name, UID and generation, that the GameServer carries that receipt's create markers, and that native storage status identifies the retained-claim conflict. Check that the stranded server has no active or observed data selection, that no live workload from it is using the claims, and that no other operation is working on the retained world. Stop and investigate if any identity or runtime check is inconclusive.
