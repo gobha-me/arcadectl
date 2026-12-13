@@ -17,6 +17,7 @@ import (
 	platformkube "github.com/gobha-me/arcadectl/internal/platform/kube"
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -272,6 +273,56 @@ func (r *ArcadeOperationReconciler) patchOperationObject(ctx context.Context, ob
 	return r.Patch(ctx, object, client.RawPatch(types.JSONPatchType, encoded))
 }
 
+// Preflight uses the receipt UID only to build the plan. Fresh claims must
+// be absent because the new GameServer will have a different, API-assigned UID.
+func (r *ArcadeOperationReconciler) preflightOperationCreate(ctx context.Context, server *arcade.GameServer) error {
+	plan, err := r.validateOperationIntent(server)
+	if err != nil {
+		return err
+	}
+	if plan.Reattach {
+		native := GameServerReconciler{APIReader: r.reader()}
+		if failure := native.preflightStorage(ctx, server, plan); failure != nil {
+			switch failure.reason {
+			case arcade.ReasonRetainedDataMissing:
+				return operationError("invalid_reference")
+			case arcade.ReasonRetainedDataConflict:
+				switch {
+				case errors.Is(failure.cause, errClaimTerminating):
+					return errClaimTerminating
+				case errors.Is(failure.cause, errClaimClass), errors.Is(failure.cause, errClaimModes), errors.Is(failure.cause, errClaimSize):
+					return operationError("retained_storage_conflict")
+				default:
+					// A replaced, foreign or ambiguous claim set invalidates the exact reference.
+					return operationError("invalid_reference")
+				}
+			default:
+				return failure
+			}
+		}
+		return nil
+	}
+	for _, claim := range plan.DataClaims {
+		existing := &corev1.PersistentVolumeClaim{}
+		err := r.reader().Get(ctx, client.ObjectKeyFromObject(claim.Desired), existing)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		metadataErr := validateDataClaimMetadata(existing, claim.Desired, false)
+		if errors.Is(metadataErr, errClaimTerminating) {
+			return metadataErr
+		}
+		if existing.Labels[platformkube.LabelDataIdentity] != "" && metadataErr == nil {
+			return operationError("retained_world_required")
+		}
+		return operationError("storage_claim_conflict")
+	}
+	return nil
+}
+
 func (r *ArcadeOperationReconciler) reconcileOperationCreate(ctx context.Context, o *arcade.ArcadeOperation) error {
 	intent, err := operations.ServerSpec(*o.Status.Plan.ServerIntent)
 	if err != nil {
@@ -283,19 +334,35 @@ func (r *ArcadeOperationReconciler) reconcileOperationCreate(ctx context.Context
 	}
 	server := &arcade.GameServer{}
 	key := types.NamespacedName{Namespace: o.Namespace, Name: o.Spec.Request.ServerName}
+	// Use the same live API reader as claim preflight. A successful create
+	// can already have PVCs before this receipt journals its child.
 	err = r.reader().Get(ctx, key, server)
 	if apierrors.IsNotFound(err) {
 		if o.Status.Child != nil {
 			return operationError("child_changed")
 		}
+		server = &arcade.GameServer{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, UID: o.UID,
+			Labels:      map[string]string{operationReceiptUIDLabel: string(o.UID)},
+			Annotations: map[string]string{operationReceiptNameAnnotation: o.Name, operationStepAnnotation: "Create", operationSpecDigestAnnotation: digest}}, Spec: intent}
+		// Recheck frozen intent on the write path, including resumed receipts.
+		if err := r.preflightOperationCreate(ctx, server); err != nil {
+			// A concurrent create may have landed between the server and PVC reads.
+			// Reconcile its markers on the next pass before refusing the receipt.
+			var issue *operationIssue
+			if errors.As(err, &issue) {
+				liveErr := r.reader().Get(ctx, key, &arcade.GameServer{})
+				if !apierrors.IsNotFound(liveErr) {
+					return liveErr
+				}
+			}
+			return err
+		}
 		if o.Status.Plan.Data != nil {
-			if err := r.acquireOperationLease(ctx, o, o.Spec.Request.ServerName, o.Status.Plan.Data.Identity); err != nil {
+			if err := r.acquireOperationLease(ctx, o, key.Name, o.Status.Plan.Data.Identity); err != nil {
 				return err
 			}
 		}
-		server = &arcade.GameServer{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace,
-			Labels:      map[string]string{operationReceiptUIDLabel: string(o.UID)},
-			Annotations: map[string]string{operationReceiptNameAnnotation: o.Name, operationStepAnnotation: "Create", operationSpecDigestAnnotation: digest}}, Spec: intent}
+		server.UID = ""
 		// No ownerReference: removing a receipt must never remove a server/world.
 		return r.Create(ctx, server)
 	}

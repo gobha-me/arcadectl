@@ -161,7 +161,7 @@ func failureOutput(input *arcadev1.OperationFailure) *adminv1.Failure {
 	}
 	code := input.Code
 	switch code {
-	case "invalid_request", "target_changed", "operation_conflict", "invalid_reference", "secret_unavailable", "unsupported", "image_unavailable", "validation_failed", "worker_failed", "verification_failed", "too_late", "confirmation_expired", "child_changed", "api_unavailable", "receipt_invalid", "workload_progress_deadline_exceeded":
+	case "invalid_request", "target_changed", "operation_conflict", "invalid_reference", "secret_unavailable", "unsupported", "image_unavailable", "validation_failed", "worker_failed", "verification_failed", "too_late", "confirmation_expired", "child_changed", "api_unavailable", "receipt_invalid", "workload_progress_deadline_exceeded", "retained_world_required", "storage_claim_conflict", "retained_storage_conflict":
 	default:
 		code = "receipt_invalid"
 	}
@@ -176,6 +176,12 @@ func failureOutput(input *arcadev1.OperationFailure) *adminv1.Failure {
 		guidance = "Preserve the original world and inspect this receipt and its exact native child; do not delete retained storage."
 	case "target_changed", "child_changed", "invalid_reference":
 		guidance = "Read the exact target and native child identities before deciding on another intent."
+	case "retained_world_required":
+		guidance = "Select the exact decommission receipt with --retained-world and submit a new create request with a new idempotency key. See https://github.com/gobha-me/arcadectl/blob/main/docs/RETAINED_WORLD_RECOVERY.md"
+	case "storage_claim_conflict":
+		guidance = "Ask the cluster administrator to inspect the existing claim. Use a different server name for a fresh world. See https://github.com/gobha-me/arcadectl/blob/main/docs/RETAINED_WORLD_RECOVERY.md"
+	case "retained_storage_conflict":
+		guidance = "Ask the cluster administrator to verify the complete claim set, UIDs, labels, ownership and access modes. Match the observed class with --storage-class (omit the flag if the class is unset), check the claim sizes and references, then retry with a new idempotency key."
 	case "secret_unavailable":
 		guidance = "Have the cluster administrator check the referenced repository credential; never put credentials in a request or diagnostic."
 	case "confirmation_expired", "too_late":
@@ -189,6 +195,9 @@ func failureOutput(input *arcadev1.OperationFailure) *adminv1.Failure {
 }
 func operationOutput(input *arcadev1.ArcadeOperation) adminv1.Operation {
 	output := adminv1.Operation{Version: "v1", OperationID: input.Name, UID: string(input.UID), Generation: input.Generation, Action: string(input.Spec.Action), Phase: phaseOutput(string(input.Status.Phase)), ObservedGeneration: input.Status.ObservedGeneration, StartedAt: timeOutput(input.Status.StartedAt), CompletedAt: timeOutput(input.Status.CompletedAt), Failure: failureOutput(input.Status.Failure), DestroyPreview: operationPreviewOutput(input), PollURL: "/v1/operations/" + input.Name}
+	if input.Spec.Action == arcadev1.OperationServerCreate && output.Failure != nil && output.Failure.Code == "invalid_reference" {
+		output.Failure.SuggestedAction = "Verify the exact decommission receipt, data identity and complete set of claim names and UIDs before retrying."
+	}
 	// A stop records its exact server child on a storage fault after drain.
 	if input.Spec.Action == arcadev1.OperationServerStop && input.Status.Phase == arcadev1.OperationPhaseFailed &&
 		input.Status.Child != nil && input.Status.Child.Kind == "GameServer" &&
