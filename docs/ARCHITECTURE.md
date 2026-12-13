@@ -64,6 +64,10 @@ A game definition supplies only constrained data:
 - configuration target paths nested below declared persistent roots; and
 - declared lifecycle capabilities.
 
+For portability across Linux filesystems, definition validation limits each
+directory name and the final filename in a configuration target path to
+255 bytes. Multibyte UTF-8 characters count by their encoded size.
+
 Definitions cannot contain arbitrary containers, shell commands, host paths,
 privileged security contexts, raw Kubernetes objects, or inline secrets.
 They also cannot choose an exec probe command: private readiness always invokes

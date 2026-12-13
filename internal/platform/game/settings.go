@@ -20,6 +20,9 @@ import (
 
 const MaxRenderedSettingsBytes = 64 * 1024
 
+// Match the common Linux filesystem NAME_MAX for retained storage.
+const maxConfigurationComponentBytes = 255
+
 // SettingsDigest returns a stable fingerprint of the adapter's validated,
 // rendered configuration. It hashes names, destinations, lengths, and bytes so
 // semantically identical renderer output has one operation identity without
@@ -71,6 +74,11 @@ func validateConfigurationTargets(targets []ConfigurationTarget, persistentPaths
 		}
 		if !strings.HasPrefix(target.MountPath, "/") || path.Clean(target.MountPath) != target.MountPath || target.MountPath == "/" {
 			return fmt.Errorf("configuration target %q must have a clean absolute non-root mount path", target.Name)
+		}
+		for component := range strings.SplitSeq(target.MountPath, "/") {
+			if len(component) > maxConfigurationComponentBytes {
+				return fmt.Errorf("configuration target %q has a path component of %d bytes, maximum is %d bytes", target.Name, len(component), maxConfigurationComponentBytes)
+			}
 		}
 		for _, mount := range mounts {
 			if pathsOverlap(mount, target.MountPath) {
