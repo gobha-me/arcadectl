@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -560,5 +561,74 @@ func TestOperationRetainedReadTransientRecheckIsRetryable(t *testing.T) {
 	_ = json.Unmarshal(response.Body.Bytes(), &problem)
 	if response.Code != 503 || problem.Code != "api_unavailable" || !problem.Retryable || strings.Contains(response.Body.String()+audit.String(), "SECRET-CANARY") {
 		t.Fatal("transient retained evidence lookup was reported as a permanent identity rejection")
+	}
+}
+
+func TestDestroyParentReadTracksObservedConfirmation(t *testing.T) {
+	for _, scenario := range []string{"confirmed", "verifying", "succeeded", "replacement", "unobserved", "stale-parent", "unexpected-generation", "phase-mismatch", "unconfirmed"} {
+		t.Run(scenario, func(t *testing.T) {
+			parent := &arcadev1.ArcadeOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "parent", Namespace: "arcadectl-system", UID: "parent-uid", Generation: 1},
+				Spec:       arcadev1.ArcadeOperationSpec{Action: arcadev1.OperationWorldDestroyPreview},
+				Status: arcadev1.ArcadeOperationStatus{ObservedGeneration: 1, Phase: arcadev1.OperationPhaseDeleting,
+					Child: &arcadev1.OperationChildReference{Kind: "GameDestroy", ExactLocalReference: arcadev1.ExactLocalReference{Name: "destroy", UID: "destroy-uid"}, Generation: 1}},
+			}
+			d := &arcadev1.GameDestroy{
+				ObjectMeta: metav1.ObjectMeta{Name: "destroy", Namespace: parent.Namespace, UID: "destroy-uid", Generation: 2},
+				Spec:       arcadev1.GameDestroySpec{Mode: arcadev1.DestroyModeVerifiedBackup, ConfirmationChallenge: "abcdefghijklmnop"},
+				Status:     arcadev1.GameDestroyStatus{Phase: arcadev1.DestroyPhaseDeleting, ObservedGeneration: 2},
+			}
+			want := int64(1)
+			switch scenario {
+			case "confirmed":
+				want = 2
+			case "verifying":
+				parent.Status.Phase, d.Status.Phase = arcadev1.OperationPhaseVerifying, arcadev1.DestroyPhaseVerifying
+				want = 2
+			case "succeeded":
+				parent.Status.Phase, d.Status.Phase = arcadev1.OperationPhaseSucceeded, arcadev1.DestroyPhaseSucceeded
+				want = 2
+			case "phase-mismatch":
+				d.Status.Phase = arcadev1.DestroyPhaseSucceeded
+			case "unconfirmed":
+				d.Spec.ConfirmationChallenge = ""
+			case "replacement":
+				d.UID = "replacement"
+			case "unobserved":
+				d.Status.ObservedGeneration = 1
+			case "stale-parent":
+				parent.Status.ObservedGeneration = 0
+			case "unexpected-generation":
+				d.Generation, d.Status.ObservedGeneration = 3, 3
+			}
+			server, _, _, _ := operationFixture(t, parent, d)
+			response := operationHTTP(server, "GET", "/v1/operations/parent", "", "", "")
+			var got adminv1.Operation
+			if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &got) != nil || got.Child == nil || got.Child.Generation != want || got.Child.UID != "destroy-uid" {
+				t.Fatalf("expected pinned child with generation %d, got %s", want, response.Body.String())
+			}
+		})
+	}
+}
+
+func TestAuthenticatedStopStorageFaultOutput(t *testing.T) {
+	receipt := &arcadev1.ArcadeOperation{
+		ObjectMeta: metav1.ObjectMeta{Name: "stop-receipt", Namespace: "arcadectl-system", UID: "stop-uid"},
+		Spec:       arcadev1.ArcadeOperationSpec{Action: arcadev1.OperationServerStop},
+		Status: arcadev1.ArcadeOperationStatus{
+			Phase:   arcadev1.OperationPhaseFailed,
+			Child:   &arcadev1.OperationChildReference{Kind: "GameServer"},
+			Failure: &arcadev1.OperationFailure{Code: "invalid_reference", Message: "untrusted text"},
+		},
+	}
+	boundary, _, _, _ := operationFixture(t, receipt)
+	response := operationHTTP(boundary, "GET", "/v1/operations/stop-receipt", "", "", "")
+	var output adminv1.Operation
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &output) != nil {
+		t.Fatalf("stop status = %d %s", response.Code, response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), "untrusted text") || output.Failure == nil || output.Failure.Code != "invalid_reference" || !strings.Contains(output.Failure.Message, "runtime is stopped") ||
+		!strings.Contains(output.Failure.SuggestedAction, "StorageReady") {
+		t.Fatalf("expected bounded offline storage guidance, got %#v", output.Failure)
 	}
 }

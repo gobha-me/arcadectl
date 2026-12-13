@@ -1207,6 +1207,12 @@ func (r *GameBackupReconciler) settlePreFenceRuntime(ctx context.Context, backup
 	return pending, err
 }
 
+// Bind cleanup to the ownership check across both replacement and in-place
+// changes. A conflict returns to reconciliation for a fresh ownership check.
+func cleanupPreconditions(obj client.Object) client.Preconditions {
+	return client.Preconditions{UID: ptr.To(obj.GetUID()), ResourceVersion: ptr.To(obj.GetResourceVersion())}
+}
+
 func (r *GameBackupReconciler) deleteWorkerAndWait(ctx context.Context, backup *arcadev1alpha1.GameBackup) (bool, error) {
 	job := &batchv1.Job{}
 	key := types.NamespacedName{Namespace: backup.Namespace, Name: platformkube.BackupResourceName(backup.UID)}
@@ -1214,8 +1220,7 @@ func (r *GameBackupReconciler) deleteWorkerAndWait(ctx context.Context, backup *
 		if !controlledBy(job.OwnerReferences, "GameBackup", backup.Name, backup.UID) {
 			return false, errors.New("refuse to delete foreign backup worker Job")
 		}
-		propagation := metav1.DeletePropagationForeground
-		if err := r.Delete(ctx, job, &client.DeleteOptions{PropagationPolicy: &propagation}); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Delete(ctx, job, cleanupPreconditions(job), client.PropagationPolicy(metav1.DeletePropagationForeground)); err != nil && !apierrors.IsNotFound(err) {
 			return false, errors.New("stop owned backup worker failed; inspect Kubernetes API availability")
 		}
 		return true, nil
@@ -1264,7 +1269,7 @@ func (r *GameBackupReconciler) releaseLeases(ctx context.Context, backup *arcade
 		if !platformkube.BackupOperationLeaseMatches(lease, operation, backup.Spec.Source.Name) {
 			return errors.New("refuse to release a foreign retained-data operation lease")
 		}
-		if err := r.Delete(ctx, lease); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Delete(ctx, lease, cleanupPreconditions(lease)); err != nil && !apierrors.IsNotFound(err) {
 			return errors.New("release retained-data operation lease failed; inspect Kubernetes API availability")
 		}
 	}
