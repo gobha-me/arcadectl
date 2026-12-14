@@ -111,7 +111,11 @@ func (r *ArcadeOperationReconciler) reconcileOperationServer(ctx context.Context
 			}
 		})
 	}
-	if !operationRuntimeObserved(server, intent.DesiredState, plan.Data) {
+	observed := operationRuntimeObserved(server, intent.DesiredState, plan.Data)
+	if !observed && stop {
+		observed = operationInvalidSpecStopObserved(server, plan.Data)
+	}
+	if !observed {
 		if o.Spec.Action == arcade.OperationServerStart && intent.DesiredState == arcade.DesiredStateRunning {
 			exceeded, err := r.operationStartDeadlineExceeded(ctx, server, plan.Data)
 			if err != nil {
@@ -138,6 +142,27 @@ func (r *ArcadeOperationReconciler) reconcileOperationServer(ctx context.Context
 		return r.Delete(ctx, server, client.Preconditions{UID: &uid, ResourceVersion: &rv})
 	}
 	return r.operationStatus(ctx, o, arcade.OperationPhaseSucceeded, nil)
+}
+
+// The native reconciler confirms runtime absence before it validates stopped
+// intent. A stop can settle on that observation while SpecValid remains false.
+func operationInvalidSpecStopObserved(server *arcade.GameServer, data *arcade.RetainedDataReference) bool {
+	if server.Spec.DesiredState != arcade.DesiredStateStopped || server.Status.ObservedGeneration != server.Generation ||
+		server.Status.Phase != arcade.PhaseFailed || !sameDataSelection(data, server.Status.ObservedData) {
+		return false
+	}
+	for _, want := range []struct{ condition, reason string }{
+		{arcade.ConditionSpecValid, arcade.ReasonInvalidSpec},
+		{arcade.ConditionConfigurationReady, arcade.ReasonRuntimeStopped},
+		{arcade.ConditionWorkloadReady, arcade.ReasonRuntimeStopped},
+		{arcade.ConditionNetworkReady, arcade.ReasonRuntimeStopped},
+	} {
+		condition := meta.FindStatusCondition(server.Status.Conditions, want.condition)
+		if condition == nil || condition.ObservedGeneration != server.Generation || condition.Status != metav1.ConditionFalse || condition.Reason != want.reason {
+			return false
+		}
+	}
+	return true
 }
 
 func operationStopStorageFaultObserved(server *arcade.GameServer, data *arcade.RetainedDataReference) bool {
@@ -250,8 +275,17 @@ func (r *ArcadeOperationReconciler) applyOperationTransition(ctx context.Context
 	annotations[operationReceiptNameAnnotation] = o.Name
 	annotations[operationStepAnnotation] = transition.Step
 	annotations[operationSpecDigestAnnotation] = transition.SpecDigest
+	specPatch := operationJSONPatch{Op: "replace", Path: "/spec", Value: intent}
+	if o.Spec.Action == arcade.OperationServerStop {
+		stopped := *server.Spec.DeepCopy()
+		stopped.DesiredState = arcade.DesiredStateStopped
+		if !operationSpecsEqual(stopped, intent) {
+			return operationError("target_changed")
+		}
+		specPatch = operationJSONPatch{Op: "replace", Path: "/spec/desiredState", Value: stopped.DesiredState}
+	}
 	return r.patchOperationObject(ctx, server, []operationJSONPatch{
-		{Op: "add", Path: "/metadata/labels", Value: labels}, {Op: "add", Path: "/metadata/annotations", Value: annotations}, {Op: "replace", Path: "/spec", Value: intent},
+		{Op: "add", Path: "/metadata/labels", Value: labels}, {Op: "add", Path: "/metadata/annotations", Value: annotations}, specPatch,
 	})
 }
 
