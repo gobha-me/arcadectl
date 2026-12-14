@@ -27,6 +27,9 @@ var (
 	tagPattern            = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
 )
 
+// ConfigurationVolumeName is reserved for the platform's configuration volume.
+const ConfigurationVolumeName = "arcadectl-configuration"
+
 const (
 	platformMountRoot          = "/arcadectl"
 	maxRecoveryMountPathLength = 256 // DataPathIdentity.MountPath MaxLength
@@ -238,6 +241,9 @@ func validatePersistentPaths(paths []PersistentPath, recovery bool) error {
 	for _, persistentPath := range paths {
 		if !namePattern.MatchString(persistentPath.Name) {
 			return fmt.Errorf("persistent path %q must have a lowercase DNS-label name", persistentPath.Name)
+		}
+		if persistentPath.Name == ConfigurationVolumeName {
+			return fmt.Errorf("persistent path name %q is reserved by the platform", persistentPath.Name)
 		}
 		if _, exists := names[persistentPath.Name]; exists {
 			return fmt.Errorf("persistent path name %q is duplicated", persistentPath.Name)

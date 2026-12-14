@@ -68,6 +68,10 @@ For adapters that support cold backup or restore, each persistent mount path
 must fit within 256 Unicode code points, including slashes. The backup snapshot
 stores the full path in `DataPathIdentity.mountPath` for exact restore matching.
 
+Persistent path names must be unique within a definition. The platform reserves
+`arcadectl-configuration` for its configuration volume, so adapters cannot use
+that name for a persistent path.
+
 Definitions cannot contain arbitrary containers, shell commands, host paths,
 privileged security contexts, raw Kubernetes objects, or inline secrets.
 They also cannot choose an exec probe command: private readiness always invokes

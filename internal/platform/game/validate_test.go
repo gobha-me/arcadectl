@@ -78,6 +78,22 @@ func TestPersistentMountPathLength(t *testing.T) {
 	}
 }
 
+func TestDefinitionPersistentPathNames(t *testing.T) {
+	t.Parallel()
+
+	definition := validDefinition()
+	definition.PersistentPaths[0].Name = "arcadectl-configuration"
+	if err := definition.Validate(); err == nil || !strings.Contains(err.Error(), `persistent path name "arcadectl-configuration" is reserved`) {
+		t.Fatalf("Validate() error = %v, want reserved persistent path name", err)
+	}
+
+	definition.PersistentPaths[0].Name = "arcadectl-configuration-data"
+	definition.PersistentPaths = append(definition.PersistentPaths, PersistentPath{Name: "logs", MountPath: "/srv/logs"})
+	if err := definition.Validate(); err != nil {
+		t.Fatalf("Validate() rejected distinct persistent path names: %v", err)
+	}
+}
+
 func TestDefinitionValidate(t *testing.T) {
 	t.Parallel()
 
