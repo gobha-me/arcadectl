@@ -14,11 +14,24 @@ import (
 const (
 	wantWorkflowConcurrencyGroup            = "${{ github.workflow }}-${{ github.ref }}"
 	wantWorkflowConcurrencyCancelInProgress = "${{ github.event_name == 'pull_request' }}"
+
+	// gate-labels.yml (gate-labels rollout) is the one workflow allowed a different
+	// concurrency: a per-PR group with no cancellation, as reviewed by Aegis, so a
+	// label-change run is never cancelled by a later event. Only this exact file name
+	// with this exact group and cancel-in-progress=false is accepted.
+	gateLabelsWorkflowFile                    = "gate-labels.yml"
+	wantGateLabelsConcurrencyGroup            = "gate-labels-${{ github.event.pull_request.number || github.event.merge_group.head_ref || github.ref }}"
+	wantGateLabelsConcurrencyCancelInProgress = false
 )
 
 func validWorkflowConcurrency(group string, cancelInProgress any) bool {
 	cancelExpr, ok := cancelInProgress.(string)
 	return ok && group == wantWorkflowConcurrencyGroup && cancelExpr == wantWorkflowConcurrencyCancelInProgress
+}
+
+func validGateLabelsConcurrency(group string, cancelInProgress any) bool {
+	cancel, ok := cancelInProgress.(bool)
+	return ok && group == wantGateLabelsConcurrencyGroup && cancel == wantGateLabelsConcurrencyCancelInProgress
 }
 
 func TestWorkflowConcurrencyCancelsPullRequestsOnly(t *testing.T) {
@@ -75,7 +88,9 @@ func TestWorkflowConcurrencyCancelsPullRequestsOnly(t *testing.T) {
 		if err := yaml.Unmarshal(body, &workflow); err != nil {
 			t.Fatalf("workflow %s malformed: %v", path, err)
 		}
-		if !validWorkflowConcurrency(workflow.Concurrency.Group, workflow.Concurrency.CancelInProgress) {
+		if entry.Name() == gateLabelsWorkflowFile && validGateLabelsConcurrency(workflow.Concurrency.Group, workflow.Concurrency.CancelInProgress) {
+			// Reviewed gate-labels concurrency (see constants above).
+		} else if !validWorkflowConcurrency(workflow.Concurrency.Group, workflow.Concurrency.CancelInProgress) {
 			t.Fatalf("workflow %s concurrency must pin group=%q and cancel-in-progress=%q; got group=%q cancel-in-progress=%v",
 				path, wantWorkflowConcurrencyGroup, wantWorkflowConcurrencyCancelInProgress,
 				workflow.Concurrency.Group, workflow.Concurrency.CancelInProgress)
@@ -91,5 +106,27 @@ func TestWorkflowConcurrencyCancelsPullRequestsOnly(t *testing.T) {
 	}
 	if workflowCount == 0 {
 		t.Fatal("no YAML workflows found")
+	}
+}
+
+func TestGateLabelsConcurrencyExceptionIsNarrow(t *testing.T) {
+	if !validGateLabelsConcurrency(wantGateLabelsConcurrencyGroup, false) {
+		t.Fatal("reviewed gate-labels concurrency refused")
+	}
+	for _, bad := range []struct {
+		group            string
+		cancelInProgress any
+	}{
+		{"", false},
+		{wantWorkflowConcurrencyGroup, false},
+		{"gate-labels-${{ github.ref }}", false},
+		{wantGateLabelsConcurrencyGroup, true},
+		{wantGateLabelsConcurrencyGroup, nil},
+		{wantGateLabelsConcurrencyGroup, "false"},
+		{wantGateLabelsConcurrencyGroup, "${{ github.event_name == 'pull_request' }}"},
+	} {
+		if validGateLabelsConcurrency(bad.group, bad.cancelInProgress) {
+			t.Fatalf("unreviewed gate-labels concurrency accepted: group=%q cancel-in-progress=%v", bad.group, bad.cancelInProgress)
+		}
 	}
 }
