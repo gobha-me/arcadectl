@@ -564,6 +564,27 @@ func TestOperationRetainedReadTransientRecheckIsRetryable(t *testing.T) {
 	}
 }
 
+func TestOperationDigitLeadingServerCreateAndStart(t *testing.T) {
+	server := operationTestServer(t)
+	server.Name = "7days"
+	t.Run("running create", func(t *testing.T) {
+		boundary, _, _, _ := operationFixture(t)
+		body := testCreateBody(`{"digest":"` + server.Spec.ImageDigest + `"}`)
+		body = strings.NewReplacer("factory", server.Name, "Stopped", "Running").Replace(body)
+		response := operationHTTP(boundary, "POST", "/v1/servers", "running-create-key", "*", body)
+		if response.Code != 202 {
+			t.Fatalf("create returned %d: %s", response.Code, response.Body.String())
+		}
+	})
+	t.Run("start from stopped", func(t *testing.T) {
+		boundary, _, _, _ := operationFixture(t, server)
+		response := operationHTTP(boundary, "POST", "/v1/servers/7days/start", "stopped-start-key", serverETag(server), `{"version":"v1"}`)
+		if response.Code != 202 {
+			t.Fatalf("start returned %d: %s", response.Code, response.Body.String())
+		}
+	})
+}
+
 func TestDestroyParentReadTracksObservedConfirmation(t *testing.T) {
 	for _, scenario := range []string{"confirmed", "verifying", "succeeded", "replacement", "unobserved", "stale-parent", "unexpected-generation", "phase-mismatch", "unconfirmed"} {
 		t.Run(scenario, func(t *testing.T) {

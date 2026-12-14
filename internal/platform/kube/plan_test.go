@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const testDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -820,5 +821,29 @@ func assertControlledByServer(t *testing.T, references []metav1.OwnerReference, 
 	}
 	if reference.BlockOwnerDeletion != nil && *reference.BlockOwnerDeletion {
 		t.Errorf("owner reference = %#v, must not require finalizer update permission", reference)
+	}
+}
+
+func TestDigitLeadingPlayerServiceName(t *testing.T) {
+	const name = "7days"
+	// Kubernetes 1.35.8 defaults to DNS-1035. Kubernetes 1.37.0
+	// defaults to the relaxed DNS-1123 label rule.
+	if len(validation.IsDNS1035Label(name)) == 0 || len(validation.IsDNS1123Label(name)) != 0 {
+		t.Fatal("test name must distinguish the two Service validators")
+	}
+	server := testServer(name, "factorio", arcadev1alpha1.DesiredStateRunning)
+	plan, err := Build(server, factorio.Definition())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if problems := validation.IsDNS1035Label(plan.PlayerService.Name); len(problems) != 0 {
+		t.Fatalf("player Service %q fails the strict validator: %v", plan.PlayerService.Name, problems)
+	}
+	identity, err := DataIdentity(server.UID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Workload.Name != name || plan.DataIdentity != identity || plan.DataClaims[0].Desired.Name != "7days-factorio-world" {
+		t.Fatalf("Service naming changed the workload or retained world identity: %+v", plan)
 	}
 }

@@ -553,6 +553,15 @@ func configurationHash(files []game.ConfigurationFile) string {
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
+// PlayerServiceName maps a validated GameServer name to a DNS-1035 label.
+func PlayerServiceName(serverName string) string {
+	if len(serverName) == 0 || serverName[0] < '0' || serverName[0] > '9' {
+		return serverName
+	}
+	digest := sha256.Sum256([]byte(serverName))
+	return "player-" + hex.EncodeToString(digest[:24])
+}
+
 func buildPlayerService(server *arcadev1alpha1.GameServer, definition game.Definition, labels map[string]string) *corev1.Service {
 	ports := make([]corev1.ServicePort, 0, len(definition.Endpoints))
 	for _, endpoint := range definition.Endpoints {
@@ -570,7 +579,7 @@ func buildPlayerService(server *arcadev1alpha1.GameServer, definition game.Defin
 	return &corev1.Service{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            server.Name,
+			Name:            PlayerServiceName(server.Name),
 			Namespace:       server.Namespace,
 			Labels:          cloneMap(labels),
 			OwnerReferences: []metav1.OwnerReference{controllerReference(server)},

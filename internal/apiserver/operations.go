@@ -498,6 +498,9 @@ func (api *operationAPI) bind(ctx context.Context, action arcadev1.ArcadeOperati
 		}
 		request.Target = &arcadev1.ExactGameServerReference{ExactLocalReference: arcadev1.ExactLocalReference{Name: server.Name, UID: string(server.UID)}, Generation: server.Generation, DesiredState: server.Spec.DesiredState}
 		server = server.DeepCopy()
+		if action == arcadev1.OperationServerStart || action == arcadev1.OperationServerRestart {
+			server.Spec.DesiredState = arcadev1.DesiredStateRunning
+		}
 		if request.Configure != nil {
 			if request.Configure.Compute != nil {
 				server.Spec.Compute = *request.Configure.Compute
