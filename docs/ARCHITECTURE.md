@@ -71,6 +71,14 @@ definition error because `required` expects an array of strings. The catalog
 reports the game ID and rejects registration before API discovery. The planner
 uses the same compiled schema to validate each server's settings.
 
+A definition can declare at most 16 player endpoints so authenticated status
+can report every player endpoint within the API and client limits.
+Administrator and internal endpoints do not count toward this limit.
+
+A definition can declare at most 16 persistent paths. Retained-data identity
+must record a claim for every path, and backup snapshots must include every
+path. Both contracts allow at most 16 entries.
+
 Persistent path names must be unique within a definition. The platform reserves
 `arcadectl-configuration` for its configuration volume, so adapters cannot use
 that name for a persistent path.

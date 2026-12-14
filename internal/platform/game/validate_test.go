@@ -206,3 +206,46 @@ func TestCloneDoesNotAlias(t *testing.T) {
 		t.Fatal("Clone() returned aliased mutable data")
 	}
 }
+
+func TestDefinitionPersistentPathLimit(t *testing.T) {
+	t.Parallel()
+
+	definition := validDefinition()
+	for i := 2; i <= 16; i++ {
+		name := fmt.Sprintf("data%d", i)
+		definition.PersistentPaths = append(definition.PersistentPaths, PersistentPath{Name: name, MountPath: "/srv/" + name})
+	}
+	if err := definition.Validate(); err != nil {
+		t.Fatalf("16 persistent paths: %v", err)
+	}
+
+	definition.PersistentPaths = append(definition.PersistentPaths, PersistentPath{Name: "extra", MountPath: "/srv/extra"})
+	if err := definition.Validate(); err == nil || !strings.Contains(err.Error(), "at most 16 persistent paths") {
+		t.Fatalf("17 persistent paths: got %v, want persistent path limit error", err)
+	}
+}
+
+func TestDefinitionPlayerEndpointLimit(t *testing.T) {
+	t.Parallel()
+
+	definition := validDefinition()
+	definition.Endpoints = append(definition.Endpoints,
+		Endpoint{Name: "admin", Protocol: ProtocolTCP, ContainerPort: 8081, Scope: ScopeAdmin},
+		Endpoint{Name: "internal", Protocol: ProtocolTCP, ContainerPort: 8082, Scope: ScopeInternal},
+	)
+	for i := 2; i <= 16; i++ {
+		definition.Endpoints = append(definition.Endpoints, Endpoint{
+			Name: fmt.Sprintf("player%d", i), Protocol: ProtocolUDP, ContainerPort: uint16(9000 + i), Scope: ScopePlayer,
+		})
+	}
+	if err := definition.Validate(); err != nil {
+		t.Fatalf("16 player endpoints plus admin and internal endpoints: %v", err)
+	}
+
+	definition.Endpoints = append(definition.Endpoints, Endpoint{
+		Name: "extra", Protocol: ProtocolTCP, ContainerPort: 9017, Scope: ScopePlayer,
+	})
+	if err := definition.Validate(); err == nil || !strings.Contains(err.Error(), "at most 16 player endpoints") {
+		t.Fatalf("17 player endpoints: got %v, want player endpoint limit error", err)
+	}
+}
