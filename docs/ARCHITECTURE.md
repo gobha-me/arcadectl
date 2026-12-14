@@ -64,6 +64,10 @@ A game definition supplies only constrained data:
 - configuration target paths nested below declared persistent roots; and
 - declared lifecycle capabilities.
 
+Persistent path names must be unique within a definition. The platform reserves
+`arcadectl-configuration` for its configuration volume, so adapters cannot use
+that name for a persistent path.
+
 Definitions cannot contain arbitrary containers, shell commands, host paths,
 privileged security contexts, raw Kubernetes objects, or inline secrets.
 They also cannot choose an exec probe command: private readiness always invokes
