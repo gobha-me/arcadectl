@@ -188,7 +188,8 @@ func validateIntent(server *arcadev1alpha1.GameServer, definition game.Definitio
 	if server.UID == "" {
 		return invalid(ValidationIdentity, errors.New("game server requires a Kubernetes UID"))
 	}
-	if err := definition.Validate(); err != nil {
+	schema, err := definition.ValidateAndCompileSettings()
+	if err != nil {
 		return invalid(ValidationGame, fmt.Errorf("invalid game definition: %w", err))
 	}
 	if server.Spec.Game != definition.ID {
@@ -214,7 +215,7 @@ func validateIntent(server *arcadev1alpha1.GameServer, definition game.Definitio
 		}
 	}
 	if checkSettings {
-		if err := validateSettings(definition.SettingsSchema, server.Spec.Settings.Raw); err != nil {
+		if err := validateSettings(schema, server.Spec.Settings.Raw); err != nil {
 			return invalid(ValidationSettings, err)
 		}
 	}
@@ -313,24 +314,12 @@ func validateCompute(compute arcadev1alpha1.ComputeSpec) error {
 	return nil
 }
 
-func validateSettings(schemaBytes, settings []byte) error {
+func validateSettings(schema *jsonschema.Schema, settings []byte) error {
 	if len(settings) == 0 {
 		return errors.New("settings are required")
 	}
 	if len(settings) > maxSettingsLen {
 		return errors.New("settings exceed the 64 KiB limit")
-	}
-	schemaDocument, err := jsonschema.UnmarshalJSON(bytes.NewReader(schemaBytes))
-	if err != nil {
-		return fmt.Errorf("decode settings schema: %w", err)
-	}
-	compiler := jsonschema.NewCompiler()
-	if err := compiler.AddResource("arcadectl://adapter/settings.json", schemaDocument); err != nil {
-		return fmt.Errorf("load settings schema: %w", err)
-	}
-	schema, err := compiler.Compile("arcadectl://adapter/settings.json")
-	if err != nil {
-		return fmt.Errorf("compile settings schema: %w", err)
 	}
 	instance, err := jsonschema.UnmarshalJSON(bytes.NewReader(settings))
 	if err != nil {

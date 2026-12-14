@@ -139,6 +139,12 @@ func TestDefinitionValidate(t *testing.T) {
 		{"missing targets", func(d *Definition) { d.ConfigurationTargets = nil }, "configuration target"},
 		{"missing renderer", func(d *Definition) { d.RenderSettings = nil }, "renderer is required"},
 		{"non-object schema", func(d *Definition) { d.SettingsSchema = []byte(`{"type":"array"}`) }, "describe an object"},
+		{"number outside OpenAPI decoder range", func(d *Definition) {
+			d.SettingsSchema = []byte(`{"type":"object","examples":[{"value":1e400}]}`)
+		}, "settings schema must be valid JSON"},
+		{"invalid required keyword", func(d *Definition) {
+			d.SettingsSchema = []byte(`{"type":"object","required":"name"}`)
+		}, "compile settings schema"},
 		{"nested reference", func(d *Definition) {
 			d.SettingsSchema = []byte(`{"type":"object","properties":{"value":{"$ref":"https://example.invalid/schema"}}}`)
 		}, "keyword \"$ref\" is not allowed"},
