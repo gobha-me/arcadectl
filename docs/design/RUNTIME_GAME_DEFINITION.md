@@ -38,6 +38,11 @@ and function pointer with the following bounded data contract. The existing
 [architecture extension test](../ARCHITECTURE.md#extension-test) and data
 ownership, backup, restore and destruction fences are unchanged.
 
+Runtime admission (#274) must run the resulting definition through
+`game.Definition.Validate` before registration so generated settings schemas
+pass the same [compilation checks](../ARCHITECTURE.md#game-adapter-contract)
+as built-in adapters.
+
 ### Proposed v1alpha1 shape
 
 All names and commands in this document are proposed interface spellings, not
