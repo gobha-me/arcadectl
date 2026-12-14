@@ -365,8 +365,10 @@ func (r *ArcadeOperationReconciler) planOperation(ctx context.Context, o *arcade
 	if operationServerAction(o.Spec.Action) {
 		copy := server.DeepCopy()
 		copy.Spec = intent
-		if _, err := r.validateOperationIntent(copy); err != nil {
-			return nil, nil, err
+		if o.Spec.Action != arcade.OperationServerStop {
+			if _, err := r.validateOperationIntent(copy); err != nil {
+				return nil, nil, err
+			}
 		}
 		frozen, err := operations.ServerIntent(intent)
 		if err != nil {
@@ -458,7 +460,7 @@ func (r *ArcadeOperationReconciler) operationTargetData(ctx context.Context, o *
 	return r.operationServerData(ctx, server, o.Spec.Action == arcade.OperationServerStop)
 }
 
-func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, server *arcade.GameServer, allowTerminating bool) (*arcade.RetainedDataReference, error) {
+func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, server *arcade.GameServer, stop bool) (*arcade.RetainedDataReference, error) {
 	if r.Catalog == nil {
 		return nil, operationError("unsupported")
 	}
@@ -466,7 +468,11 @@ func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, ser
 	if err != nil {
 		return nil, operationError("unsupported")
 	}
-	plan, err := platformkube.Build(server, definition)
+	build := platformkube.Build
+	if stop {
+		build = platformkube.BuildStopClaims
+	}
+	plan, err := build(server, definition)
 	if err != nil {
 		return nil, operationError("validation_failed")
 	}
@@ -478,7 +484,7 @@ func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, ser
 			return nil, err
 		}
 		terminating = terminating || !pvc.DeletionTimestamp.IsZero()
-		if pvc.UID == "" || validateDataClaim(pvc, claim, allowTerminating) != nil || pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
+		if pvc.UID == "" || validateDataClaim(pvc, claim, stop) != nil || pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
 			return nil, operationError("invalid_reference")
 		}
 		data.Claims = append(data.Claims, arcade.RetainedDataClaimReference{Path: claim.Desired.Labels[platformkube.LabelDataPath], ClaimRef: arcade.ExactLocalReference{Name: pvc.Name, UID: string(pvc.UID)}})

@@ -41,7 +41,7 @@ const (
 	AnnotationConfigurationHash = "arcade.gobha.me/configuration-sha256"
 	ManagerName                 = "arcadectl"
 	maxSettingsLen              = 64 * 1024
-	configurationVolumeName     = "arcadectl-configuration"
+	configurationVolumeName     = game.ConfigurationVolumeName
 	configurationSourcePath     = "/arcadectl/configuration"
 	privateReadinessPath        = "/arcadectl/readiness"
 	configurationMaterializer   = "busybox@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0"
@@ -100,49 +100,25 @@ func invalid(category ValidationCategory, err error) error {
 
 // Build validates server intent against a curated adapter and creates a plan.
 func Build(server *arcadev1alpha1.GameServer, definition game.Definition) (Plan, error) {
-	if err := validateIntent(server, definition); err != nil {
+	if err := validateIntent(server, definition, true); err != nil {
 		return Plan{}, err
 	}
 
-	dataIdentity, claimReferences, err := retainedDataSelection(server, definition)
+	plan, err := buildClaimPlan(server, definition)
 	if err != nil {
 		return Plan{}, err
-	}
-	labels := workloadLabels(server)
-	claims := make([]DataClaimPlan, 0, len(definition.PersistentPaths))
-	// Status-selected restore candidates are controller-created and may use a
-	// defaulted storage class or later expand. Only immutable spec reattach (or
-	// a rollback to that same identity) keeps the stricter external policy.
-	externallySelected := server.Spec.Storage.Reattach != nil &&
-		(server.Status.ActiveData == nil || server.Status.ActiveData.Identity == server.Spec.Storage.Reattach.Identity)
-	claimNames := make(map[string]string, len(definition.PersistentPaths))
-	for _, persistentPath := range definition.PersistentPaths {
-		claimName := ""
-		claimUID := types.UID("")
-		if reference, exists := claimReferences[persistentPath.Name]; exists {
-			claimName = reference.Name
-			claimUID = types.UID(reference.UID)
-		} else {
-			claimName, err = dataClaimName(server.Name, definition.ID, persistentPath.Name)
-			if err != nil {
-				return Plan{}, err
-			}
-		}
-		claimNames[persistentPath.Name] = claimName
-		claims = append(claims, DataClaimPlan{
-			Desired:            buildDataClaim(server, definition, persistentPath.Name, claimName, dataIdentity),
-			RequiredUID:        claimUID,
-			ExternallySelected: externallySelected,
-		})
 	}
 	files, err := definition.RenderSettingsFiles(server.Spec.Settings.Raw)
 	if err != nil {
 		return Plan{}, invalid(ValidationSettings, fmt.Errorf("render configuration: %w", err))
 	}
-	plan := Plan{DataClaims: claims, DataIdentity: dataIdentity,
-		Reattach: server.Status.ActiveData != nil || server.Spec.Storage.Reattach != nil || server.Status.ObservedData != nil}
 	if server.Spec.DesiredState == arcadev1alpha1.DesiredStateStopped {
 		return plan, nil
+	}
+	labels := workloadLabels(server)
+	claimNames := make(map[string]string, len(plan.DataClaims))
+	for _, claim := range plan.DataClaims {
+		claimNames[claim.Desired.Labels[LabelDataPath]] = claim.Desired.Name
 	}
 	configuration := buildConfiguration(server, labels, files)
 	plan.Configuration = configuration
@@ -156,7 +132,50 @@ func Build(server *arcadev1alpha1.GameServer, definition game.Definition) (Plan,
 	return plan, nil
 }
 
-func validateIntent(server *arcadev1alpha1.GameServer, definition game.Definition) error {
+// BuildStopClaims validates the non-settings intent and resolves the retained
+// claim expectations for an ordinary stop. It does not render or plan runtime.
+func BuildStopClaims(server *arcadev1alpha1.GameServer, definition game.Definition) (Plan, error) {
+	if err := validateIntent(server, definition, false); err != nil {
+		return Plan{}, err
+	}
+	return buildClaimPlan(server, definition)
+}
+
+func buildClaimPlan(server *arcadev1alpha1.GameServer, definition game.Definition) (Plan, error) {
+	dataIdentity, claimReferences, err := retainedDataSelection(server, definition)
+	if err != nil {
+		return Plan{}, err
+	}
+	claims := make([]DataClaimPlan, 0, len(definition.PersistentPaths))
+	// Status-selected restore candidates are controller-created and may use a
+	// defaulted storage class or later expand. Only immutable spec reattach (or
+	// a rollback to that same identity) keeps the stricter external policy.
+	externallySelected := server.Spec.Storage.Reattach != nil &&
+		(server.Status.ActiveData == nil || server.Status.ActiveData.Identity == server.Spec.Storage.Reattach.Identity)
+	for _, persistentPath := range definition.PersistentPaths {
+		claimName := ""
+		claimUID := types.UID("")
+		if reference, exists := claimReferences[persistentPath.Name]; exists {
+			claimName = reference.Name
+			claimUID = types.UID(reference.UID)
+		} else {
+			claimName, err = dataClaimName(server.Name, definition.ID, persistentPath.Name)
+			if err != nil {
+				return Plan{}, err
+			}
+		}
+		claims = append(claims, DataClaimPlan{
+			Desired:            buildDataClaim(server, definition, persistentPath.Name, claimName, dataIdentity),
+			RequiredUID:        claimUID,
+			ExternallySelected: externallySelected,
+		})
+	}
+	plan := Plan{DataClaims: claims, DataIdentity: dataIdentity,
+		Reattach: server.Status.ActiveData != nil || server.Spec.Storage.Reattach != nil || server.Status.ObservedData != nil}
+	return plan, nil
+}
+
+func validateIntent(server *arcadev1alpha1.GameServer, definition game.Definition, checkSettings bool) error {
 	if server == nil {
 		return invalid(ValidationIdentity, errors.New("game server is required"))
 	}
@@ -194,13 +213,12 @@ func validateIntent(server *arcadev1alpha1.GameServer, definition game.Definitio
 			return invalid(ValidationStorage, fmt.Errorf("invalid storage class name: %s", strings.Join(problems, "; ")))
 		}
 	}
-	if err := validateSettings(definition.SettingsSchema, server.Spec.Settings.Raw); err != nil {
-		return invalid(ValidationSettings, err)
+	if checkSettings {
+		if err := validateSettings(definition.SettingsSchema, server.Spec.Settings.Raw); err != nil {
+			return invalid(ValidationSettings, err)
+		}
 	}
 	for _, persistentPath := range definition.PersistentPaths {
-		if persistentPath.Name == configurationVolumeName {
-			return invalid(ValidationGame, fmt.Errorf("persistent path name %q is reserved by the platform", persistentPath.Name))
-		}
 		if _, err := dataClaimName(server.Name, definition.ID, persistentPath.Name); err != nil {
 			return invalid(ValidationIdentity, err)
 		}
@@ -553,6 +571,15 @@ func configurationHash(files []game.ConfigurationFile) string {
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
+// PlayerServiceName maps a validated GameServer name to a DNS-1035 label.
+func PlayerServiceName(serverName string) string {
+	if len(serverName) == 0 || serverName[0] < '0' || serverName[0] > '9' {
+		return serverName
+	}
+	digest := sha256.Sum256([]byte(serverName))
+	return "player-" + hex.EncodeToString(digest[:24])
+}
+
 func buildPlayerService(server *arcadev1alpha1.GameServer, definition game.Definition, labels map[string]string) *corev1.Service {
 	ports := make([]corev1.ServicePort, 0, len(definition.Endpoints))
 	for _, endpoint := range definition.Endpoints {
@@ -570,7 +597,7 @@ func buildPlayerService(server *arcadev1alpha1.GameServer, definition game.Defin
 	return &corev1.Service{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            server.Name,
+			Name:            PlayerServiceName(server.Name),
 			Namespace:       server.Namespace,
 			Labels:          cloneMap(labels),
 			OwnerReferences: []metav1.OwnerReference{controllerReference(server)},

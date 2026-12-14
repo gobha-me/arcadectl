@@ -498,6 +498,9 @@ func (api *operationAPI) bind(ctx context.Context, action arcadev1.ArcadeOperati
 		}
 		request.Target = &arcadev1.ExactGameServerReference{ExactLocalReference: arcadev1.ExactLocalReference{Name: server.Name, UID: string(server.UID)}, Generation: server.Generation, DesiredState: server.Spec.DesiredState}
 		server = server.DeepCopy()
+		if action == arcadev1.OperationServerStart || action == arcadev1.OperationServerRestart {
+			server.Spec.DesiredState = arcadev1.DesiredStateRunning
+		}
 		if request.Configure != nil {
 			if request.Configure.Compute != nil {
 				server.Spec.Compute = *request.Configure.Compute
@@ -542,7 +545,11 @@ func (api *operationAPI) bind(ctx context.Context, action arcadev1.ArcadeOperati
 		request.Image.Resolution = resolution
 		server.Spec.ImageDigest = resolution.Digest
 	}
-	if _, err := platformkube.Build(server, definition); err != nil {
+	build := platformkube.Build
+	if action == arcadev1.OperationServerStop {
+		build = platformkube.BuildStopClaims
+	}
+	if _, err := build(server, definition); err != nil {
 		return rejectOperation(422, "validation_failed")
 	}
 	return nil

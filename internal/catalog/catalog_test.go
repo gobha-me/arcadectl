@@ -26,6 +26,25 @@ func TestBuiltinsContainsOnlyCertifiedAdapters(t *testing.T) {
 	}
 }
 
+func TestCatalogRejectsReservedPersistentPathName(t *testing.T) {
+	t.Parallel()
+
+	builtin, fixture := factorio.Definition(), synthetic.Definition()
+	if _, err := New(builtin, fixture); err != nil {
+		t.Fatalf("New() rejected valid adapters: %v", err)
+	}
+
+	invalid := fixture.Clone()
+	invalid.PersistentPaths[0].Name = "arcadectl-configuration"
+	catalog, err := New(builtin, invalid)
+	if err == nil || !strings.Contains(err.Error(), invalid.ID) || !strings.Contains(err.Error(), `"arcadectl-configuration" is reserved`) {
+		t.Fatalf("New() error = %v, want game ID and reserved path name", err)
+	}
+	if catalog != nil {
+		t.Fatal("New() returned a partial catalog")
+	}
+}
+
 func TestCatalogRejectsDuplicates(t *testing.T) {
 	t.Parallel()
 

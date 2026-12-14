@@ -85,7 +85,7 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 
 	progress := newConditionProgress()
 	if server.Spec.DesiredState == arcadev1alpha1.DesiredStateStopped {
-		if failure := r.preflightRuntime(ctx, server); failure != nil {
+		if failure := r.preflightRuntime(ctx, server, nil); failure != nil {
 			return ctrl.Result{}, r.reportFailure(ctx, server, progress, failure)
 		}
 		stopping, failure := r.deleteControlledRuntime(ctx, server)
@@ -147,7 +147,7 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 	if locked {
 		stopping := false
 		if server.Spec.DesiredState == arcadev1alpha1.DesiredStateRunning {
-			if failure := r.preflightRuntime(ctx, server); failure != nil {
+			if failure := r.preflightRuntime(ctx, server, nil); failure != nil {
 				return ctrl.Result{}, r.reportFailure(ctx, server, progress, failure)
 			}
 			var failure *reconcileFailure
@@ -197,7 +197,17 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 		return ctrl.Result{}, r.reportFailure(ctx, server, progress, failure)
 	}
 	if server.Spec.DesiredState == arcadev1alpha1.DesiredStateRunning {
-		if failure := r.preflightRuntime(ctx, server); failure != nil {
+		if err := r.selectPlayerService(ctx, server, plan.PlayerService); err != nil {
+			failure := newReconcileFailure(
+				arcadev1alpha1.ConditionNetworkReady,
+				arcadev1alpha1.ReasonNetworkOperationFailed,
+				"player Services could not be reconciled; inspect cluster API availability and permissions",
+				err,
+				true,
+			)
+			return ctrl.Result{}, r.reportFailure(ctx, server, progress, failure)
+		}
+		if failure := r.preflightRuntime(ctx, server, plan.PlayerService); failure != nil {
 			return ctrl.Result{}, r.reportFailure(ctx, server, progress, failure)
 		}
 	}
@@ -498,7 +508,44 @@ func (r *GameServerReconciler) preflightStorage(ctx context.Context, server *arc
 	return nil
 }
 
-func (r *GameServerReconciler) preflightRuntime(ctx context.Context, server *arcadev1alpha1.GameServer) *reconcileFailure {
+// selectPlayerService keeps an existing, owned legacy Service until stop.
+func (r *GameServerReconciler) selectPlayerService(ctx context.Context, server *arcadev1alpha1.GameServer, desired *corev1.Service) error {
+	if desired.Name == server.Name {
+		return nil
+	}
+	legacy := &corev1.Service{}
+	if err := r.runtimeReader().Get(ctx, client.ObjectKeyFromObject(server), legacy); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	owner := desired.OwnerReferences[0]
+	if requireControlledBy(legacy, owner) != nil {
+		return nil
+	}
+
+	// A rollback can recreate the legacy Service alongside our portable one.
+	// Keep the legacy endpoint and only remove the exact duplicate we read.
+	key := client.ObjectKeyFromObject(desired)
+	desired.Name = legacy.Name
+	portable := &corev1.Service{}
+	if err := r.runtimeReader().Get(ctx, key, portable); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if requireControlledBy(portable, owner) != nil || !deletionNotRequested(portable) {
+		return nil
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, portable, client.Preconditions{
+		UID: &portable.UID, ResourceVersion: &portable.ResourceVersion,
+	}))
+}
+
+func (r *GameServerReconciler) preflightRuntime(ctx context.Context, server *arcadev1alpha1.GameServer, playerService *corev1.Service) *reconcileFailure {
+	serviceName := server.Name
+	if playerService != nil {
+		serviceName = playerService.Name
+	} else if platformkube.PlayerServiceName(server.Name) != server.Name {
+		// Stop checks ownership of both possible Service names during deletion.
+		serviceName = ""
+	}
 	wanted := metav1.OwnerReference{
 		APIVersion: arcadev1alpha1.GroupVersion.String(),
 		Kind:       "GameServer",
@@ -513,8 +560,11 @@ func (r *GameServerReconciler) preflightRuntime(ctx context.Context, server *arc
 	}{
 		{&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: server.Name + "-configuration", Namespace: server.Namespace}}, "ConfigMap", arcadev1alpha1.ConditionConfigurationReady, arcadev1alpha1.ReasonConfigurationOperationFailed},
 		{&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: server.Name, Namespace: server.Namespace}}, "Deployment", arcadev1alpha1.ConditionWorkloadReady, arcadev1alpha1.ReasonWorkloadOperationFailed},
-		{&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: server.Name, Namespace: server.Namespace}}, "Service", arcadev1alpha1.ConditionNetworkReady, arcadev1alpha1.ReasonNetworkOperationFailed},
+		{&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: serviceName, Namespace: server.Namespace}}, "Service", arcadev1alpha1.ConditionNetworkReady, arcadev1alpha1.ReasonNetworkOperationFailed},
 	} {
+		if resource.object.GetName() == "" {
+			continue
+		}
 		key := client.ObjectKeyFromObject(resource.object)
 		if err := r.Get(ctx, key, resource.object); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -901,6 +951,9 @@ func (r *GameServerReconciler) reconcileService(ctx context.Context, desired *co
 	key := client.ObjectKeyFromObject(desired)
 	if err := r.runtimeReader().Get(ctx, key, existing); err != nil {
 		if apierrors.IsNotFound(err) {
+			if len(validation.IsDNS1035Label(desired.Name)) != 0 {
+				return nil, fmt.Errorf("legacy player Service %s disappeared: %w", key, err)
+			}
 			created := desired.DeepCopy()
 			if err := r.Create(ctx, created); err != nil {
 				return nil, fmt.Errorf("create player service %s: %w", key, err)
@@ -957,15 +1010,23 @@ func (r *GameServerReconciler) deleteControlledRuntime(ctx context.Context, serv
 		Name:       server.Name,
 		UID:        server.UID,
 	}
-	resources := []struct {
+	type runtimeResource struct {
 		object        client.Object
 		kind          string
 		conditionType string
 		failureReason string
-	}{
+	}
+	resources := []runtimeResource{
 		{&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: server.Name, Namespace: server.Namespace}}, "Deployment", arcadev1alpha1.ConditionWorkloadReady, arcadev1alpha1.ReasonWorkloadOperationFailed},
 		{&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: server.Name + "-configuration", Namespace: server.Namespace}}, "ConfigMap", arcadev1alpha1.ConditionConfigurationReady, arcadev1alpha1.ReasonConfigurationOperationFailed},
 		{&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: server.Name, Namespace: server.Namespace}}, "Service", arcadev1alpha1.ConditionNetworkReady, arcadev1alpha1.ReasonNetworkOperationFailed},
+	}
+	portableName := platformkube.PlayerServiceName(server.Name)
+	if portableName != server.Name {
+		resources = append(resources, runtimeResource{
+			&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: portableName, Namespace: server.Namespace}},
+			"Service", arcadev1alpha1.ConditionNetworkReady, arcadev1alpha1.ReasonNetworkOperationFailed,
+		})
 	}
 	stopping := false
 	var volumes []corev1.Volume
@@ -984,6 +1045,10 @@ func (r *GameServerReconciler) deleteControlledRuntime(ctx context.Context, serv
 			)
 		}
 		if err := requireControlledBy(resource.object, wanted); err != nil {
+			if _, isService := resource.object.(*corev1.Service); isService && portableName != server.Name {
+				// Either Service name can be occupied by an unrelated object.
+				continue
+			}
 			return false, collisionFailure(resource.conditionType, resource.kind, key,
 				"Arcadectl will not adopt or delete it; inspect ownership and deliberately resolve the conflict",
 				fmt.Errorf("refuse deleting runtime resource %s: %w", key, err))

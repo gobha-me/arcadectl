@@ -68,6 +68,10 @@ For portability across Linux filesystems, definition validation limits each
 directory name and the final filename in a configuration target path to
 255 bytes. Multibyte UTF-8 characters count by their encoded size.
 
+Persistent path names must be unique within a definition. The platform reserves
+`arcadectl-configuration` for its configuration volume, so adapters cannot use
+that name for a persistent path.
+
 Definitions cannot contain arbitrary containers, shell commands, host paths,
 privileged security contexts, raw Kubernetes objects, or inline secrets.
 They also cannot choose an exec probe command: private readiness always invokes
