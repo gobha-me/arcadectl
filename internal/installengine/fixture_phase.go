@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -650,6 +651,23 @@ func (f *fixtureLedger) phaseGCRowsWithAccounts(o *installobserve.Observation, o
 	return f.phaseGCRowsWithAccountsTrace(nil, o, objects, gc, refreshed, accounts)
 }
 
+// A runtime Pod can receive a status write between the typed and GC LISTs.
+// Only correlate ownership here. Fixture GETs, descendants and the sealed
+// whole-object floor still require their exact versions.
+func (f *fixtureLedger) runtimePodRVAdvanced(key installstate.Key, typed, gc string) bool {
+	if key.APIVersion != "v1" || key.Kind != "Pod" || !fixtureRV(typed) || !fixtureRV(gc) {
+		return false
+	}
+	for _, entry := range f.document.Entries {
+		if entry.Key == key {
+			return false
+		}
+	}
+	before, _ := strconv.ParseUint(typed, 10, 64)
+	after, _ := strconv.ParseUint(gc, 10, 64)
+	return after > before
+}
+
 // Closed, same-attempt diagnostics only. Neither a diagnostic nor an unsealed
 // projection supplies accepted observation, owner closure or mutation authority.
 func (f *fixtureLedger) phaseGCRowsWithAccountsTrace(ctx context.Context, o *installobserve.Observation, objects [fixtureMaxSlots]*unstructured.Unstructured, gc fixtureGCRows, refreshed map[installstate.Key]*coordinationv1.Lease, accounts *phaseServiceAccounts) error {
@@ -723,8 +741,12 @@ func (f *fixtureLedger) phaseGCRowsWithAccountsTrace(ctx context.Context, o *ins
 			}
 			traceAdmissionPhase(ctx, admissionPhaseOwnerTypedMetadata, -1)
 			wanted := fixtureGCMetadata(m)
-			if !reflect.DeepEqual(matches[0].Metadata, wanted) {
-				recordMismatch(collection.kind, matches[0].Metadata, wanted)
+			observed := matches[0].Metadata
+			if observed.ResourceVersion != wanted.ResourceVersion && f.runtimePodRVAdvanced(key, wanted.ResourceVersion, observed.ResourceVersion) {
+				wanted.ResourceVersion = observed.ResourceVersion
+			}
+			if !reflect.DeepEqual(observed, wanted) {
+				recordMismatch(collection.kind, observed, wanted)
 				return ErrFixtures
 			}
 			traceAdmissionPhase(ctx, admissionPhaseOwnerTyped, -1)

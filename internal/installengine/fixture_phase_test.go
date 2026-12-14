@@ -596,3 +596,46 @@ func TestFixturePhaseDestroyShapeUsesDestroyFamilyNotOrdinaryWarmth(t *testing.T
 		}
 	}
 }
+
+func TestFixturePhaseRuntimePodMetadataDrift(t *testing.T) {
+	newPhase := fixturePhaseFactoryWithSetup(t, func(h *fixturePhaseTest) {
+		ns := h.f.actor.request.Snapshot.Anchor().Namespace
+		h.extra = append(h.extra, &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1", "kind": "Pod",
+			"metadata": map[string]any{"name": "runtime", "namespace": ns, "uid": "c0000000-0000-4000-8000-000000000002", "resourceVersion": "91"},
+		}})
+	})
+	for _, fault := range []string{"rv-only", "owner", "generation", "regression", "invalid"} {
+		t.Run(fault, func(t *testing.T) {
+			h := newPhase(t)
+			passes := 0
+			h.gcRows = func(source installobserve.GCResource, rows []metav1.PartialObjectMetadata) []metav1.PartialObjectMetadata {
+				if source.Kind != "Pod" {
+					return rows
+				}
+				// A write after the final typed LIST is visible only to GC.
+				passes++
+				if passes == 2 {
+					pod := &rows[0]
+					pod.ResourceVersion = "92"
+					switch fault {
+					case "owner":
+						pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "other", UID: "other"}}
+					case "generation":
+						pod.Generation++
+					case "regression":
+						pod.ResourceVersion = "90"
+					case "invalid":
+						pod.ResourceVersion = "invalid"
+					}
+				}
+				return rows
+			}
+			ctx, diagnostic := WithLifecycleDiagnostic(t.Context())
+			got, err := h.f.wire.observePhase(ctx)
+			if passes != 2 || (fault == "rv-only" && (got == nil || err != nil)) || (fault != "rv-only" && (got != nil || err != ErrFixtures)) {
+				t.Fatal("unexpected observation", passes, err, diagnostic.TypedMetadataSnapshot())
+			}
+		})
+	}
+}
