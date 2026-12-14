@@ -4,6 +4,7 @@
 package game
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -39,43 +41,51 @@ const (
 // Validate checks the complete adapter definition before it can enter a
 // catalog or influence a cluster mutation.
 func (d Definition) Validate() error {
+	_, err := d.ValidateAndCompileSettings()
+	return err
+}
+
+// ValidateAndCompileSettings validates the definition and returns its compiled
+// schema for callers that also need to validate a server's settings.
+func (d Definition) ValidateAndCompileSettings() (*jsonschema.Schema, error) {
 	if !idPattern.MatchString(d.ID) {
-		return errors.New("game id must be a lowercase DNS label")
+		return nil, errors.New("game id must be a lowercase DNS label")
 	}
 	if strings.TrimSpace(d.DisplayName) == "" {
-		return errors.New("display name is required")
+		return nil, errors.New("display name is required")
 	}
 	if err := validateRepository(d.ImageRepository); err != nil {
-		return err
+		return nil, err
 	}
 	if err := validateVersionPolicy(d.VersionPolicy); err != nil {
-		return err
+		return nil, err
 	}
 	if err := validateEndpoints(d.Endpoints, d.ReadinessEndpoint, d.ReadinessMode); err != nil {
-		return err
+		return nil, err
 	}
 	if err := validatePersistentPaths(d.PersistentPaths); err != nil {
-		return err
+		return nil, err
 	}
 	if err := validateRuntimeIdentity(d.RuntimeIdentity); err != nil {
-		return err
+		return nil, err
 	}
 	if (d.Capabilities.ColdBackup || d.Capabilities.Restore) && len(d.PersistentPaths) == 0 {
-		return errors.New("backup and restore capabilities require persistent paths")
+		return nil, errors.New("backup and restore capabilities require persistent paths")
 	}
 	if d.Capabilities.Restore && !d.Capabilities.ColdBackup {
-		return errors.New("restore capability requires cold backup capability")
+		return nil, errors.New("restore capability requires cold backup capability")
 	}
-	if err := validateSettingsSchema(d.SettingsSchema); err != nil {
-		return err
+	schema, err := compileSettingsSchema(d.SettingsSchema)
+	if err != nil {
+		return nil, err
 	}
 	if err := validateConfigurationTargets(d.ConfigurationTargets, d.PersistentPaths); err != nil {
-		return err
+		return nil, err
 	}
 	if d.RenderSettings == nil {
-		return errors.New("settings renderer is required")
+		return nil, errors.New("settings renderer is required")
 	}
-	return nil
+	return schema, nil
 }
 
 func validateRuntimeIdentity(identity RuntimeIdentity) error {
@@ -266,28 +276,44 @@ func pathsOverlap(left, right string) bool {
 	return left == right || strings.HasPrefix(left, right+"/") || strings.HasPrefix(right, left+"/")
 }
 
-func validateSettingsSchema(schema json.RawMessage) error {
+func compileSettingsSchema(schema []byte) (*jsonschema.Schema, error) {
 	if len(schema) > 64*1024 {
-		return errors.New("settings schema exceeds the 64 KiB limit")
+		return nil, errors.New("settings schema exceeds the 64 KiB limit")
 	}
 	if len(schema) == 0 {
-		return errors.New("settings schema is required")
+		return nil, errors.New("settings schema is required")
 	}
+	// Keep the same decoding constraints as OpenAPI generation.
 	var document any
 	if err := json.Unmarshal(schema, &document); err != nil {
-		return fmt.Errorf("settings schema must be valid JSON: %w", err)
+		return nil, fmt.Errorf("settings schema must be valid JSON: %w", err)
 	}
 	object, ok := document.(map[string]any)
 	if !ok {
-		return errors.New("settings schema must be a JSON object")
+		return nil, errors.New("settings schema must be a JSON object")
 	}
 	if object["type"] != "object" {
-		return errors.New("settings schema must describe an object")
+		return nil, errors.New("settings schema must describe an object")
 	}
 	if err := rejectSchemaReferences(document); err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+
+	// Preserve numeric precision for the compiler.
+	schemaDocument, err := jsonschema.UnmarshalJSON(bytes.NewReader(schema))
+	if err != nil {
+		return nil, fmt.Errorf("decode settings schema: %w", err)
+	}
+	const resource = "arcadectl://adapter/settings.json"
+	compiler := jsonschema.NewCompiler()
+	if err := compiler.AddResource(resource, schemaDocument); err != nil {
+		return nil, fmt.Errorf("load settings schema: %w", err)
+	}
+	compiled, err := compiler.Compile(resource)
+	if err != nil {
+		return nil, fmt.Errorf("compile settings schema: %w", err)
+	}
+	return compiled, nil
 }
 
 func rejectSchemaReferences(value any) error {

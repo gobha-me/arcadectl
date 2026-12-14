@@ -45,6 +45,25 @@ func TestCatalogRejectsReservedPersistentPathName(t *testing.T) {
 	}
 }
 
+func TestCatalogSettingsSchema(t *testing.T) {
+	t.Parallel()
+
+	builtin, fixture := factorio.Definition(), synthetic.Definition()
+	fixture.SettingsSchema = []byte(`{"type":"object","required":["name"]}`)
+	if _, err := New(builtin, fixture); err != nil {
+		t.Fatalf("New() rejected valid settings schema: %v", err)
+	}
+
+	fixture.SettingsSchema = []byte(`{"type":"object","required":"name"}`)
+	catalog, err := New(builtin, fixture)
+	if err == nil || !strings.Contains(err.Error(), fixture.ID) || !strings.Contains(err.Error(), "compile settings schema") {
+		t.Fatalf("New() error = %v, want game ID and settings schema compilation error", err)
+	}
+	if catalog != nil {
+		t.Fatal("New() returned a partial catalog")
+	}
+}
+
 func TestCatalogRejectsDuplicates(t *testing.T) {
 	t.Parallel()
 
