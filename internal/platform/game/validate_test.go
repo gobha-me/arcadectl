@@ -41,6 +41,43 @@ func validDefinition() Definition {
 	}
 }
 
+func TestPersistentMountPathLength(t *testing.T) {
+	t.Parallel()
+
+	ascii := strings.Repeat("/abc", 64)
+	unicode := strings.Repeat("/abé", 64)
+	backup := Capabilities{ColdBackup: true}
+	recovery := Capabilities{ColdBackup: true, Restore: true}
+	for _, tt := range []struct {
+		name         string
+		mount        string
+		capabilities Capabilities
+		wantError    bool
+	}{
+		{"256 characters", ascii, recovery, false},
+		{"257 characters", ascii + "d", recovery, true},
+		{"backup only", ascii + "d", backup, true},
+		{"256 multibyte path characters", unicode, recovery, false},
+		{"257 multibyte path characters", unicode + "é", recovery, true},
+		{"without recovery", ascii + "d", Capabilities{}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := validDefinition()
+			d.Capabilities = tt.capabilities
+			d.PersistentPaths[0].MountPath = tt.mount
+			d.ConfigurationTargets[0].MountPath = tt.mount + "/config/server.conf"
+			err := d.Validate()
+			if tt.wantError {
+				if err == nil || !strings.Contains(err.Error(), "256") {
+					t.Fatalf("expected mount path length error, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("valid mount path rejected: %v", err)
+			}
+		})
+	}
+}
+
 func TestDefinitionPersistentPathNames(t *testing.T) {
 	t.Parallel()
 

@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -32,12 +33,13 @@ var (
 const ConfigurationVolumeName = "arcadectl-configuration"
 
 const (
-	platformMountRoot  = "/arcadectl"
-	maxVersionLength   = 64
-	maxVersionPattern  = 256
-	maxTagPrefix       = 64
-	maxPlayerEndpoints = 16
-	maxPersistentPaths = 16
+	platformMountRoot          = "/arcadectl"
+	maxRecoveryMountPathLength = 256 // DataPathIdentity.MountPath MaxLength
+	maxPlayerEndpoints         = 16
+	maxPersistentPaths         = 16
+	maxVersionLength           = 64
+	maxVersionPattern          = 256
+	maxTagPrefix               = 64
 )
 
 // Validate checks the complete adapter definition before it can enter a
@@ -65,13 +67,14 @@ func (d Definition) ValidateAndCompileSettings() (*jsonschema.Schema, error) {
 	if err := validateEndpoints(d.Endpoints, d.ReadinessEndpoint, d.ReadinessMode); err != nil {
 		return nil, err
 	}
-	if err := validatePersistentPaths(d.PersistentPaths); err != nil {
+	recovery := d.Capabilities.ColdBackup || d.Capabilities.Restore
+	if err := validatePersistentPaths(d.PersistentPaths, recovery); err != nil {
 		return nil, err
 	}
 	if err := validateRuntimeIdentity(d.RuntimeIdentity); err != nil {
 		return nil, err
 	}
-	if (d.Capabilities.ColdBackup || d.Capabilities.Restore) && len(d.PersistentPaths) == 0 {
+	if recovery && len(d.PersistentPaths) == 0 {
 		return nil, errors.New("backup and restore capabilities require persistent paths")
 	}
 	if d.Capabilities.Restore && !d.Capabilities.ColdBackup {
@@ -247,7 +250,7 @@ func validateEndpoints(endpoints []Endpoint, readiness string, readinessMode Rea
 	return nil
 }
 
-func validatePersistentPaths(paths []PersistentPath) error {
+func validatePersistentPaths(paths []PersistentPath, recovery bool) error {
 	if len(paths) > maxPersistentPaths {
 		return fmt.Errorf("a definition may declare at most %d persistent paths", maxPersistentPaths)
 	}
@@ -265,6 +268,9 @@ func validatePersistentPaths(paths []PersistentPath) error {
 		}
 		if !strings.HasPrefix(persistentPath.MountPath, "/") || path.Clean(persistentPath.MountPath) != persistentPath.MountPath || persistentPath.MountPath == "/" {
 			return fmt.Errorf("persistent path %q must be a clean absolute non-root path", persistentPath.Name)
+		}
+		if recovery && utf8.RuneCountInString(persistentPath.MountPath) > maxRecoveryMountPathLength {
+			return fmt.Errorf("persistent path %q mount path must not exceed %d characters for backup and restore", persistentPath.Name, maxRecoveryMountPathLength)
 		}
 		if pathsOverlap(platformMountRoot, persistentPath.MountPath) {
 			return fmt.Errorf("persistent path %q overlaps the reserved platform mount root %q", persistentPath.Name, platformMountRoot)
