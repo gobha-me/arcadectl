@@ -68,6 +68,10 @@ For portability across Linux filesystems, definition validation limits each
 directory name and the final filename in a configuration target path to
 255 bytes. Multibyte UTF-8 characters count by their encoded size.
 
+For adapters that support cold backup or restore, each persistent mount path
+must fit within 256 Unicode code points, including slashes. The backup snapshot
+stores the full path in `DataPathIdentity.mountPath` for exact restore matching.
+
 Before catalog registration, `game.Definition.Validate` checks the 64 KiB
 settings schema limit, object type and forbidden keywords, then compiles the
 schema. For example, `"required":"name"` produces a `compile settings schema`
