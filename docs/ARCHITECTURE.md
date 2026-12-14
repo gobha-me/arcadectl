@@ -68,6 +68,13 @@ For portability across Linux filesystems, definition validation limits each
 directory name and the final filename in a configuration target path to
 255 bytes. Multibyte UTF-8 characters count by their encoded size.
 
+Before catalog registration, `game.Definition.Validate` checks the 64 KiB
+settings schema limit, object type and forbidden keywords, then compiles the
+schema. For example, `"required":"name"` produces a `compile settings schema`
+definition error because `required` expects an array of strings. The catalog
+reports the game ID and rejects registration before API discovery. The planner
+uses the same compiled schema to validate each server's settings.
+
 Persistent path names must be unique within a definition. The platform reserves
 `arcadectl-configuration` for its configuration volume, so adapters cannot use
 that name for a persistent path.
