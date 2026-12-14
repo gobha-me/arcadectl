@@ -64,6 +64,10 @@ A game definition supplies only constrained data:
 - configuration target paths nested below declared persistent roots; and
 - declared lifecycle capabilities.
 
+For adapters that support cold backup or restore, each persistent mount path
+must fit within 256 Unicode code points, including slashes. The backup snapshot
+stores the full path in `DataPathIdentity.mountPath` for exact restore matching.
+
 Definitions cannot contain arbitrary containers, shell commands, host paths,
 privileged security contexts, raw Kubernetes objects, or inline secrets.
 They also cannot choose an exec probe command: private readiness always invokes

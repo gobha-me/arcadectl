@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"k8s.io/apimachinery/pkg/util/validation"
 )
@@ -27,10 +28,11 @@ var (
 )
 
 const (
-	platformMountRoot = "/arcadectl"
-	maxVersionLength  = 64
-	maxVersionPattern = 256
-	maxTagPrefix      = 64
+	platformMountRoot          = "/arcadectl"
+	maxRecoveryMountPathLength = 256 // DataPathIdentity.MountPath MaxLength
+	maxVersionLength           = 64
+	maxVersionPattern          = 256
+	maxTagPrefix               = 64
 )
 
 // Validate checks the complete adapter definition before it can enter a
@@ -51,13 +53,14 @@ func (d Definition) Validate() error {
 	if err := validateEndpoints(d.Endpoints, d.ReadinessEndpoint, d.ReadinessMode); err != nil {
 		return err
 	}
-	if err := validatePersistentPaths(d.PersistentPaths); err != nil {
+	recovery := d.Capabilities.ColdBackup || d.Capabilities.Restore
+	if err := validatePersistentPaths(d.PersistentPaths, recovery); err != nil {
 		return err
 	}
 	if err := validateRuntimeIdentity(d.RuntimeIdentity); err != nil {
 		return err
 	}
-	if (d.Capabilities.ColdBackup || d.Capabilities.Restore) && len(d.PersistentPaths) == 0 {
+	if recovery && len(d.PersistentPaths) == 0 {
 		return errors.New("backup and restore capabilities require persistent paths")
 	}
 	if d.Capabilities.Restore && !d.Capabilities.ColdBackup {
@@ -229,7 +232,7 @@ func validateEndpoints(endpoints []Endpoint, readiness string, readinessMode Rea
 	return nil
 }
 
-func validatePersistentPaths(paths []PersistentPath) error {
+func validatePersistentPaths(paths []PersistentPath, recovery bool) error {
 	names := make(map[string]struct{}, len(paths))
 	mounts := make([]string, 0, len(paths))
 	for _, persistentPath := range paths {
@@ -241,6 +244,9 @@ func validatePersistentPaths(paths []PersistentPath) error {
 		}
 		if !strings.HasPrefix(persistentPath.MountPath, "/") || path.Clean(persistentPath.MountPath) != persistentPath.MountPath || persistentPath.MountPath == "/" {
 			return fmt.Errorf("persistent path %q must be a clean absolute non-root path", persistentPath.Name)
+		}
+		if recovery && utf8.RuneCountInString(persistentPath.MountPath) > maxRecoveryMountPathLength {
+			return fmt.Errorf("persistent path %q mount path must not exceed %d characters for backup and restore", persistentPath.Name, maxRecoveryMountPathLength)
 		}
 		if pathsOverlap(platformMountRoot, persistentPath.MountPath) {
 			return fmt.Errorf("persistent path %q overlaps the reserved platform mount root %q", persistentPath.Name, platformMountRoot)
