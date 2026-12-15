@@ -58,6 +58,18 @@ files. Attempts may contain settings, exact world identities, and confirmation
 challenges; protect them even though they never contain bearer tokens. Context
 removal does not delete the credential file, CA file, or server-side resources.
 
+## Local server status with `arcadectl ui`
+
+Run `arcadectl ui` after login and open the printed URL on the same machine.
+The command verifies the selected context once at startup. Each page load
+reads the current server list from the API. Refresh to update the read-only
+view and press Ctrl+C in the terminal to stop serving it.
+
+The default `127.0.0.1:0` selects a free port. To choose a port, use
+`arcadectl ui --listen 127.0.0.1:8080`. Only numeric loopback addresses are
+accepted. Other users on the same machine can access the page while it runs,
+so use it on a trusted machine.
+
 ## Lifecycle and retained worlds
 
 Creation requires explicit game, immutable image selection, compute limits,
