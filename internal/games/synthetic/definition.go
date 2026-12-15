@@ -82,9 +82,8 @@ func Definition() game.Definition {
 		},
 		RuntimeIdentity: game.RuntimeIdentity{UserID: 65532, GroupID: 65532, FSGroup: 65532},
 		Capabilities: game.Capabilities{
-			ColdBackup:       true,
-			Restore:          true,
-			GracefulShutdown: false,
+			ColdBackup: true,
+			Restore:    true,
 		},
 	}
 }

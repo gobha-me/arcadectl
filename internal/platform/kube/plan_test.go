@@ -851,3 +851,47 @@ func TestDigitLeadingPlayerServiceName(t *testing.T) {
 		t.Fatalf("Service naming changed the workload or retained world identity: %+v", plan)
 	}
 }
+
+func TestFactorioShutdownGrace(t *testing.T) {
+	t.Parallel()
+	server := testServer("factory", "factorio", arcadev1alpha1.DesiredStateRunning)
+	plan, err := Build(server, factorio.Definition())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod := plan.Workload.Spec.Template.Spec
+	if pod.TerminationGracePeriodSeconds == nil {
+		t.Fatal("missing Factorio termination grace")
+	}
+	if got := *pod.TerminationGracePeriodSeconds; got != 120 {
+		t.Fatalf("expected 120 seconds for world save, got %d", got)
+	}
+	if pod.Containers[0].Lifecycle != nil {
+		t.Fatal("shutdown must use the image's normal stop signal")
+	}
+}
+
+func TestBuildShutdownGrace(t *testing.T) {
+	t.Parallel()
+	server := testServer("echo", "conformance-echo", arcadev1alpha1.DesiredStateRunning)
+	server.Spec.Settings = structJSON(`{}`)
+	for _, seconds := range []*int64{nil, new(int64(30)), new(int64(73)), new(int64(300))} {
+		d := synthetic.Definition()
+		d.ShutdownGraceSeconds = seconds
+		plan, err := Build(server, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := int64(30)
+		if seconds != nil {
+			want = *seconds
+		}
+		got := plan.Workload.Spec.Template.Spec.TerminationGracePeriodSeconds
+		if got == nil {
+			t.Fatalf("missing termination grace, want %d", want)
+		}
+		if *got != want {
+			t.Errorf("termination grace = %d, want %d", *got, want)
+		}
+	}
+}

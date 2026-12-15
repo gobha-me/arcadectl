@@ -67,6 +67,9 @@ func (d Definition) ValidateAndCompileSettings() (*jsonschema.Schema, error) {
 	if err := validateEndpoints(d.Endpoints, d.ReadinessEndpoint, d.ReadinessMode); err != nil {
 		return nil, err
 	}
+	if seconds := d.ShutdownGraceSeconds; seconds != nil && (*seconds < 30 || *seconds > 300) {
+		return nil, errors.New("shutdownGraceSeconds must be between 30 and 300")
+	}
 	recovery := d.Capabilities.ColdBackup || d.Capabilities.Restore
 	if err := validatePersistentPaths(d.PersistentPaths, recovery); err != nil {
 		return nil, err
