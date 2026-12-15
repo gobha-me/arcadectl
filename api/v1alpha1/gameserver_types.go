@@ -172,11 +172,9 @@ type GameServerStatus struct {
 	// immutable reattach request or the data created for this GameServer UID.
 	// +optional
 	ActiveData *RetainedDataReference `json:"activeData,omitempty"`
-	// ObservedData identifies the exact claims that reconciliation last
-	// confirmed. A stopped create can pin claims awaiting a first consumer.
-	// Check StorageReady for binding. Phase and ObservedGeneration alone
-	// cannot prove a status-only data switch, because it does not increment
-	// metadata.generation.
+	// ObservedData identifies the exact bound claims that reconciliation last
+	// confirmed. Phase and ObservedGeneration alone cannot prove a status-only
+	// data switch, because it does not increment metadata.generation.
 	// +optional
 	ObservedData *RetainedDataReference `json:"observedData,omitempty"`
 	// +optional

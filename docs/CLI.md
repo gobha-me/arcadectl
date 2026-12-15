@@ -81,6 +81,8 @@ For a new world, omit `--storage-class` to use the class assigned by
 Kubernetes or pass `--storage-class NAME`. With a dynamic
 `WaitForFirstConsumer` class, stopped creation succeeds once the controller
 has verified and pinned the exact pending claims. No game Pod runs yet.
+The GameServer's `status.observedData` records claim identities at this
+point. Check `StorageReady` to determine whether the claims are bound.
 `StorageReady=False` with `ClaimsProvisioning` is expected. Run
 `arcadectl server start factory` after create succeeds. The Deployment supplies
 the consumer, and start waits for binding and runtime readiness. Immediate
