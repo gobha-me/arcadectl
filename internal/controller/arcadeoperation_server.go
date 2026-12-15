@@ -425,7 +425,7 @@ func (r *ArcadeOperationReconciler) reconcileOperationCreate(ctx context.Context
 	if err := r.acquireOperationLease(ctx, o, server.Name, identity); err != nil {
 		return err
 	}
-	data, err := r.operationServerData(ctx, server, false)
+	data, err := r.operationServerData(ctx, server, o)
 	if err != nil {
 		var issue *operationIssue
 		if errors.As(err, &issue) && issue.code == "invalid_reference" {
@@ -631,7 +631,7 @@ func (r *GameServerReconciler) receiptRuntimeAllowed(ctx context.Context, o *arc
 			apply.DesiredState != intent.DesiredState || apply.SpecDigest != digest) {
 			return false
 		}
-		storage, failure := r.observeStorage(ctx, plan.DataClaims)
+		storage, failure := r.observeStorage(ctx, plan.DataClaims, false)
 		return failure == nil && storage.ready && sameDataSelection(storage.data, o.Status.Plan.Data)
 	}
 	step := server.Annotations[operationStepAnnotation]

@@ -21,6 +21,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -958,6 +959,8 @@ func (r *operationFailingReader) Get(ctx context.Context, key client.ObjectKey, 
 		kind = "backup"
 	case *arcade.GameDestroy:
 		kind = "destroy"
+	case *storagev1.StorageClass:
+		kind = "class"
 	case *corev1.PersistentVolumeClaim:
 		kind = "pvc"
 	case *metav1.PartialObjectMetadata:
@@ -1047,6 +1050,178 @@ func TestArcadeOperationTransientReadsNeverFailReceiptOrStartEffects(t *testing.
 			original := operationTestGetServer(t, r, server)
 			if original.Generation != server.Generation || original.Spec.DesiredState != server.Spec.DesiredState {
 				t.Fatal("read failure mutated source")
+			}
+		})
+	}
+}
+
+func TestStoppedCreateFirstConsumer(t *testing.T) {
+	for _, variant := range []string{"named", "default", "immediate", "no-class", "foreign", "static"} {
+		t.Run(variant, func(t *testing.T) {
+			ctx := context.Background()
+			name := "dynamic"
+			if variant == "no-class" {
+				name = ""
+			}
+			r, o, baseline := newOperationTest(t, arcade.OperationServerCreate)
+			if err := storagev1.AddToScheme(r.Scheme); err != nil {
+				t.Fatal(err)
+			}
+			if variant != "default" {
+				baseline.Spec.Storage.StorageClassName = &name
+			}
+			o.Spec.Request = arcade.OperationRequest{Precondition: "absent", ServerName: "newfactory", Create: &arcade.OperationCreateInput{Game: baseline.Spec.Game, DesiredState: arcade.DesiredStateStopped, Compute: baseline.Spec.Compute, Storage: baseline.Spec.Storage, SettingsJSON: string(baseline.Spec.Settings.Raw)},
+				Image: &arcade.OperationImageInput{Digest: baseline.Spec.ImageDigest, Resolution: arcade.OperationImageResolution{Repository: "ghcr.io/gobha-me/arcadectl-factorio", Digest: baseline.Spec.ImageDigest, ResolvedAt: r.now(), ResolverVersion: "digest-v1"}}}
+			if err := r.Update(context.Background(), o); err != nil {
+				t.Fatal(err)
+			}
+			o = operationTestPlanned(t, r, o)
+			o = operationTestStep(t, r, o)
+			o = operationTestStep(t, r, o)
+			server := &arcade.GameServer{}
+			if err := r.Get(context.Background(), types.NamespacedName{Namespace: o.Namespace, Name: o.Status.Child.Name}, server); err != nil {
+				t.Fatal(err)
+			}
+
+			mode := storagev1.VolumeBindingWaitForFirstConsumer
+			if variant == "immediate" {
+				mode = storagev1.VolumeBindingImmediate
+			}
+			class := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: name}, Provisioner: "example.test/csi", VolumeBindingMode: &mode}
+			if variant == "static" {
+				class.Provisioner = "kubernetes.io/no-provisioner"
+			}
+			if name != "" {
+				if err := r.Create(ctx, class); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pvc := plannedBoundClaim(t, server, "pending-uid")
+			pvc.Spec.StorageClassName = &name // includes admission defaulting on the live PVC
+			pvc.Spec.VolumeName = ""
+			pvc.Status = corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending}
+			if variant == "foreign" {
+				pvc.Labels[platformkube.LabelDataIdentity] = "foreign"
+			}
+			if err := r.Create(ctx, pvc); err != nil {
+				t.Fatal(err)
+			}
+			if variant == "named" {
+				// Recover an existing receipt that has already issued retry guidance.
+				old := metav1.NewTime(r.now().Time.Add(-16 * time.Minute))
+				o.Status.StartedAt = &old
+				if err := r.Status().Update(ctx, o); err != nil {
+					t.Fatal(err)
+				}
+				o = operationTestStep(t, r, o)
+				if o.Status.Failure == nil || !o.Status.Failure.Retryable {
+					t.Fatal("expected active create with retry guidance")
+				}
+			}
+			native := &GameServerReconciler{Client: r.Client, APIReader: r.APIReader, Scheme: r.Scheme, Catalog: r.Catalog}
+			key := client.ObjectKeyFromObject(server)
+			reconcile := func() {
+				t.Helper()
+				if _, err := native.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil && variant != "foreign" {
+					t.Fatal(err)
+				}
+				server = operationTestGetServer(t, r, server)
+			}
+			reconcile()
+			if variant == "default" {
+				reader := r.APIReader
+				r.APIReader = &operationFailingReader{Reader: reader, kind: "class"}
+				if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(o)}); err == nil || strings.Contains(err.Error(), "canary") {
+					t.Fatal("expected sanitized retry on transient class read")
+				}
+				r.APIReader = reader
+			}
+			o = operationTestStep(t, r, o)
+			if variant != "named" && variant != "default" {
+				if operationTerminal(o.Status.Phase) || server.Status.ObservedData != nil {
+					t.Fatal("ineligible pending PVC accepted")
+				}
+				return
+			}
+			if o.Status.Phase != arcade.OperationPhaseSucceeded || server.Status.ObservedData == nil || server.Status.ObservedData.Claims[0].ClaimRef.UID != string(pvc.UID) {
+				t.Fatalf("pending create did not settle with exact data: %s %#v", o.Status.Phase, server.Status)
+			}
+			assertCondition(t, r.Client, key, arcade.ConditionStorageReady, metav1.ConditionFalse, arcade.ReasonClaimsProvisioning)
+			if err := r.Get(ctx, key, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+				t.Fatal("unexpected stopped workload", err)
+			}
+			operationTestStep(t, r, o)
+			start := &arcade.ArcadeOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "start", Namespace: o.Namespace},
+				Spec: arcade.ArcadeOperationSpec{
+					Version: "v1", Action: arcade.OperationServerStart,
+					Request: arcade.OperationRequest{
+						ServerName: server.Name, Precondition: fmt.Sprintf(`"server:%s:1"`, server.UID),
+						Target: &arcade.ExactGameServerReference{
+							ExactLocalReference: arcade.ExactLocalReference{Name: server.Name, UID: string(server.UID)},
+							Generation:          1, DesiredState: arcade.DesiredStateStopped,
+						},
+					},
+				},
+			}
+			if err := r.Create(ctx, start); err != nil {
+				t.Fatal(err)
+			}
+			reattached := server.DeepCopy()
+			reattached.Spec.Storage.Reattach = server.Status.ObservedData.DeepCopy()
+			if _, err := r.operationTargetData(ctx, start, reattached); err == nil {
+				t.Fatal("accepted pending reattachment")
+			}
+			replaced := server.DeepCopy()
+			replaced.Status.ObservedData.Claims[0].ClaimRef.UID = "previous-uid"
+			if _, err := r.operationTargetData(ctx, start, replaced); err == nil {
+				t.Fatal("accepted replacement PVC")
+			}
+			start = operationTestPlanned(t, r, start)
+			if !sameDataSelection(start.Status.Plan.Data, server.Status.ObservedData) {
+				t.Fatal("start did not fence exact PVC")
+			}
+			for range 3 {
+				start = operationTestStep(t, r, start)
+			}
+			if start.Status.Phase != arcade.OperationPhaseRunning {
+				t.Fatalf("start should wait for binding: %#v", start.Status)
+			}
+			reconcile()
+			deployment := &appsv1.Deployment{}
+			if err := r.Get(ctx, key, deployment); err != nil {
+				t.Fatal(err)
+			}
+			consumesWorld := false
+			for _, volume := range deployment.Spec.Template.Spec.Volumes {
+				if ref := volume.PersistentVolumeClaim; ref != nil && ref.ClaimName == pvc.Name {
+					consumesWorld = true
+				}
+			}
+			if !consumesWorld {
+				t.Fatal("deployment does not consume the pinned world")
+			}
+			if server.Spec.DesiredState != arcade.DesiredStateRunning || server.Status.Phase == arcade.PhaseReady {
+				t.Fatal("expected pending running server")
+			}
+			if err := r.Get(ctx, client.ObjectKeyFromObject(pvc), pvc); err != nil {
+				t.Fatal(err)
+			}
+			pvc.Spec.VolumeName = "pv-world"
+			if err := r.Update(ctx, pvc); err != nil {
+				t.Fatal(err)
+			}
+			start = operationTestStep(t, r, start)
+			if start.Status.Phase != arcade.OperationPhaseRunning {
+				t.Fatal("start lost its fence during binding")
+			}
+			markClaimBound(t, r.Client, client.ObjectKeyFromObject(pvc), server.Spec.Storage.Size)
+			reconcile()
+			assertCondition(t, r.Client, key, arcade.ConditionStorageReady, metav1.ConditionTrue, arcade.ReasonClaimsReady)
+			operationTestObserve(t, r, server)
+			start = operationTestStep(t, r, start)
+			if start.Status.Phase != arcade.OperationPhaseSucceeded {
+				t.Fatalf("start failed after binding: %#v", start.Status)
 			}
 		})
 	}

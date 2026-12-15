@@ -9,7 +9,10 @@ This installation is for an isolated cluster evaluation. It installs separate
 ordinary and destroy controllers that watch only `arcadectl-system`. Creating the namespace and the
 cluster-scoped Arcadectl CRDs and admission policies require
 cluster-administrator authority. The running controller receives a namespaced
-Role and a read-only cluster Role for VolumeAttachment detachment checks.
+Role and a read-only ClusterRole for volume checks. The ordinary controller
+also needs `get` on StorageClasses to check the binding mode of a pending
+claim by name. Apply the updated controller manifest, including this rule,
+when upgrading an installation with stalled stopped creates.
 
 ## Build and identify the candidate image
 

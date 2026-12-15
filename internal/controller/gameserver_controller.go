@@ -23,6 +23,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -240,7 +241,7 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 			return ctrl.Result{}, r.reportFailure(ctx, server, progress, failure)
 		}
 	}
-	storage, failure := r.observeStorage(ctx, plan.DataClaims)
+	storage, failure := r.observeStorage(ctx, plan.DataClaims, initialStoppedCreate(server))
 	if failure != nil {
 		return ctrl.Result{}, r.reportFailure(ctx, server, progress, failure)
 	}
@@ -733,12 +734,33 @@ type storageObservation struct {
 	data    *arcadev1alpha1.RetainedDataReference
 }
 
-func (r *GameServerReconciler) observeStorage(ctx context.Context, desiredClaims []platformkube.DataClaimPlan) (storageObservation, *reconcileFailure) {
+func initialStoppedCreate(server *arcadev1alpha1.GameServer) bool {
+	return server.Generation == 1 && server.Spec.DesiredState == arcadev1alpha1.DesiredStateStopped &&
+		server.Annotations[operationStepAnnotation] == "Create" && server.Spec.Storage.Reattach == nil && server.Status.ActiveData == nil
+}
+
+// Read the effective class from the PVC after admission defaulting. Neither
+// Pending alone nor an omitted class proves that a consumer is required.
+func waitsForConsumer(ctx context.Context, reader client.Reader, pvc *corev1.PersistentVolumeClaim) (bool, error) {
+	name := pvc.Spec.StorageClassName
+	if name == nil || *name == "" || pvc.UID == "" || pvc.Status.Phase != corev1.ClaimPending || pvc.Spec.VolumeName != "" {
+		return false, nil
+	}
+	class := &storagev1.StorageClass{}
+	if err := reader.Get(ctx, client.ObjectKey{Name: *name}, class); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	return class.DeletionTimestamp.IsZero() && class.Provisioner != "" && class.Provisioner != "kubernetes.io/no-provisioner" &&
+		class.VolumeBindingMode != nil && *class.VolumeBindingMode == storagev1.VolumeBindingWaitForFirstConsumer, nil
+}
+
+func (r *GameServerReconciler) observeStorage(ctx context.Context, desiredClaims []platformkube.DataClaimPlan, firstCreate bool) (storageObservation, *reconcileFailure) {
 	reader := r.APIReader
 	if reader == nil {
 		reader = r.Client
 	}
 	dataSelection := &arcadev1alpha1.RetainedDataReference{Claims: make([]arcadev1alpha1.RetainedDataClaimReference, 0, len(desiredClaims))}
+	var delayed bool
 	for _, claim := range desiredClaims {
 		desired := claim.Desired
 		actual := &corev1.PersistentVolumeClaim{}
@@ -758,6 +780,24 @@ func (r *GameServerReconciler) observeStorage(ctx context.Context, desiredClaims
 				"retained data changed after preflight; no workload will mount it until its exact identity is restored",
 				fmt.Errorf("observe retained data claim %s: %w", key, err),
 			)
+		}
+		if dataSelection.Identity == "" {
+			dataSelection.Identity = desired.Labels[platformkube.LabelDataIdentity]
+		}
+		dataSelection.Claims = append(dataSelection.Claims, arcadev1alpha1.RetainedDataClaimReference{
+			Path:     desired.Labels[platformkube.LabelDataPath],
+			ClaimRef: arcadev1alpha1.ExactLocalReference{Name: actual.Name, UID: string(actual.UID)},
+		})
+		if firstCreate {
+			waiting, err := waitsForConsumer(ctx, reader, actual)
+			if err != nil {
+				return storageObservation{}, newReconcileFailure(arcadev1alpha1.ConditionStorageReady, arcadev1alpha1.ReasonStorageOperationFailed,
+					"the claim storage class could not be observed; inspect API availability and controller permissions", err, true)
+			}
+			if waiting {
+				delayed = true
+				continue
+			}
 		}
 		if actual.Status.Phase != corev1.ClaimBound {
 			if actual.Status.Phase == corev1.ClaimLost {
@@ -798,13 +838,11 @@ func (r *GameServerReconciler) observeStorage(ctx context.Context, desiredClaims
 				message: fmt.Sprintf("PersistentVolumeClaim %s is waiting for requested capacity; inspect storage expansion events", key),
 			}, nil
 		}
-		if dataSelection.Identity == "" {
-			dataSelection.Identity = desired.Labels[platformkube.LabelDataIdentity]
-		}
-		dataSelection.Claims = append(dataSelection.Claims, arcadev1alpha1.RetainedDataClaimReference{
-			Path:     desired.Labels[platformkube.LabelDataPath],
-			ClaimRef: arcadev1alpha1.ExactLocalReference{Name: actual.Name, UID: string(actual.UID)},
-		})
+	}
+	if delayed {
+		// Pin every UID before start, without claiming that storage is ready.
+		return storageObservation{status: metav1.ConditionFalse, reason: arcadev1alpha1.ReasonClaimsProvisioning,
+			message: "storage is waiting for a first consumer; start the server to allow binding", data: dataSelection}, nil
 	}
 	return storageObservation{
 		ready:   true,

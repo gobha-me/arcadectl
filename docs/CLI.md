@@ -77,6 +77,26 @@ arcadectl server update factory --image-version 2.0.76
 arcadectl server backup factory --repository-secret world-backups
 ```
 
+For a new world, omit `--storage-class` to use the class assigned by
+Kubernetes or pass `--storage-class NAME`. With a dynamic
+`WaitForFirstConsumer` class, stopped creation succeeds once the controller
+has verified and pinned the exact pending claims. No game Pod runs yet.
+`StorageReady=False` with `ClaimsProvisioning` is expected. Run
+`arcadectl server start factory` after create succeeds. The Deployment supplies
+the consumer, and start waits for binding and runtime readiness. Immediate
+classes, explicit no-class (`--storage-class=""`), and reattached claims
+still require binding before stopped creation succeeds.
+
+If an older create is still running, keep its operation ID, GameServer, PVC
+and lease intact. Have the cluster administrator upgrade the ordinary controller
+and its [read permissions](INSTALL.md), then use
+`arcadectl operation wait OPERATION_ID` on the original receipt. This also
+applies after a timeout or retryable `api_unavailable` guidance. Once it
+succeeds, start the server normally. If it remains pending, inspect the
+GameServer conditions, PVC UID, class and provisioner events. Stop on any
+identity mismatch and preserve the retained claim for investigation.
+Do not delete or relabel the PVC, clear the fence or submit another create.
+
 Use only versions admitted by the installed adapter; the example is not a
 promise of an available release. Backup and restore leave the world stopped
 unless resumption is explicitly requested. Secret names are references, never

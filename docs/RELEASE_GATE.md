@@ -97,3 +97,20 @@ The release maintainer records a go/no-go decision with those artifacts and
 review approvals. Missing or red evidence means no release. Future adapters,
 hosted accounts, UI, billing and tenant-isolation claims are outside this first
 Factorio release decision.
+
+## Delayed binding evidence
+
+For the #29 operator journey, run the [authenticated CLI sequence](CLI.md#lifecycle-and-retained-worlds)
+in a disposable cluster with a dynamic `WaitForFirstConsumer` class. Run once
+with the class named and once with it as the default and the flag omitted.
+Record the effective class, receipt outcomes and PVC UID at stopped creation,
+after start and after stop. Verify no Deployment before start, one consumer
+during start, binding before Ready, and the same retained UID throughout.
+
+For #36, repeat with a controller restart while the create receipt holds its
+lease and a transient class read failure. Record retry and convergence times,
+lease cleanup, and the number of consumers. Require recovery of the original
+receipt without a second world or duplicate runtime. Include Immediate and
+explicit no-class controls. The local `TestStoppedCreateFirstConsumer` test
+covers simulated reconciliation. Cluster evidence still requires a real
+scheduler and provisioner.

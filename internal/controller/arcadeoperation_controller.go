@@ -457,10 +457,11 @@ func (r *ArcadeOperationReconciler) operationTargetData(ctx context.Context, o *
 		server = server.DeepCopy()
 		server.Spec.Settings = runtime.RawExtension{Raw: []byte(*input.SettingsJSON)}
 	}
-	return r.operationServerData(ctx, server, o.Spec.Action == arcade.OperationServerStop)
+	return r.operationServerData(ctx, server, o)
 }
 
-func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, server *arcade.GameServer, stop bool) (*arcade.RetainedDataReference, error) {
+func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, server *arcade.GameServer, o *arcade.ArcadeOperation) (*arcade.RetainedDataReference, error) {
+	stop := o.Spec.Action == arcade.OperationServerStop
 	if r.Catalog == nil {
 		return nil, operationError("unsupported")
 	}
@@ -484,8 +485,20 @@ func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, ser
 			return nil, err
 		}
 		terminating = terminating || !pvc.DeletionTimestamp.IsZero()
-		if pvc.UID == "" || validateDataClaim(pvc, claim, stop) != nil || pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
+		if pvc.UID == "" || validateDataClaim(pvc, claim, stop) != nil {
 			return nil, operationError("invalid_reference")
+		}
+		if pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
+			if claim.RequiredUID == "" || pvc.Status.Phase != corev1.ClaimPending {
+				return nil, operationError("invalid_reference")
+			}
+			allowed, err := r.pendingConsumerAllowed(ctx, o, server, pvc)
+			if err != nil {
+				return nil, err
+			}
+			if !allowed {
+				return nil, operationError("invalid_reference")
+			}
 		}
 		data.Claims = append(data.Claims, arcade.RetainedDataClaimReference{Path: claim.Desired.Labels[platformkube.LabelDataPath], ClaimRef: arcade.ExactLocalReference{Name: pvc.Name, UID: string(pvc.UID)}})
 	}
@@ -498,6 +511,22 @@ func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, ser
 	}
 	return data, nil
 }
+
+// Build and validateDataClaim have already matched the UID pinned in ObservedData.
+func (r *ArcadeOperationReconciler) pendingConsumerAllowed(ctx context.Context, o *arcade.ArcadeOperation, server *arcade.GameServer, pvc *corev1.PersistentVolumeClaim) (bool, error) {
+	if initialStoppedCreate(server) && (o.Spec.Action == arcade.OperationServerCreate || o.Spec.Action == arcade.OperationServerStart) {
+		return waitsForConsumer(ctx, r.reader(), pvc)
+	}
+	// Binding writes volumeName before the status update. Keep observing the
+	// exact applied first start through that interval without losing its fence.
+	if o.Spec.Action != arcade.OperationServerStart || server.Status.ActiveData != nil || server.Spec.Storage.Reattach != nil || server.Status.Phase == arcade.PhaseReady {
+		return false, nil
+	}
+	transition := operationTransition(o, "Apply")
+	return transition != nil && transition.FromGeneration == 1 && transition.ToGeneration == 2 &&
+		operationTransitionApplied(o, server, transition, server.Spec), nil
+}
+
 func operationRuntimeObserved(server *arcade.GameServer, desired arcade.DesiredState, data *arcade.RetainedDataReference) bool {
 	if server.Status.ObservedGeneration != server.Generation || server.Spec.DesiredState != desired || !sameDataSelection(data, server.Status.ObservedData) {
 		return false
