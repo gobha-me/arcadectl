@@ -34,9 +34,8 @@ func validDefinition() Definition {
 		},
 		RuntimeIdentity: RuntimeIdentity{UserID: 1000, GroupID: 1000, FSGroup: 1000},
 		Capabilities: Capabilities{
-			ColdBackup:       true,
-			Restore:          true,
-			GracefulShutdown: true,
+			ColdBackup: true,
+			Restore:    true,
 		},
 	}
 }
@@ -233,7 +232,12 @@ func TestCloneDoesNotAlias(t *testing.T) {
 	t.Parallel()
 
 	original := validDefinition()
+	original.ShutdownGraceSeconds = new(int64(120))
 	clone := original.Clone()
+	*clone.ShutdownGraceSeconds = 60
+	if *original.ShutdownGraceSeconds != 120 {
+		t.Fatal("Clone() aliased shutdown grace")
+	}
 	clone.Endpoints[0].Name = "changed"
 	clone.PersistentPaths[0].MountPath = "/changed"
 	clone.ConfigurationTargets[0].MountPath = "/changed/config"
@@ -321,6 +325,18 @@ func TestConfigurationDestinationComponentBytes(t *testing.T) {
 					t.Fatalf("expected bounded target and component limit diagnostic, got %v", err)
 				}
 			})
+		}
+	}
+}
+
+func TestShutdownGraceSeconds(t *testing.T) {
+	t.Parallel()
+	for _, seconds := range []int64{-1, 0, 29, 30, 120, 300, 301} {
+		d := validDefinition()
+		d.ShutdownGraceSeconds = &seconds
+		wantError := seconds < 30 || seconds > 300
+		if err := d.Validate(); (err != nil) != wantError {
+			t.Errorf("shutdown grace %d: Validate() = %v, want error %t", seconds, err, wantError)
 		}
 	}
 }

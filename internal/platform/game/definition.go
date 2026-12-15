@@ -82,9 +82,8 @@ type RuntimeIdentity struct {
 
 // Capabilities declare optional behavior supported by an adapter.
 type Capabilities struct {
-	ColdBackup       bool
-	Restore          bool
-	GracefulShutdown bool
+	ColdBackup bool
+	Restore    bool
 }
 
 // VersionPolicy is a curated adapter-owned mapping from a human-facing game
@@ -111,12 +110,18 @@ type Definition struct {
 	RenderSettings       SettingsRenderer
 	RuntimeIdentity      RuntimeIdentity
 	Capabilities         Capabilities
+	// ShutdownGraceSeconds allows 30–300 seconds for the image to stop.
+	// Nil uses the Kubernetes default of 30 seconds.
+	ShutdownGraceSeconds *int64
 }
 
-// Clone returns a definition whose slices and byte buffers do not alias the
+// Clone returns a definition whose mutable fields do not alias the
 // original. Catalog callers may safely inspect or modify the returned value.
 func (d Definition) Clone() Definition {
 	clone := d
+	if d.ShutdownGraceSeconds != nil {
+		clone.ShutdownGraceSeconds = new(*d.ShutdownGraceSeconds)
+	}
 	if d.VersionPolicy != nil {
 		policy := *d.VersionPolicy
 		clone.VersionPolicy = &policy
