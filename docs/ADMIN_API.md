@@ -135,6 +135,11 @@ is one replica with `Recreate`; multiple or changing serving identities cannot
 produce a successful rotation proof. An expired old credential can be rotated
 by the trusted Kubernetes administrator even while the API is unready.
 
+After a completed signed retaining uninstall the Deployment and endpoint
+are absent. If the retained administrator has expired, follow the
+[offline recovery and same-package reinstall procedure](INSTALLATION_PACKAGE.md#recover-an-expired-administrator-after-retaining-uninstall).
+Online rotation still requires its original serving topology.
+
 Invalid/missing verifier content or a serial rollback makes protected requests
 503 and readiness false, without a last-good verifier fallback. Expiry makes
 readiness false but requests with expired credentials remain 401. Liveness

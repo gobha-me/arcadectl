@@ -24,7 +24,7 @@ func validMutationOptions(o options) bool {
 	if !absolutePath(o.securityBaseline) || !absolutePath(o.apiCA) || o.clientCredential != "" && !absolutePath(o.clientCredential) {
 		return false
 	}
-	if o.command == "enroll-baseline" {
+	if o.command == "enroll-baseline" || o.command == "recover-admin" {
 		return o.targetPackage == "" && o.apiCertificate == "" && o.apiKey == "" && o.clientCredential == ""
 	}
 	if o.command == "install" {
@@ -222,6 +222,9 @@ func (x *mutationInstallation) start(ctx context.Context, o options) (*installst
 	if d.Stage != installstate.Complete {
 		return nil, installengine.ErrInvalid // never retarget an interrupted run
 	}
+	if o.command == "recover-admin" {
+		return s, nil
+	}
 	mode := installstate.Uninstall
 	target := d.TargetPackage
 	if o.command != "uninstall" {
@@ -261,6 +264,17 @@ func runMutation(ctx context.Context, o options, stdout, stderr io.Writer) (code
 	if err != nil {
 		_, _ = io.WriteString(stderr, "installation start refused; inspect protected original evidence before resume\n")
 		return 4
+	}
+	if o.command == "recover-admin" {
+		name, err := x.lifecycle.RecoverRetainedAdmin(ctx, s, mutationLifecycleOptions(o, s))
+		if err != nil {
+			_, _ = io.WriteString(stderr, "administrator recovery unproved. Preserve the original state directory and investigate before reinstall.\n")
+			return 4
+		}
+		if _, err := fmt.Fprintf(stdout, "Administrator credential renewed. Use --client-credential with %s in the protected state directory for reinstall.\n", name); err != nil {
+			return 1
+		}
+		return 0
 	}
 	if o.command == "enroll-baseline" {
 		return x.runBaselineEnrollment(ctx, o, s, stdout, stderr, costs)

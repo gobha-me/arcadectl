@@ -400,7 +400,7 @@ in-cluster credentials, system/default CA selection, environment kubeconfig
 merges/proxy routing, credential refresh or persistence. A stdout failure is an
 error and never leads to a mutation or retry. This command is not an API-client
 fallback; the ordinary CLI remains API-only and the package command offline.
-The development binary also exposes `install`, `upgrade`, `rollback`, retaining
+The development binary also exposes `install`, `upgrade`, `rollback`, `recover-admin`, retaining
 `uninstall`, and explicit `resume`. These are **not production certified**;
 the complete signed-binary lifecycle acceptance evidence remains pending even
 though an earlier candidate passed both fresh-install cases. Use only
@@ -512,6 +512,66 @@ caller-selected client credential. The existing state directory must be safe
 mode 0700 with non-writable ancestors. The operation timeout defaults to two
 hours and is explicitly bounded to at most 24 hours. Failed effects are not
 automatically retried; read-only `inspect` precedes an explicit `resume`.
+
+### Recover an expired administrator after retaining uninstall
+
+Ordinary reinstall refuses an expired verifier before changing the journal.
+Use `recover-admin` only as the trusted Kubernetes administrator after a
+completed, baseline-protected retaining uninstall with no API runtime.
+Keep other administrators and lifecycle operations stopped throughout.
+The original TLS certificate, CA, signed packages, baseline, bootstrap and
+retirement receipts must still be valid. In addition to the retirement
+read permissions, this command needs `update` on the single original
+`arcadectl-admin-credential` Secret. Do not delete or initialize either Secret.
+
+Use the original absolute paths and context. Set the positional arguments
+in a dedicated shell so both invocations use identical trust inputs.
+
+```sh
+set -- --namespace "$INSTALL_NAMESPACE" --profile "$INSTALL_PROFILE" \
+  --bootstrap-package "$ORIGINAL_BOOTSTRAP_PACKAGE_PATH" \
+  --package "$CURRENT_PACKAGE_PATH" --trust-key "$INSTALL_TRUST_KEY_PATH" \
+  --state-dir "$EXISTING_PRIVATE_STATE_PATH" --bootstrap-receipt bootstrap.json \
+  --kubeconfig "$EXPLICIT_PRIVATE_KUBECONFIG_PATH" --context "$EXPLICIT_CONTEXT" \
+  --security-baseline "$SECURITY_BASELINE_PATH" --api-ca "$API_CA_PATH"
+./arcadectl-installer recover-admin "$@"
+```
+
+Only after success, set `RECOVERED_CLIENT_NAME` to the filename reported by
+the command. Reinstall the same package within the new 24-hour lifetime.
+
+```sh
+./arcadectl-installer install "$@" --target-package "$CURRENT_PACKAGE_PATH" \
+  --api-certificate "$API_CERTIFICATE_PATH" --api-key "$API_KEY_PATH" \
+  --client-credential "$EXISTING_PRIVATE_STATE_PATH/$RECOVERED_CLIENT_NAME"
+```
+
+Recovery checks the retired policies, absent workloads, original inventory,
+cold world and TLS material before and after the update. It dry-runs the
+change, saves a fresh private client exclusively for this installation and
+journal revision, then replaces only the token and verifier using the original
+UID and resource version. The serial advances by one. Recovery leaves the
+Namespace journal unchanged. The API is still absent until reinstall, which
+performs the usual authenticated activation. Keep selecting that client for
+resume and subsequent operations until the next rotation.
+
+On interruption, conflict or uncertain response, preserve the candidate and
+all original evidence. Stop for administrator investigation. A file alone
+does not prove a committed update. Never remove it to force a retry or
+replace the Secret. Recovery will refuse a second candidate for that revision.
+
+For the #27 install and #29 operator journeys, record the Namespace, Secret,
+GameServer, PVC and PV UIDs and world contents before uninstall. Exercise
+ordinary expiry refusal, then the two commands above. Require a completed
+same-package journal, unchanged retained identities and world contents, a
+new serving Pod, and authenticated `/v1/auth/self` with only the new client
+(the old token must return 401). Keep tokens out of the evidence.
+`TestRetainedAdminRecoveryHTTPS` covers the controlled-clock recovery,
+retained volume, signed Begin and API handler with a synthetic baseline.
+`TestRecoveredAdminReinstallThroughActivation` follows the acknowledged
+Secret through the coordinator's remaining reinstall effects with fixture
+Kubernetes checks. The disposable-cluster journey still needs independent
+kubelet and world content verification.
 
 The closed production provider waits up to five minutes for CRD establishment,
 healthy original admission-policy status, controller readiness and API/runtime shutdown using only the existing strict

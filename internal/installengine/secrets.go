@@ -250,6 +250,11 @@ func (w *SecretWorkflow) retained(ctx context.Context, s *installstate.Snapshot,
 // its own opening/closing journal and admission obligations; this helper is
 // not authentication material authority, a mutation gate or an API endpoint.
 func (w *SecretWorkflow) readRetainedObjects(ctx context.Context, fresh *installstate.Snapshot, caFile string, now time.Time) (map[string]*corev1.Secret, privatefs.FileIdentity, error) {
+	return w.readRetainedPair(ctx, fresh, caFile, now, false)
+}
+
+// Recovery requires expiry. Every ordinary reader requires a live verifier.
+func (w *SecretWorkflow) readRetainedPair(ctx context.Context, fresh *installstate.Snapshot, caFile string, now time.Time, requireExpired bool) (map[string]*corev1.Secret, privatefs.FileIdentity, error) {
 	var caID privatefs.FileIdentity
 	if w == nil || w.engine == nil || w.access == nil || ctx == nil || ctx.Err() != nil || fresh == nil {
 		return nil, caID, ErrInvalid
@@ -275,7 +280,7 @@ func (w *SecretWorkflow) readRetainedObjects(ctx context.Context, fresh *install
 				return nil, caID, ErrCredentials
 			}
 			bundle, err := adminauth.ParseVerifierBundle(live.Data[adminauth.VerifierSecretKey])
-			if err != nil || !bundle.ExpiresAt.After(now) || !adminauth.TokenMatchesBundle(string(live.Data[adminauth.TokenSecretKey]), bundle) {
+			if err != nil || bundle.ExpiresAt.After(now) == requireExpired || !adminauth.TokenMatchesBundle(string(live.Data[adminauth.TokenSecretKey]), bundle) {
 				return nil, caID, ErrCredentials
 			}
 		} else if live.Type != corev1.SecretTypeTLS || len(live.Labels) != 0 || len(live.Data) != 2 || validateTLS(live.Data[corev1.TLSCertKey], live.Data[corev1.TLSPrivateKeyKey], ca, d.Namespace, now) != nil {

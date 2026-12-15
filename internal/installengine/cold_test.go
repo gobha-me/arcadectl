@@ -145,25 +145,7 @@ func TestColdBoundProviderBracketsWorldPolicyAndJournalIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := arcade.GameServer{TypeMeta: metav1.TypeMeta{APIVersion: arcade.GroupVersion.String(), Kind: "GameServer"}, ObjectMeta: metav1.ObjectMeta{Name: "factory", Namespace: ns.Name, UID: "original-server", ResourceVersion: "1", Generation: 1}, Spec: arcade.GameServerSpec{
-		Game: "factorio", ImageDigest: "sha256:" + strings.Repeat("a", 64), DesiredState: arcade.DesiredStateStopped,
-		Compute: arcade.ComputeSpec{CPURequest: resource.MustParse("500m"), CPULimit: resource.MustParse("2"), MemoryRequest: resource.MustParse("1Gi"), MemoryLimit: resource.MustParse("2Gi")}, Storage: arcade.StorageSpec{Size: resource.MustParse("10Gi")}, Settings: runtime.RawExtension{Raw: []byte(`{"name":"test","maxPlayers":16,"visibility":"private"}`)},
-	}, Status: arcade.GameServerStatus{ObservedGeneration: 1, Phase: arcade.PhaseStopped}}
-	games, _ := catalog.Builtins()
-	definition, _ := games.Get("factorio")
-	desired, err := platformkube.Build(&server, definition)
-	if err != nil {
-		t.Fatal(err)
-	}
-	claim := desired.DataClaims[0].Desired.DeepCopy()
-	claim.APIVersion, claim.Kind = "v1", "PersistentVolumeClaim"
-	claim.UID, claim.ResourceVersion = "original-claim", "1"
-	claim.Spec.VolumeName = "world-pv"
-	claim.Status.Phase = corev1.ClaimBound
-	claim.Status.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}
-	server.Status.ObservedData = &arcade.RetainedDataReference{Identity: desired.DataIdentity, Claims: []arcade.RetainedDataClaimReference{{Path: claim.Labels[platformkube.LabelDataPath], ClaimRef: arcade.ExactLocalReference{Name: claim.Name, UID: string(claim.UID)}}}}
-	pv := coldPVFixture()
-	pv.Spec.ClaimRef = &corev1.ObjectReference{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID}
+	server, claim, pv := coldWorldFixture(t, ns.Name)
 	for _, scenario := range []string{"healthy", "claim-rv", "pv-rv", "pv-uid", "status-switch", "policy-rv", "namespace-rv", "namespace-uid", "journal-rv", "mount-second", "attachment-second", "missing-global-list", "leader-renewal", "unrelated-attachment-renewal", "phase-healthy", "phase-delayed-policy", "phase-worker-second", "phase-domain-second", "phase-data-lease-second", "phase-unrelated-row-second"} {
 		t.Run(scenario, func(t *testing.T) {
 			observations, pvReads := 0, 0
@@ -511,3 +493,27 @@ func TestColdBoundProviderBracketsWorldPolicyAndJournalIdentity(t *testing.T) {
 }
 
 var storageVolumeAttachmentListForCold = storagev1.VolumeAttachmentList{Items: []storagev1.VolumeAttachment{{Spec: storagev1.VolumeAttachmentSpec{Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: ptr.To("foreign-pv")}}}, {Spec: storagev1.VolumeAttachmentSpec{Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: ptr.To("world-pv")}}}}}
+
+func coldWorldFixture(t *testing.T, namespace string) (arcade.GameServer, *corev1.PersistentVolumeClaim, *corev1.PersistentVolume) {
+	t.Helper()
+	server := arcade.GameServer{TypeMeta: metav1.TypeMeta{APIVersion: arcade.GroupVersion.String(), Kind: "GameServer"}, ObjectMeta: metav1.ObjectMeta{Name: "factory", Namespace: namespace, UID: "original-server", ResourceVersion: "1", Generation: 1}, Spec: arcade.GameServerSpec{
+		Game: "factorio", ImageDigest: "sha256:" + strings.Repeat("a", 64), DesiredState: arcade.DesiredStateStopped,
+		Compute: arcade.ComputeSpec{CPURequest: resource.MustParse("500m"), CPULimit: resource.MustParse("2"), MemoryRequest: resource.MustParse("1Gi"), MemoryLimit: resource.MustParse("2Gi")}, Storage: arcade.StorageSpec{Size: resource.MustParse("10Gi")}, Settings: runtime.RawExtension{Raw: []byte(`{"name":"test","maxPlayers":16,"visibility":"private"}`)},
+	}, Status: arcade.GameServerStatus{ObservedGeneration: 1, Phase: arcade.PhaseStopped}}
+	games, _ := catalog.Builtins()
+	definition, _ := games.Get("factorio")
+	desired, err := platformkube.Build(&server, definition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := desired.DataClaims[0].Desired.DeepCopy()
+	claim.APIVersion, claim.Kind = "v1", "PersistentVolumeClaim"
+	claim.UID, claim.ResourceVersion = "original-claim", "1"
+	claim.Spec.VolumeName = "world-pv"
+	claim.Status.Phase = corev1.ClaimBound
+	claim.Status.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}
+	server.Status.ObservedData = &arcade.RetainedDataReference{Identity: desired.DataIdentity, Claims: []arcade.RetainedDataClaimReference{{Path: claim.Labels[platformkube.LabelDataPath], ClaimRef: arcade.ExactLocalReference{Name: claim.Name, UID: string(claim.UID)}}}}
+	pv := coldPVFixture()
+	pv.Spec.ClaimRef = &corev1.ObjectReference{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID}
+	return server, claim, pv
+}

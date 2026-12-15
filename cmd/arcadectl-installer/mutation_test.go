@@ -333,7 +333,7 @@ func TestMutationArgumentsClosedCommandsAndNoRetargeting(t *testing.T) {
 }
 
 func TestMutationCommandsRequireSecurityBaseline(t *testing.T) {
-	for _, command := range []string{"install", "upgrade", "rollback", "uninstall", "resume", "enroll-baseline"} {
+	for _, command := range []string{"install", "upgrade", "rollback", "uninstall", "resume", "enroll-baseline", "recover-admin"} {
 		t.Run(command, func(t *testing.T) {
 			args := mutationArguments(command)
 			without := make([]string, 0, len(args))
@@ -390,5 +390,17 @@ func TestMutationOptionsKeepCurrentCredentialSeparateFromInitialCandidate(t *tes
 	}
 	if options.Now.IsZero() || !reflect.DeepEqual(options.Activation, installengine.ActivationOptions{CredentialFile: "/private/rotated-client", CAFile: "/private/ca"}) {
 		t.Fatal("explicit current activation identity lost")
+	}
+}
+
+func TestRecoverAdminOnlyAcceptsOriginalInputs(t *testing.T) {
+	args := mutationArguments("recover-admin")
+	if _, err := parseOptions(args); err != nil {
+		t.Fatal("recovery arguments refused")
+	}
+	for _, flag := range []string{"--target-package", "--api-key", "--api-certificate", "--client-credential"} {
+		if _, err := parseOptions(append(args, flag, "/private/current")); err == nil {
+			t.Fatal("unexpected recovery flag", flag)
+		}
 	}
 }

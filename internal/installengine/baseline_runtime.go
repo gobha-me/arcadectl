@@ -20,6 +20,12 @@ const baselineRuntimeTimeout = 15 * time.Minute
 // exception selected by stage or a missing actor. Closed production composition
 // installs this full provider; incomplete access never becomes runtime authority.
 func (c *ClusterSecurityBaseline) Verify(ctx context.Context, snapshot *installstate.Snapshot) error {
+	return c.verifyWithRetiredWorld(ctx, snapshot, nil)
+}
+
+// A recovery caller can additionally compare the cold-world witness across
+// separate complete proofs. No observation replaces a fresh verification.
+func (c *ClusterSecurityBaseline) verifyWithRetiredWorld(ctx context.Context, snapshot *installstate.Snapshot, world *[32]byte) error {
 	defer beginLifecycleCost(ctx, costBaseline)()
 	traceBaselineBoundary(ctx, baselineBoundaryScope)
 	if c == nil || c.engine == nil || c.engine.baseline == nil || !c.engine.baselinePlan().IsTrusted() || c.engine.journal == nil || c.engine.journal.BaselineDigest() != c.engine.baselinePlan().Digest() ||
@@ -58,13 +64,13 @@ func (c *ClusterSecurityBaseline) Verify(ctx context.Context, snapshot *installs
 			return ErrSecurityBaseline
 		}
 		traceBaselineBoundary(ctx, baselineBoundaryRetired)
-		err := c.verifyRetiredRuntime(ctx, snapshot)
+		err := c.verifyRetiredRuntime(ctx, snapshot, world)
 		if err == nil {
 			traceBaselineBoundary(ctx, baselineBoundaryComplete)
 		}
 		return err
 	}
-	if !c.engine.baselineObservable(d) {
+	if world != nil || !c.engine.baselineObservable(d) {
 		return ErrSecurityBaseline
 	}
 	behavior, err := c.newBaselineBehavior(ctx, snapshot)

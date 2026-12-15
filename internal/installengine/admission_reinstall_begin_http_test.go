@@ -8,14 +8,19 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/gobha-me/arcadectl/internal/adminauth"
+	"github.com/gobha-me/arcadectl/internal/apiserver"
 	"github.com/gobha-me/arcadectl/internal/installstate"
 	"github.com/gobha-me/arcadectl/internal/privatefs"
 	authv1 "k8s.io/api/authorization/v1"
@@ -29,6 +34,12 @@ import (
 // This proves Begin composition/CAS, not native enrollment or reinstall effects.
 func TestAdmissionReinstallActualBeginHTTPSPreservesSourceAndOriginals(t *testing.T) {
 	for _, scenario := range []string{"healthy", "expired-secret", "missing-portforward", "denied-portforward", "crd-storage", "closing-source-replacement", "closing-retirement-replacement", "final-source-replacement", "final-retirement-replacement", "final-ca-replacement", "cas-conflict"} {
+		t.Run(scenario, func(t *testing.T) { testAdmissionReinstallActualBeginHTTPS(t, scenario) })
+	}
+}
+
+func TestRetainedAdminRecoveryHTTPS(t *testing.T) {
+	for _, scenario := range []string{"renew", "renew-replaced", "renew-conflict", "renew-live", "renew-world", "renew-lost", "renew-denied"} {
 		t.Run(scenario, func(t *testing.T) { testAdmissionReinstallActualBeginHTTPS(t, scenario) })
 	}
 }
@@ -166,6 +177,17 @@ func testAdmissionReinstallActualBeginHTTPS(t *testing.T, scenario string) {
 		}
 	}
 	var mu sync.Mutex
+	renewal := strings.HasPrefix(scenario, "renew")
+	updates := 0
+	world, claim, pv := coldWorldFixture(t, d.Namespace)
+	pvReads := 0
+	if renewal {
+		add(resourcePermission(reinstallHTTPResource{"v1", "Secret", "secrets", true}, adminauth.CredentialSecretName, "update", ""))
+		spec := resourcePermission(reinstallHTTPResource{"v1", "PersistentVolume", "persistentvolumes", false}, pv.Name, "get", "")
+		add(spec)
+		body, _ := json.Marshal(spec)
+		required[string(body)] = 6
+	}
 	lists := map[string]int{}
 	secretGets, namespaceWrites, namespaceAttempts := 0, 0, 0
 	privateSecretGets, metadataSecretGets := 0, 0
@@ -179,7 +201,7 @@ func testAdmissionReinstallActualBeginHTTPS(t *testing.T, scenario string) {
 		mu.Lock()
 		defer mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		if r.Header.Get("Authorization") != "Bearer FAKE-REINSTALL-ADMIN" || r.Header.Get("Impersonate-User") != "" || r.URL.Query().Has("dryRun") {
+		if r.Header.Get("Authorization") != "Bearer FAKE-REINSTALL-ADMIN" || r.Header.Get("Impersonate-User") != "" || !renewal && r.URL.Query().Has("dryRun") {
 			t.Error("Begin changed original identity or attempted a behavioral effect")
 			status(w, metav1.StatusReasonForbidden, 403)
 			return
@@ -198,6 +220,9 @@ func testAdmissionReinstallActualBeginHTTPS(t *testing.T, scenario string) {
 			}
 			seen[string(body)]++
 			review.Status.Allowed = true
+			if attrs := review.Spec.ResourceAttributes; scenario == "renew-denied" && attrs != nil && attrs.Resource == "secrets" && attrs.Verb == "update" {
+				review.Status.Allowed, faultHit = false, true
+			}
 			if attrs := review.Spec.ResourceAttributes; scenario == "denied-portforward" && attrs != nil && attrs.Subresource == "portforward" {
 				review.Status.Allowed, faultHit = false, true
 			}
@@ -205,6 +230,33 @@ func testAdmissionReinstallActualBeginHTTPS(t *testing.T, scenario string) {
 			return
 		}
 		nsPath := "/api/v1/namespaces/" + d.Namespace
+		if strings.HasPrefix(scenario, "renew") && r.Method == http.MethodPut && r.URL.Path == nsPath+"/secrets/"+adminauth.CredentialSecretName {
+			old := v.private.objects[adminauth.CredentialSecretName]
+			var next corev1.Secret
+			if json.NewDecoder(r.Body).Decode(&next) != nil || old.UID != next.UID || next.ResourceVersion != old.ResourceVersion || r.URL.Query().Get("fieldValidation") != "Strict" {
+				t.Error("unconditional admin update")
+				status(w, metav1.StatusReasonConflict, 409)
+				return
+			}
+			if scenario == "renew-world" && r.URL.Query().Get("dryRun") == "All" {
+				pv.UID = "changed-pv"
+			}
+			if r.URL.Query().Get("dryRun") != "All" {
+				updates++
+				if scenario == "renew-conflict" {
+					status(w, metav1.StatusReasonConflict, 409)
+					return
+				}
+				next.ResourceVersion = "901"
+				v.private.objects[next.Name] = next.DeepCopy()
+				if scenario == "renew-lost" {
+					status(w, metav1.StatusReasonInternalError, 500)
+					return
+				}
+			}
+			_ = json.NewEncoder(w).Encode(next)
+			return
+		}
 		if r.Method == http.MethodPut && r.URL.Path == nsPath {
 			namespaceAttempts++
 			var next corev1.Namespace
@@ -280,6 +332,11 @@ func testAdmissionReinstallActualBeginHTTPS(t *testing.T, scenario string) {
 			encodeStoppedObject(t, w, r, servingObject(t, namespace.DeepCopy()))
 			return
 		}
+		if renewal && r.URL.Path == "/api/v1/persistentvolumes/"+pv.Name {
+			pvReads++
+			_ = json.NewEncoder(w).Encode(pv)
+			return
+		}
 		if r.URL.Path == "/version" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"major": "1", "minor": "35", "gitVersion": "v" + f.plan.Profile().KubernetesVersion})
 			return
@@ -299,6 +356,9 @@ func testAdmissionReinstallActualBeginHTTPS(t *testing.T, scenario string) {
 				}
 			}
 			if gv == "v1" {
+				if renewal {
+					resources = append(resources, metav1.APIResource{Name: "persistentvolumes", Kind: "PersistentVolume", Verbs: metav1.Verbs{"get"}})
+				}
 				if scenario == "missing-portforward" {
 					faultHit = true
 				} else {
@@ -336,6 +396,14 @@ func testAdmissionReinstallActualBeginHTTPS(t *testing.T, scenario string) {
 			}
 			lists[resource.kind]++
 			items := []any{}
+			if renewal {
+				switch resource.kind {
+				case "GameServer":
+					items = append(items, world)
+				case "PersistentVolumeClaim":
+					items = append(items, claim)
+				}
+			}
 			for key, object := range f.access.objects {
 				if key.Kind == resource.kind {
 					items = append(items, object.DeepCopy().Object)
@@ -409,9 +477,52 @@ func testAdmissionReinstallActualBeginHTTPS(t *testing.T, scenario string) {
 	if err != nil || !bytes.Equal(source.Bytes(), original.Bytes()) {
 		t.Fatal("actual transport changed the original completed source")
 	}
+	var verifyServing func()
 	opts := v.opts
 	if scenario == "expired-secret" {
 		opts.Now = opts.Now.Add(2 * opts.Credentials.AdminLifetime)
+	}
+	if renewal {
+		mu.Lock()
+		old := v.private.objects[adminauth.CredentialSecretName].DeepCopy()
+		if scenario != "renew-live" {
+			opts.Now = opts.Now.Add(2 * time.Hour)
+		}
+		if scenario == "renew-replaced" {
+			v.private.objects[old.Name].UID = "substituted"
+		}
+		mu.Unlock()
+		name, err := lifecycle.RecoverRetainedAdmin(t.Context(), source, opts)
+		if scenario != "renew" {
+			want := 0
+			if scenario == "renew-conflict" || scenario == "renew-lost" {
+				want = 1
+				_, _ = lifecycle.RecoverRetainedAdmin(t.Context(), source, opts)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil || updates != want || namespaceAttempts != 0 || scenario == "renew-world" && pv.UID != "changed-pv" || scenario == "renew-denied" && !faultHit {
+				t.Fatal("unsafe renewal or replay", err, updates)
+			}
+			return
+		}
+		mu.Lock()
+		if err != nil || updates != 1 || namespaceAttempts != 0 {
+			t.Fatal("offline renewal failed", err, updates)
+		}
+		opts.Activation.CredentialFile = filepath.Join(f.privateDir, name)
+		body, _, err := privatefs.ReadAbsolute(opts.Activation.CredentialFile, adminauth.MaxClientCredentialBytes, privatefs.Private)
+		client, parseErr := adminauth.ParseClientCredential(body)
+		live := v.private.objects[old.Name]
+		if err != nil || parseErr != nil || live.UID != old.UID || client.Serial != 2 || !client.ExpiresAt.Equal(opts.Now.Add(24*time.Hour)) || client.PriorSecretUID != string(old.UID) || client.PriorResourceVersion != old.ResourceVersion {
+			t.Fatal("lost original identity")
+		}
+		verifyServing = func() { checkRecoveredServingIdentity(t, opts.Now, d.Namespace, client, live, old) }
+		clear(lists)
+		clear(seen)
+		secretGets, privateSecretGets, metadataSecretGets, closingBaselineGets, finalNamespaceGets = 0, 0, 0, 0, 0
+		scenario = "healthy"
+		mu.Unlock()
 	}
 	returned, beginErr := lifecycle.Begin(t.Context(), source, installstate.Install, f.plan.Digest(), opts)
 	if testBaselineReceiptDescriptors(t, filepath.Base(opts.Activation.CAFile)) != 0 {
@@ -454,6 +565,9 @@ func testAdmissionReinstallActualBeginHTTPS(t *testing.T, scenario string) {
 		}
 		return
 	}
+	if verifyServing != nil {
+		verifyServing()
+	}
 	guard, ok := engine.baseline.runtimeGuard.(*ClusterSecurityBaseline)
 	if !ok || guard == nil || guard != engine.baseline.prerequisites || guard.engine != engine || guard.access != access {
 		t.Fatal("actual Begin lost closed original runtime/prerequisite composition")
@@ -478,6 +592,9 @@ func testAdmissionReinstallActualBeginHTTPS(t *testing.T, scenario string) {
 			t.Error("Begin omitted whole retired evidence", resource.kind, lists[resource.kind], want)
 		}
 	}
+	if renewal && (pvReads != 12 || world.Status.ObservedData.Claims[0].ClaimRef.UID != string(claim.UID) || pv.Spec.ClaimRef.UID != claim.UID || pv.UID != "original-pv") {
+		t.Fatal("retained world evidence lost", pvReads)
+	}
 	if !reflect.DeepEqual(seen, required) {
 		t.Error("Begin omitted or expanded exact permission-review multiplicities", seen, required)
 	}
@@ -501,4 +618,36 @@ func (w *reinstallSourceWitness) sourceBodyForTest() []byte {
 		return nil
 	}
 	return receipt.Journal
+}
+
+func checkRecoveredServingIdentity(t *testing.T, now time.Time, namespace string, client adminauth.ClientCredential, live, old *corev1.Secret) {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "verifier")
+	if os.WriteFile(path, live.Data[adminauth.VerifierSecretKey], 0600) != nil {
+		t.Fatal("verifier projection")
+	}
+	verifier := adminauth.NewFileVerifier(path, func() time.Time { return now })
+	if verifier.Reload() != nil {
+		t.Fatal("activation reload")
+	}
+	api, err := apiserver.New(apiserver.Config{Clock: func() time.Time { return now }, Authenticator: verifier, Authorizer: apiserver.AdministratorAuthorizer{}, Audit: apiserver.NewJSONAudit(io.Discard), Namespace: namespace})
+	if err != nil {
+		t.Fatal("API fixture")
+	}
+	self := func(token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://example.test/v1/auth/self", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		api.ServeHTTP(response, req)
+		return response
+	}
+	response := self(client.Token)
+	var identity map[string]string
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &identity) != nil || identity["credentialId"] != client.CredentialID || identity["namespace"] != namespace || identity["principalId"] != "admin" {
+		t.Fatal("renewed serving identity not proved", response.Code)
+	}
+	if self(string(old.Data[adminauth.TokenSecretKey])).Code != http.StatusUnauthorized {
+		t.Fatal("old credential accepted")
+	}
 }

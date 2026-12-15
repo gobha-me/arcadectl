@@ -24,7 +24,7 @@ import (
 // probe, ownership receipt or executable is created. This method deliberately
 // does not implement the whole runtime guard: live-phase behavior remains a
 // separate requirement before production composition can install that guard.
-func (c *ClusterSecurityBaseline) verifyRetiredRuntime(ctx context.Context, snapshot *installstate.Snapshot) error {
+func (c *ClusterSecurityBaseline) verifyRetiredRuntime(ctx context.Context, snapshot *installstate.Snapshot, verifiedWorld *[32]byte) error {
 	traceBaselineBoundary(ctx, baselineBoundaryRetiredScope)
 	if c == nil || c.engine == nil || c.engine.baseline == nil || c.engine.access != c.access || c.access == nil || !c.access.actorCompatible() || ctx == nil || snapshot == nil {
 		return ErrSecurityBaseline
@@ -125,6 +125,9 @@ func (c *ClusterSecurityBaseline) verifyRetiredRuntime(ctx context.Context, snap
 	traceBaselineBoundary(ctx, baselineBoundaryRetiredPinClosing)
 	if engine.closeRetirementEvidence(opening) != nil || ctx.Err() != nil {
 		return ErrSecurityBaseline
+	}
+	if verifiedWorld != nil {
+		*verifiedWorld = worldBefore
 	}
 	return nil
 }
