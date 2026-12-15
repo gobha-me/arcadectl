@@ -441,6 +441,7 @@ type fixtureLedger struct {
 	behaviorCompletion           *fixtureBehaviorCompletion // finite driver only; NEVER restored by load/archive
 	driverFresh                  bool                       // consumed once by the fresh closed v2 driver; NEVER restored
 	worldIdentity                *privatefs.FileIdentity    // pinned within this loaded session only
+	podReports                   map[types.UID]phasePodReport
 	phaseFloor                   *fixturePhaseBaseline      // latest COMPLETE accepted read; shared by this ledger's wires
 	retirementArchive            bool                       // terminal archive reload has NO mutation/ACK capabilities
 	retirementEvidence           *fixtureRetirementEvidence // pinned for this loaded session, including retries

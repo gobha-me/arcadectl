@@ -358,8 +358,12 @@ func TestFixturePhaseCompleteOriginalAndFixedFixtureAccounting(t *testing.T) {
 				}
 			case "gc-metadata-drift":
 				h.gcRows = func(source installobserve.GCResource, rows []metav1.PartialObjectMetadata) []metav1.PartialObjectMetadata {
-					if source.Kind == "Pod" && len(rows) > 0 {
-						rows[0].ResourceVersion = "999"
+					if source.Kind == "Pod" {
+						for i := range rows {
+							if rows[i].Name == ledger.document.Entries[fixturePlainPod].Key.Name {
+								rows[i].ResourceVersion = "999"
+							}
+						}
 					}
 					return rows
 				}
@@ -597,44 +601,153 @@ func TestFixturePhaseDestroyShapeUsesDestroyFamilyNotOrdinaryWarmth(t *testing.T
 	}
 }
 
+func setTestKubeletCPU(pod *unstructured.Unstructured, allocated, applied, at string) {
+	requests := map[string]any{"memory": "64Mi"}
+	owned := map[string]any{"f:memory": map[string]any{}}
+	if applied != "" {
+		requests["cpu"] = applied
+		owned["f:cpu"] = map[string]any{}
+	}
+	pod.Object["status"] = map[string]any{
+		"allocatedResources": map[string]any{"cpu": allocated},
+		"resources":          map[string]any{"requests": requests},
+	}
+	pod.Object["metadata"].(map[string]any)["managedFields"] = []any{map[string]any{
+		"manager": "kubelet", "operation": "Update", "apiVersion": "v1", "subresource": "status", "time": at,
+		"fieldsType": "FieldsV1", "fieldsV1": map[string]any{"f:status": map[string]any{"f:resources": map[string]any{"f:requests": owned}}},
+	}}
+}
+
 func TestFixturePhaseRuntimePodMetadataDrift(t *testing.T) {
+	const name = "runtime"
 	newPhase := fixturePhaseFactoryWithSetup(t, func(h *fixturePhaseTest) {
 		ns := h.f.actor.request.Snapshot.Anchor().Namespace
-		h.extra = append(h.extra, &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "v1", "kind": "Pod",
-			"metadata": map[string]any{"name": "runtime", "namespace": ns, "uid": "c0000000-0000-4000-8000-000000000002", "resourceVersion": "91"},
-		}})
+		add := func(version, kind, uid string) *unstructured.Unstructured {
+			obj := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": version, "kind": kind,
+				"metadata": map[string]any{"name": name, "namespace": ns, "uid": uid, "resourceVersion": "91"},
+			}}
+			h.extra = append(h.extra, obj)
+			return obj
+		}
+		add("batch/v1", "Job", "c0000000-0000-4000-8000-000000000003")
+		pod := add("v1", "Pod", "c0000000-0000-4000-8000-000000000002")
+		setTestKubeletCPU(pod, "50m", "50m", "2026-12-01T00:00:00Z")
 	})
-	for _, fault := range []string{"rv-only", "owner", "generation", "regression", "invalid"} {
+	for _, fault := range []string{"kubelet", "cpu-removed", "unowned", "allocation", "gc-only", "rv-only", "owner", "generation", "regression", "invalid", "fixture-pod", "non-pod", "spec", "labels", "annotations", "status", "manager", "second-write"} {
 		t.Run(fault, func(t *testing.T) {
 			h := newPhase(t)
-			passes := 0
+			var pod *unstructured.Unstructured
+			for _, obj := range h.extra {
+				if obj.GetKind() == "Pod" && obj.GetName() == name {
+					pod = obj
+				}
+			}
+			if pod == nil {
+				t.Fatal("missing runtime Pod")
+			}
+			ledger := h.f.wire.ledger
+			kind, target := "Pod", name
+			switch fault {
+			case "fixture-pod":
+				acknowledgeAllRecipeFixtures(t, ledger)
+				created := time.Now().UTC().Truncate(time.Second).Add(-20 * time.Second)
+				for slot := range fixtureCatalog {
+					h.f.objects[slot] = fixtureResultExample(t, ledger, slot, fixtureStableResult, created)
+				}
+				target = ledger.document.Entries[fixturePlainPod].Key.Name
+			case "non-pod":
+				kind = "Job"
+			}
+			injected := false
 			h.gcRows = func(source installobserve.GCResource, rows []metav1.PartialObjectMetadata) []metav1.PartialObjectMetadata {
-				if source.Kind != "Pod" {
+				if source.Kind != kind || injected {
 					return rows
 				}
-				// A write after the final typed LIST is visible only to GC.
-				passes++
-				if passes == 2 {
-					pod := &rows[0]
-					pod.ResourceVersion = "92"
+				for i := range rows {
+					row := &rows[i]
+					if row.Name != target {
+						continue
+					}
+					injected = true
+					row.ResourceVersion = "992"
 					switch fault {
-					case "owner":
-						pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "other", UID: "other"}}
-					case "generation":
-						pod.Generation++
+					case "fixture-pod", "non-pod", "gc-only":
+						return rows
 					case "regression":
-						pod.ResourceVersion = "90"
+						row.ResourceVersion = "90"
+						return rows
 					case "invalid":
-						pod.ResourceVersion = "invalid"
+						row.ResourceVersion = "invalid"
+						return rows
+					}
+					// Persist the write for the GET and all subsequent LISTs.
+					pod.SetResourceVersion(row.ResourceVersion)
+					if fault != "rv-only" {
+						setTestKubeletCPU(pod, "50m", "28m", "2026-12-01T00:01:00Z")
+					}
+					switch fault {
+					case "cpu-removed":
+						setTestKubeletCPU(pod, "50m", "", "2026-12-01T00:00:00Z")
+					case "unowned":
+						unstructured.RemoveNestedField(pod.Object, "status", "resources", "requests", "cpu")
+					case "allocation":
+						setTestKubeletCPU(pod, "60m", "28m", "2026-12-01T00:01:00Z")
+					case "owner":
+						row.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "other", UID: "other"}}
+						pod.SetOwnerReferences(row.OwnerReferences)
+					case "generation":
+						row.Generation++
+						pod.SetGeneration(row.Generation)
+					case "second-write":
+						pod.SetResourceVersion("993")
+					case "spec":
+						pod.Object["spec"] = map[string]any{"nodeName": "other"}
+					case "labels":
+						pod.SetLabels(map[string]string{"changed": "true"})
+					case "annotations":
+						pod.SetAnnotations(map[string]string{"changed": "true"})
+					case "status":
+						pod.Object["status"].(map[string]any)["phase"] = "Failed"
+					case "manager":
+						fields := pod.GetManagedFields()
+						fields[0].Manager = "other"
+						pod.SetManagedFields(fields)
 					}
 				}
 				return rows
 			}
+			reads := 0
+			prior := h.f.actor.fixtureHandler
+			h.f.actor.fixtureHandler = func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/"+pod.GetNamespace()+"/pods/"+name {
+					reads++
+					encodeStoppedObject(t, w, r, pod.DeepCopy())
+					return true
+				}
+				return prior(w, r)
+			}
 			ctx, diagnostic := WithLifecycleDiagnostic(t.Context())
 			got, err := h.f.wire.observePhase(ctx)
-			if passes != 2 || (fault == "rv-only" && (got == nil || err != nil)) || (fault != "rv-only" && (got != nil || err != ErrFixtures)) {
-				t.Fatal("unexpected observation", passes, err, diagnostic.TypedMetadataSnapshot())
+			if !injected {
+				t.Fatal("target was never observed")
+			}
+			if fault == "kubelet" || fault == "cpu-removed" {
+				if err != nil || got == nil || reads != 1 {
+					t.Fatal("unconfirmed kubelet report", reads, err, diagnostic.TypedMetadataSnapshot(), diagnostic.PhaseFloorSnapshot())
+				}
+				for _, row := range got.gc.Objects() {
+					if row.Metadata.UID == pod.GetUID() && row.Metadata.ResourceVersion == pod.GetResourceVersion() {
+						return
+					}
+				}
+				t.Fatal("accepted GC missing confirmed Pod")
+			}
+			if got != nil || err != ErrFixtures || diagnostic.TypedMetadataSnapshot() == "" {
+				t.Fatal("unexpected observation", reads, err, diagnostic.TypedMetadataSnapshot(), diagnostic.PhaseFloorSnapshot())
+			}
+			if fault == "gc-only" && reads != 1 {
+				t.Fatal("missing or unbounded Pod reread", reads)
 			}
 		})
 	}

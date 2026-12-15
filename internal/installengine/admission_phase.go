@@ -16,6 +16,7 @@ import (
 	"github.com/gobha-me/arcadectl/internal/installsafety"
 	"github.com/gobha-me/arcadectl/internal/installstate"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -51,9 +52,10 @@ type fixturePhaseLeader struct {
 }
 
 type initialAdmissionPhase struct {
-	journal  *installstate.Snapshot
-	worlds   *coldWorldTuple
-	baseline fixturePhaseBaseline
+	journal    *installstate.Snapshot
+	worlds     *coldWorldTuple
+	baseline   fixturePhaseBaseline
+	podReports map[types.UID]phasePodReport
 }
 
 // Only the original pre-fixture initializer can add a phase to the immutable
@@ -71,7 +73,11 @@ func (initial *initialAdmissionPhase) seal(f *fixtureLedger) error {
 		return ErrFixtures
 	}
 	d := fixtureWorldsDocument{Version: "original-worlds-v1", RunID: f.document.RunID, Journal: bytes.Clone(f.document.Journal), JournalResourceVersion: f.document.JournalResourceVersion, Rows: rows, Phase: &initial.baseline}
-	return f.sealWorldsDocument(d)
+	if err := f.sealWorldsDocument(d); err != nil {
+		return err
+	}
+	f.podReports = initial.podReports
+	return nil
 }
 
 func (b *fixturePhaseBaseline) validate(namespace string) error {
@@ -189,6 +195,7 @@ func (a *ClusterAdmission) captureInitialPhase(ctx context.Context, request Life
 	coldRequest := request
 	coldRequest.Checkpoint = ColdSafety
 	var lastAccounts *phaseServiceAccounts
+	var reports map[types.UID]phasePodReport
 	collect := func() (*coldWorldTuple, [32]byte, fixturePhaseBaseline, error) {
 		traceAdmissionPhase(ctx, admissionPhaseInitialCold, -1)
 		tuple, observation, _, hash, err := cold.collectEvidence(ctx, coldRequest)
@@ -201,7 +208,8 @@ func (a *ClusterAdmission) captureInitialPhase(ctx context.Context, request Life
 			return nil, [32]byte{}, fixturePhaseBaseline{}, ErrAdmission
 		}
 		traceAdmissionPhase(ctx, admissionPhaseInitialRows, -1)
-		baseline, err := capturePhaseBaseline(observation, families, time.Now().UTC())
+		reports = make(map[types.UID]phasePodReport)
+		baseline, err := capturePhaseBaselineWithReports(observation, families, time.Now().UTC(), reports)
 		if err == nil {
 			traceAdmissionPhase(ctx, admissionPhaseInitialPublic, -1)
 			baseline.Public, err = a.phasePublicInventory(ctx, request)
@@ -245,7 +253,7 @@ func (a *ClusterAdmission) captureInitialPhase(ctx context.Context, request Life
 	// The second read is the latest accepted renewal/RV/managed-field floor.
 	// Sealing the first would permit regression to an already superseded read.
 	traceAdmissionPhase(ctx, admissionPhaseComplete, -1)
-	return &initialAdmissionPhase{request.Snapshot, worlds, second}, nil
+	return &initialAdmissionPhase{request.Snapshot, worlds, second, reports}, nil
 }
 
 type phaseCollection struct {
@@ -288,6 +296,10 @@ func phaseRow(key installstate.Key, uid types.UID, rv string, object any) (fixtu
 }
 
 func capturePhaseBaseline(o *installobserve.Observation, families [2]admissionControllerState, now time.Time) (fixturePhaseBaseline, error) {
+	return capturePhaseBaselineWithReports(o, families, now, nil)
+}
+
+func capturePhaseBaselineWithReports(o *installobserve.Observation, families [2]admissionControllerState, now time.Time, reports map[types.UID]phasePodReport) (fixturePhaseBaseline, error) {
 	baseline := fixturePhaseBaseline{Version: "admission-phase-v1", Rows: []fixtureWorldRow{}, Leaders: []fixturePhaseLeader{}}
 	if o == nil || o.Journal() == nil || now.IsZero() {
 		return fixturePhaseBaseline{}, ErrAdmission
@@ -340,6 +352,11 @@ func capturePhaseBaseline(o *installobserve.Observation, families [2]admissionCo
 					baseline.Leaders = append(baseline.Leaders, leader)
 					delete(warm, key.Name)
 					continue
+				}
+			}
+			if pod, ok := object.(*corev1.Pod); ok && reports != nil {
+				if report, ok := kubeletCPUReport(pod); ok {
+					reports[pod.UID] = report
 				}
 			}
 			row, err := phaseRow(key, metadata.GetUID(), metadata.GetResourceVersion(), object)
