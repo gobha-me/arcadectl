@@ -67,12 +67,12 @@ func Definition() game.Definition {
 			Name:      "server-settings",
 			MountPath: "/factorio/config/server-settings.json",
 		}},
-		RenderSettings:  renderSettings,
-		RuntimeIdentity: game.RuntimeIdentity{UserID: 845, GroupID: 845, FSGroup: 845},
+		RenderSettings:       renderSettings,
+		RuntimeIdentity:      game.RuntimeIdentity{UserID: 845, GroupID: 845, FSGroup: 845},
+		ShutdownGraceSeconds: new(int64(120)),
 		Capabilities: game.Capabilities{
-			ColdBackup:       true,
-			Restore:          true,
-			GracefulShutdown: true,
+			ColdBackup: true,
+			Restore:    true,
 		},
 	}
 }

@@ -1056,7 +1056,7 @@ func TestArcadeOperationTransientReadsNeverFailReceiptOrStartEffects(t *testing.
 }
 
 func TestStoppedCreateFirstConsumer(t *testing.T) {
-	for _, variant := range []string{"named", "default", "immediate", "no-class", "foreign", "static"} {
+	for _, variant := range []string{"named", "default", "late-class", "immediate", "no-class", "foreign", "static"} {
 		t.Run(variant, func(t *testing.T) {
 			ctx := context.Background()
 			name := "dynamic"
@@ -1091,7 +1091,7 @@ func TestStoppedCreateFirstConsumer(t *testing.T) {
 			if variant == "static" {
 				class.Provisioner = "kubernetes.io/no-provisioner"
 			}
-			if name != "" {
+			if name != "" && variant != "late-class" {
 				if err := r.Create(ctx, class); err != nil {
 					t.Fatal(err)
 				}
@@ -1127,6 +1127,16 @@ func TestStoppedCreateFirstConsumer(t *testing.T) {
 				}
 				server = operationTestGetServer(t, r, server)
 			}
+			if variant == "late-class" {
+				// A missing class can appear without another PVC event.
+				result, err := native.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+				if err != nil || result.RequeueAfter <= 0 || operationTestGetServer(t, r, server).Status.ObservedData != nil {
+					t.Fatalf("missing class should retry without pinning: %+v %v", result, err)
+				}
+				if err := r.Create(ctx, class); err != nil {
+					t.Fatal(err)
+				}
+			}
 			reconcile()
 			if variant == "default" {
 				reader := r.APIReader
@@ -1137,7 +1147,7 @@ func TestStoppedCreateFirstConsumer(t *testing.T) {
 				r.APIReader = reader
 			}
 			o = operationTestStep(t, r, o)
-			if variant != "named" && variant != "default" {
+			if variant != "named" && variant != "default" && variant != "late-class" {
 				if operationTerminal(o.Status.Phase) || server.Status.ObservedData != nil {
 					t.Fatal("ineligible pending PVC accepted")
 				}

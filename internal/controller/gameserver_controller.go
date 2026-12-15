@@ -249,7 +249,7 @@ func (r *GameServerReconciler) Reconcile(ctx context.Context, request ctrl.Reque
 	if server.Spec.DesiredState == arcadev1alpha1.DesiredStateStopped {
 		progress.set(arcadev1alpha1.ConditionReady, metav1.ConditionFalse, arcadev1alpha1.ReasonRuntimeStopped,
 			"the game server is stopped; persistent data is retained")
-		return ctrl.Result{}, r.updateStatusWithData(ctx, server, arcadev1alpha1.PhaseStopped, progress, nil, storage.data)
+		return ctrl.Result{RequeueAfter: storage.recheckAfter}, r.updateStatusWithData(ctx, server, arcadev1alpha1.PhaseStopped, progress, nil, storage.data)
 	}
 	draining, drainErr := r.runtimeReplacementDraining(ctx, server, plan.Workload)
 	if drainErr != nil {
@@ -727,11 +727,12 @@ func (r *GameServerReconciler) reconcileDataClaim(ctx context.Context, claim pla
 }
 
 type storageObservation struct {
-	ready   bool
-	status  metav1.ConditionStatus
-	reason  string
-	message string
-	data    *arcadev1alpha1.RetainedDataReference
+	recheckAfter time.Duration
+	ready        bool
+	status       metav1.ConditionStatus
+	reason       string
+	message      string
+	data         *arcadev1alpha1.RetainedDataReference
 }
 
 func initialStoppedCreate(server *arcadev1alpha1.GameServer) bool {
@@ -748,7 +749,7 @@ func waitsForConsumer(ctx context.Context, reader client.Reader, pvc *corev1.Per
 	}
 	class := &storagev1.StorageClass{}
 	if err := reader.Get(ctx, client.ObjectKey{Name: *name}, class); err != nil {
-		return false, client.IgnoreNotFound(err)
+		return false, err
 	}
 	return class.DeletionTimestamp.IsZero() && class.Provisioner != "" && class.Provisioner != "kubernetes.io/no-provisioner" &&
 		class.VolumeBindingMode != nil && *class.VolumeBindingMode == storagev1.VolumeBindingWaitForFirstConsumer, nil
@@ -790,6 +791,15 @@ func (r *GameServerReconciler) observeStorage(ctx context.Context, desiredClaims
 		})
 		if firstCreate {
 			waiting, err := waitsForConsumer(ctx, reader, actual)
+			// StorageClasses are read live, not watched. A class may appear
+			// without any change to the waiting claim.
+			if apierrors.IsNotFound(err) {
+				return storageObservation{
+					status: metav1.ConditionFalse, reason: arcadev1alpha1.ReasonClaimsProvisioning,
+					message:      "the requested storage class is missing; check the class name and provisioner",
+					recheckAfter: 30 * time.Second,
+				}, nil
+			}
 			if err != nil {
 				return storageObservation{}, newReconcileFailure(arcadev1alpha1.ConditionStorageReady, arcadev1alpha1.ReasonStorageOperationFailed,
 					"the claim storage class could not be observed; inspect API availability and controller permissions", err, true)

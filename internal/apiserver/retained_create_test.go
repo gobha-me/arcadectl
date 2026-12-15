@@ -17,6 +17,7 @@ import (
 	"github.com/gobha-me/arcadectl/internal/controller"
 	platformkube "github.com/gobha-me/arcadectl/internal/platform/kube"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -346,5 +347,52 @@ func TestAuthenticatedCreateAfterDecommission(t *testing.T) {
 		data == nil || data.Identity != freshClaim.Labels[platformkube.LabelDataIdentity] || data.Identity == before.Labels[platformkube.LabelDataIdentity] ||
 		len(data.Claims) != 1 || data.Claims[0].ClaimRef.Name != freshClaim.Name || data.Claims[0].ClaimRef.UID != string(freshClaim.UID) {
 		t.Fatal("fresh create did not use independent storage")
+	}
+
+	// Admit a separate fresh world through HTTP and simulate the default
+	// class assigned by Kubernetes on the PVC alone.
+	mode := storagev1.VolumeBindingWaitForFirstConsumer
+	class := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "dynamic"}, Provisioner: "example.test/csi", VolumeBindingMode: &mode}
+	if err := store.Create(ctx, class); err != nil {
+		t.Fatal(err)
+	}
+	request.Name = "delayed"
+	request.Storage.StorageClassName = nil
+	serverKey.Name = request.Name
+	delayed := create("delayed")
+	advance(delayed.OperationID, "Running")
+	stopped := &arcade.GameServer{}
+	if err := store.Get(ctx, serverKey, stopped); err != nil {
+		t.Fatal(err)
+	}
+	plan, err = platformkube.Build(stopped, definition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitingClaim := &corev1.PersistentVolumeClaim{}
+	if err := store.Get(ctx, client.ObjectKeyFromObject(plan.DataClaims[0].Desired), waitingClaim); err != nil {
+		t.Fatal(err)
+	}
+	waitingClaim.Spec.StorageClassName = &class.Name
+	if err := store.Update(ctx, waitingClaim); err != nil {
+		t.Fatal(err)
+	}
+	waitingClaim.Status.Phase = corev1.ClaimPending
+	if err := store.Status().Update(ctx, waitingClaim); err != nil {
+		t.Fatal(err)
+	}
+	advance(delayed.OperationID, "Succeeded")
+	advance(delayed.OperationID, "Succeeded") // Release the create fence.
+	if err := store.Get(ctx, serverKey, stopped); err != nil || stopped.Status.Phase != arcade.PhaseStopped ||
+		stopped.Status.ObservedData == nil || len(stopped.Status.ObservedData.Claims) != 1 ||
+		stopped.Status.ObservedData.Claims[0].ClaimRef.UID != string(waitingClaim.UID) {
+		t.Fatal("stopped create lost the exact defaulted claim")
+	}
+	start := admit("/v1/servers/delayed/start", "first-start", serverETag(stopped), `{"version":"v1"}`)
+	advance(start.OperationID, "Planning")
+	planned := &arcade.ArcadeOperation{}
+	if err := store.Get(ctx, client.ObjectKey{Namespace: original.Namespace, Name: start.OperationID}, planned); err != nil ||
+		planned.Status.Plan == nil || !reflect.DeepEqual(planned.Status.Plan.Data, stopped.Status.ObservedData) || !reflect.DeepEqual(before, readClaim()) {
+		t.Fatal("first start did not select the pinned pending world or changed retained storage")
 	}
 }

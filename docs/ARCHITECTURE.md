@@ -62,7 +62,8 @@ A game definition supplies only constrained data:
   statically declared configuration targets;
 - a certified non-root UID, GID, and filesystem group for the selected image;
 - configuration target paths nested below declared persistent roots; and
-- declared lifecycle capabilities.
+- cold backup and restore capabilities plus an optional
+  [shutdown grace period](ADDING_A_GAME.md#shutdown-grace-period).
 
 For portability across Linux filesystems, definition validation limits each
 directory name and the final filename in a configuration target path to

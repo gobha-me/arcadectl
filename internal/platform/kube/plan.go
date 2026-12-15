@@ -504,6 +504,7 @@ func buildWorkload(server *arcadev1alpha1.GameServer, definition game.Definition
 		}
 	}
 
+	grace := ptr.Deref(definition.ShutdownGraceSeconds, int64(corev1.DefaultTerminationGracePeriodSeconds))
 	return &appsv1.Deployment{
 		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -524,7 +525,8 @@ func buildWorkload(server *arcadev1alpha1.GameServer, definition game.Definition
 					},
 				},
 				Spec: corev1.PodSpec{
-					AutomountServiceAccountToken: ptr.To(false),
+					TerminationGracePeriodSeconds: &grace,
+					AutomountServiceAccountToken:  ptr.To(false),
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot:        ptr.To(true),
 						RunAsUser:           ptr.To(definition.RuntimeIdentity.UserID),

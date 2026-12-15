@@ -515,7 +515,8 @@ func (r *ArcadeOperationReconciler) operationServerData(ctx context.Context, ser
 // Build and validateDataClaim have already matched the UID pinned in ObservedData.
 func (r *ArcadeOperationReconciler) pendingConsumerAllowed(ctx context.Context, o *arcade.ArcadeOperation, server *arcade.GameServer, pvc *corev1.PersistentVolumeClaim) (bool, error) {
 	if initialStoppedCreate(server) && (o.Spec.Action == arcade.OperationServerCreate || o.Spec.Action == arcade.OperationServerStart) {
-		return waitsForConsumer(ctx, r.reader(), pvc)
+		waiting, err := waitsForConsumer(ctx, r.reader(), pvc)
+		return waiting, client.IgnoreNotFound(err)
 	}
 	// Binding writes volumeName before the status update. Keep observing the
 	// exact applied first start through that interval without losing its fence.
