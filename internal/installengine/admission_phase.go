@@ -28,11 +28,13 @@ import (
 // Attachment and arbitrary-GVR GC safety remain FRESH obligations throughout
 // fixture execution; hashing public builtin rows cannot inherit those facts.
 type fixturePhaseBaseline struct {
-	Version  string                  `json:"version"`
-	Rows     []fixtureWorldRow       `json:"rows"`
-	Leaders  []fixturePhaseLeader    `json:"leaders"`
-	Public   []fixtureWorldRow       `json:"public,omitempty"`
-	Accounts *fixtureAccountBaseline `json:"accounts,omitempty"`
+	// Invocation-local proof, never serialized into the immutable companion.
+	podChanges map[types.UID]phasePodChange
+	Version    string                  `json:"version"`
+	Rows       []fixtureWorldRow       `json:"rows"`
+	Leaders    []fixturePhaseLeader    `json:"leaders"`
+	Public     []fixtureWorldRow       `json:"public,omitempty"`
+	Accounts   *fixtureAccountBaseline `json:"accounts,omitempty"`
 }
 
 // Present only in the v3 companion. Empty rows still encode an explicit
@@ -288,6 +290,13 @@ func phaseCollectionsFromSnapshots(s *installsafety.Snapshot, r *installsafety.R
 }
 
 func phaseRow(key installstate.Key, uid types.UID, rv string, object any) (fixtureWorldRow, error) {
+	if pod, ok := object.(*corev1.Pod); ok && len(pod.ManagedFields) != 0 {
+		canonical, err := canonicalPhasePod(pod)
+		if err != nil {
+			return fixtureWorldRow{}, ErrAdmission
+		}
+		object = canonical
+	}
 	body, err := json.Marshal(object)
 	if err != nil || len(body) > 32*1024*1024 || !addressPart(key.Name) || !receiptUID.MatchString(string(uid)) || !fixtureRV(rv) {
 		return fixtureWorldRow{}, ErrAdmission
@@ -431,7 +440,7 @@ func capturePhaseLeader(namespace string, lease *coordinationv1.Lease, state adm
 }
 
 func samePhaseBaseline(before, after fixturePhaseBaseline) bool {
-	if before.Version != "admission-phase-v1" || after.Version != before.Version || !reflect.DeepEqual(before.Rows, after.Rows) || !reflect.DeepEqual(before.Public, after.Public) || !reflect.DeepEqual(before.Accounts, after.Accounts) || len(before.Leaders) != len(after.Leaders) {
+	if before.Version != "admission-phase-v1" || after.Version != before.Version || !samePhaseRows(before, after) || !reflect.DeepEqual(before.Public, after.Public) || !reflect.DeepEqual(before.Accounts, after.Accounts) || len(before.Leaders) != len(after.Leaders) {
 		return false
 	}
 	for index, original := range before.Leaders {

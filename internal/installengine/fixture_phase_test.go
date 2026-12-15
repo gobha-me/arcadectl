@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"reflect"
 	"sort"
 	"strings"
@@ -18,9 +19,13 @@ import (
 	"github.com/gobha-me/arcadectl/internal/installobserve"
 	"github.com/gobha-me/arcadectl/internal/installstate"
 	authv1 "k8s.io/api/authorization/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Real sealed observer, immutable companion and original actor/WAL transport;
@@ -634,7 +639,7 @@ func TestFixturePhaseRuntimePodMetadataDrift(t *testing.T) {
 		pod := add("v1", "Pod", "c0000000-0000-4000-8000-000000000002")
 		setTestKubeletCPU(pod, "50m", "50m", "2026-12-01T00:00:00Z")
 	})
-	for _, fault := range []string{"kubelet", "cpu-removed", "unowned", "allocation", "gc-only", "rv-only", "owner", "generation", "regression", "invalid", "fixture-pod", "non-pod", "spec", "labels", "annotations", "status", "manager", "second-write"} {
+	for _, fault := range []string{"kubelet", "cpu-removed", "list-first", "list-race", "unowned", "allocation", "gc-only", "rv-only", "owner", "generation", "regression", "invalid", "fixture-pod", "non-pod", "spec", "labels", "annotations", "status", "manager", "second-write"} {
 		t.Run(fault, func(t *testing.T) {
 			h := newPhase(t)
 			var pod *unstructured.Unstructured
@@ -647,6 +652,11 @@ func TestFixturePhaseRuntimePodMetadataDrift(t *testing.T) {
 				t.Fatal("missing runtime Pod")
 			}
 			ledger := h.f.wire.ledger
+			report, ok := ledger.podReports[pod.GetUID()]
+			worlds, err := ledger.readOriginalWorlds(false)
+			if !ok || report.version != "91" || err != nil || worlds.Phase == nil {
+				t.Fatal("initial capture and seal lost runtime Pod evidence", err)
+			}
 			kind, target := "Pod", name
 			switch fault {
 			case "fixture-pod":
@@ -659,7 +669,11 @@ func TestFixturePhaseRuntimePodMetadataDrift(t *testing.T) {
 			case "non-pod":
 				kind = "Job"
 			}
-			injected := false
+			injected := fault == "list-first" || fault == "list-race"
+			if injected {
+				pod.SetResourceVersion("992")
+				setTestKubeletCPU(pod, "50m", "28m", "2026-12-01T00:01:00Z")
+			}
 			h.gcRows = func(source installobserve.GCResource, rows []metav1.PartialObjectMetadata) []metav1.PartialObjectMetadata {
 				if source.Kind != kind || injected {
 					return rows
@@ -722,8 +736,15 @@ func TestFixturePhaseRuntimePodMetadataDrift(t *testing.T) {
 			h.f.actor.fixtureHandler = func(w http.ResponseWriter, r *http.Request) bool {
 				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/"+pod.GetNamespace()+"/pods/"+name {
 					reads++
-					encodeStoppedObject(t, w, r, pod.DeepCopy())
+					response := pod.DeepCopy()
+					if fault == "list-race" {
+						response.SetResourceVersion("993")
+					}
+					encodeStoppedObject(t, w, r, response)
 					return true
+				}
+				if injected && r.Method == http.MethodGet && (strings.HasSuffix(r.URL.Path, "/pods/"+target) || strings.HasSuffix(r.URL.Path, "/jobs/"+target)) {
+					reads++
 				}
 				return prior(w, r)
 			}
@@ -732,23 +753,154 @@ func TestFixturePhaseRuntimePodMetadataDrift(t *testing.T) {
 			if !injected {
 				t.Fatal("target was never observed")
 			}
-			if fault == "kubelet" || fault == "cpu-removed" {
-				if err != nil || got == nil || reads != 1 {
-					t.Fatal("unconfirmed kubelet report", reads, err, diagnostic.TypedMetadataSnapshot(), diagnostic.PhaseFloorSnapshot())
-				}
-				for _, row := range got.gc.Objects() {
-					if row.Metadata.UID == pod.GetUID() && row.Metadata.ResourceVersion == pod.GetResourceVersion() {
-						return
+			if fault == "kubelet" || fault == "cpu-removed" || fault == "list-first" {
+				for observation := 0; observation < 2; observation++ {
+					if observation != 0 {
+						got, err = h.f.wire.observePhase(ctx)
+					}
+					if err != nil || got == nil || reads != 1 || ledger.phaseFloor == nil {
+						t.Fatal("unconfirmed kubelet report", observation, reads, err, diagnostic.TypedMetadataSnapshot(), diagnostic.PhaseFloorSnapshot())
+					}
+					change := got.phase.podChanges[pod.GetUID()]
+					if change.sealed.ResourceVersion != "91" || change.live.ResourceVersion != "992" || !samePhaseBaseline(*worlds.Phase, got.phase) || !reflect.DeepEqual(got.phase.Rows, ledger.phaseFloor.Rows) {
+						t.Fatal("confirmed Pod floor lost its seal or live version")
+					}
+					inGC, inRows := false, false
+					for _, row := range got.gc.Objects() {
+						if row.Metadata.UID == pod.GetUID() && row.Metadata.ResourceVersion == "992" {
+							inGC = true
+						}
+					}
+					for _, row := range got.phase.Rows {
+						if row == change.live {
+							inRows = true
+						}
+					}
+					if !inGC || !inRows {
+						t.Fatal("accepted observation missing confirmed Pod")
 					}
 				}
-				t.Fatal("accepted GC missing confirmed Pod")
+				floor := ledger.phaseFloor
+				for _, rv := range []string{"993", "992", "991", "91"} {
+					pod.SetResourceVersion(rv)
+					setTestKubeletCPU(pod, "50m", "27m", "2026-12-01T00:02:00Z")
+					if rv == "91" {
+						setTestKubeletCPU(pod, "50m", "50m", "2026-12-01T00:00:00Z")
+					}
+					got, err = h.f.wire.observePhase(ctx)
+					stage, _ := diagnostic.admission.phaseSnapshot()
+					if got != nil || err != ErrFixtures || stage != "original-row-floor" || reads != 1 || ledger.phaseFloor != floor {
+						t.Fatal("second LIST change or regression", rv, stage, reads, err)
+					}
+				}
+				return
 			}
-			if got != nil || err != ErrFixtures || diagnostic.TypedMetadataSnapshot() == "" {
-				t.Fatal("unexpected observation", reads, err, diagnostic.TypedMetadataSnapshot(), diagnostic.PhaseFloorSnapshot())
+			wantReads, wantStage := 1, "owner-typed-metadata"
+			switch fault {
+			case "fixture-pod", "non-pod", "regression", "invalid":
+				wantReads = 0
+			case "list-race":
+				wantStage = "original-row-floor"
 			}
-			if fault == "gc-only" && reads != 1 {
-				t.Fatal("missing or unbounded Pod reread", reads)
+			stage, slot := diagnostic.admission.phaseSnapshot()
+			detail := diagnostic.TypedMetadataSnapshot()
+			if fault == "list-race" {
+				detail = diagnostic.PhaseFloorSnapshot()
+			}
+			if got != nil || err != ErrFixtures || reads != wantReads || stage != wantStage || slot != -1 || ledger.phaseFloor != nil || detail == "" {
+				t.Fatal("unexpected observation", stage, reads, err, diagnostic.TypedMetadataSnapshot(), diagnostic.PhaseFloorSnapshot())
 			}
 		})
+	}
+}
+
+func TestRuntimePodRawFieldOwnership(t *testing.T) {
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1", "kind": "Pod",
+		"metadata": map[string]any{"name": "runtime", "namespace": "arcade", "uid": "c0000000-0000-4000-8000-000000000002", "resourceVersion": "91"},
+	}}
+	setTestKubeletCPU(obj, "50m", "50m", "2026-12-01T00:00:00Z")
+	var pod corev1.Pod
+	if decodeServing(obj, &pod) != nil {
+		t.Fatal("invalid Pod")
+	}
+	const original = `{"f:status":{"f:resources":{"f:requests":{"f:memory":{}, ".":{}, "f:cpu":{}}},"f:conditions":{"k:{\"type\":\"Ready\"}":{".":{}}}}}`
+	pod.ManagedFields[0].FieldsV1.SetRawBytes([]byte(original))
+	report, ok := kubeletCPUReport(&pod)
+	key := resourceKeyFromObject(obj)
+	sealed, err := phaseRow(key, pod.UID, pod.ResourceVersion, &pod)
+	if !ok || err != nil {
+		t.Fatal("invalid sealed report", err)
+	}
+	ledger := fixtureLedger{podReports: map[types.UID]phasePodReport{pod.UID: report}}
+	pod.ResourceVersion = "992"
+	delete(pod.Status.Resources.Requests, corev1.ResourceCPU)
+	readCount := 0
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/namespaces/arcade/pods/runtime" {
+			t.Fatal("unexpected Pod request")
+		}
+		readCount++
+		body, err := json.Marshal(&pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(bytes.NewReader(body))}, nil
+	})
+	access := &HTTPAccess{base: &url.URL{Scheme: "https", Host: "example.test"}, client: &http.Client{Transport: attemptTransport{next: transport}}}
+	for _, changed := range []bool{false, true} {
+		raw := `{"f:status":{"f:conditions":{"k:{\"type\":\"Ready\"}":{".":{}}},"f:resources":{"f:requests":{".":{},"f:memory":{}}}}}`
+		if changed {
+			raw = strings.Replace(raw, "Ready", "Other", 1)
+		}
+		pod.ManagedFields[0].FieldsV1.SetRawBytes([]byte(raw))
+		phase := fixturePhaseBaseline{Rows: []fixtureWorldRow{sealed}}
+		if ledger.confirmRuntimePod(t.Context(), access, &phase, 0, sealed, fixtureGCMetadata(&pod)) == changed {
+			t.Fatal("incorrect FieldsV1 comparison", changed)
+		}
+	}
+	// A LIST can see the report before the GC read. Bind the whole GET
+	// to that LIST, then require an exact match on every subsequent pass.
+	setTestKubeletCPU(obj, "50m", "28m", "2026-12-01T00:01:00Z")
+	obj.SetResourceVersion("992")
+	var listed corev1.Pod
+	if decodeServing(obj, &listed) != nil {
+		t.Fatal("invalid LIST Pod")
+	}
+	listed.ManagedFields[0].FieldsV1.SetRawBytes([]byte(original))
+	base := fixturePhaseBaseline{Version: "admission-phase-v1", Rows: []fixtureWorldRow{sealed}}
+	account := func(floor fixturePhaseBaseline) fixturePhaseBaseline {
+		t.Helper()
+		row, err := phaseRow(key, listed.UID, listed.ResourceVersion, &listed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		phase := fixturePhaseBaseline{Version: floor.Version, Rows: []fixtureWorldRow{row}}
+		ledger.confirmListedPods(t.Context(), access, floor, &phase, map[types.UID]runtime.Object{listed.UID: &listed})
+		return phase
+	}
+	pod = *listed.DeepCopy()
+	pod.ResourceVersion = "993"
+	if samePhaseBaseline(base, account(base)) || readCount != 3 {
+		t.Fatal("accepted a racing GET", readCount)
+	}
+	pod.ResourceVersion = "992"
+	// Both requests restore to 50m. Only the listed 28m is admissible.
+	pod.Status.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("27m")
+	if samePhaseBaseline(base, account(base)) || readCount != 4 {
+		t.Fatal("accepted a changed GET", readCount)
+	}
+	pod = *listed.DeepCopy()
+	floor := account(base)
+	again := account(floor)
+	if !samePhaseBaseline(base, floor) || !samePhaseBaseline(base, again) || !samePhaseBaseline(floor, again) || again.Rows[0].ResourceVersion != "992" || readCount != 5 {
+		t.Fatal("did not preserve the confirmed LIST row", readCount)
+	}
+	for _, rv := range []string{"91", "991", "993"} {
+		listed.ResourceVersion = rv
+		pod = *listed.DeepCopy()
+		if samePhaseBaseline(floor, account(floor)) || readCount != 5 {
+			t.Fatal("reconfirmed a later LIST change", rv, readCount)
+		}
 	}
 }

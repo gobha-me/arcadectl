@@ -6,12 +6,16 @@ package installengine
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"reflect"
+	"strconv"
 
-	"github.com/gobha-me/arcadectl/internal/installstate"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	strictjson "sigs.k8s.io/json"
 )
 
 // The kubelet can reconcile the applied CPU request after readiness. Retain
@@ -23,6 +27,10 @@ type phasePodReport struct {
 	index   int
 }
 
+// Manager names are client-supplied, not authenticated identities. This
+// exception trusts the cluster's pods/status writers to report applied CPU
+// honestly. The manager and field set constrain the shape of that report.
+// A writer with those rights can imitate it.
 func kubeletCPUReport(pod *corev1.Pod) (phasePodReport, bool) {
 	if pod.Status.Resources == nil {
 		return phasePodReport{}, false
@@ -57,7 +65,7 @@ func (old phasePodReport) restore(pod *corev1.Pod) bool {
 		return false
 	}
 	var fields map[string]any
-	if json.Unmarshal(field.FieldsV1.GetRawBytes(), &fields) != nil {
+	if errs, err := strictjson.UnmarshalStrict(field.FieldsV1.GetRawBytes(), &fields); err != nil || len(errs) != 0 {
 		return false
 	}
 	path := []string{"f:status", "f:resources", "f:requests", "f:cpu"}
@@ -81,26 +89,99 @@ func (old phasePodReport) restore(pod *corev1.Pod) bool {
 	return true
 }
 
-// Only a live phase may resolve a split read. Refusal classifiers have no
-// reader. Bind the complete GET to the GC row, then compare the entire Pod
-// with the sealed LIST member. Neither input is modified.
-func (f *fixtureLedger) confirmRuntimePod(ctx context.Context, access *HTTPAccess, key installstate.Key, listed *corev1.Pod, observed metav1.ObjectMeta) bool {
-	if access == nil || listed == nil || key.APIVersion != "v1" || key.Kind != "Pod" || observed.ResourceVersion == "" || observed.ResourceVersion == listed.ResourceVersion {
+// FieldsV1 embeds raw JSON. LIST, GET and the reconstructed field set can
+// encode identical ownership trees in different orders. Canonicalize only
+// those trees on a private copy before hashing, retaining every key.
+func canonicalPhasePod(pod *corev1.Pod) (*corev1.Pod, error) {
+	copy := pod.DeepCopy()
+	for _, field := range copy.ManagedFields {
+		if field.FieldsV1 == nil {
+			continue
+		}
+		var fields map[string]any
+		if errs, err := strictjson.UnmarshalStrict(field.FieldsV1.GetRawBytes(), &fields); err != nil || len(errs) != 0 || fields == nil {
+			return nil, ErrFixtures
+		}
+		raw, err := json.Marshal(fields)
+		if err != nil {
+			return nil, err
+		}
+		field.FieldsV1.SetRawBytes(raw)
+	}
+	return copy, nil
+}
+
+type phasePodChange struct {
+	sealed, live fixtureWorldRow
+}
+
+func samePhaseRows(before, after fixturePhaseBaseline) bool {
+	if len(before.Rows) != len(after.Rows) || (before.Rows == nil) != (after.Rows == nil) {
 		return false
 	}
-	for _, entry := range f.document.Entries {
-		if entry.Key == key {
-			return false
+	for i, old := range before.Rows {
+		row := after.Rows[i]
+		if row != old {
+			change, ok := after.podChanges[old.UID]
+			if !ok || change.sealed != old || change.live != row {
+				return false
+			}
 		}
 	}
-	original, ok := kubeletCPUReport(listed)
-	if !ok {
+	return true
+}
+
+// Carry forward only completed confirmations. Leaving a differing row
+// unconfirmed makes the subsequent samePhaseBaseline check fail closed.
+func (f *fixtureLedger) confirmListedPods(ctx context.Context, access *HTTPAccess, floor fixturePhaseBaseline, phase *fixturePhaseBaseline, observed map[types.UID]runtime.Object) {
+	phase.podChanges = maps.Clone(floor.podChanges)
+	if access == nil || len(phase.Rows) != len(floor.Rows) {
+		return
+	}
+	for i, row := range phase.Rows {
+		old := floor.Rows[i]
+		if row == old || row.Key != old.Key || row.UID != old.UID || row.Key.Kind != "Pod" {
+			continue
+		}
+		pod, ok := observed[row.UID].(*corev1.Pod)
+		if !ok || !f.confirmRuntimePod(ctx, access, phase, i, old, fixtureGCMetadata(pod)) {
+			return
+		}
+	}
+}
+
+// Accept one observed transition per sealed Pod. RV gaps cannot count
+// intervening writes. A whole GET must match the changed LIST row or the
+// split GC metadata, and restoring just the report must recover the seal.
+// Only a complete pass publishes this candidate into the ledger floor.
+func (f *fixtureLedger) confirmRuntimePod(ctx context.Context, access *HTTPAccess, phase *fixturePhaseBaseline, index int, sealed fixtureWorldRow, observed metav1.ObjectMeta) bool {
+	original, ok := f.podReports[sealed.UID]
+	if !ok || access == nil || original.version != sealed.ResourceVersion || !fixtureRV(observed.ResourceVersion) {
 		return false
 	}
+	oldRV, err := strconv.ParseUint(original.version, 10, 64)
+	newRV, _ := strconv.ParseUint(observed.ResourceVersion, 10, 64)
+	if _, changed := phase.podChanges[sealed.UID]; err != nil || changed || newRV <= oldRV {
+		return false
+	}
+	key := sealed.Key
 	object, err := access.Serving().GetPod(ctx, key.Namespace, key.Name)
 	var fresh corev1.Pod
 	if err != nil || decodeServing(object, &fresh) != nil || fresh.APIVersion != key.APIVersion || fresh.Kind != key.Kind || !reflect.DeepEqual(fixtureGCMetadata(&fresh), observed) {
 		return false
 	}
-	return original.restore(&fresh) && reflect.DeepEqual(&fresh, listed)
+	live, err := phaseRow(key, fresh.UID, fresh.ResourceVersion, &fresh)
+	if err != nil || (phase.Rows[index] != sealed && phase.Rows[index] != live) || !original.restore(&fresh) {
+		return false
+	}
+	restored, err := phaseRow(key, fresh.UID, fresh.ResourceVersion, &fresh)
+	if err != nil || restored != sealed {
+		return false
+	}
+	if phase.podChanges == nil {
+		phase.podChanges = make(map[types.UID]phasePodChange)
+	}
+	phase.podChanges[sealed.UID] = phasePodChange{sealed, live}
+	phase.Rows[index] = live
+	return true
 }

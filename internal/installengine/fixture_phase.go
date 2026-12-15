@@ -255,7 +255,7 @@ func (w *fixtureWire) observePhaseLocked(ctx context.Context) (*fixturePhaseObse
 				return nil, ErrFixtures
 			}
 		}
-		phase, objects, err := f.accountPhaseWithAccounts(ctx, o, floor, time.Now().UTC(), accounts)
+		phase, objects, err := f.accountPhaseLive(ctx, a.prerequisites.access, o, floor, time.Now().UTC(), accounts)
 		if err == nil {
 			traceAdmissionPhase(ctx, admissionPhasePublicBefore, -1)
 			phase.Public, err = a.phasePublicInventory(ctx, request)
@@ -319,7 +319,7 @@ func (w *fixtureWire) observePhaseLocked(ctx context.Context) (*fixturePhaseObse
 			return nil, ErrFixtures
 		}
 		traceAdmissionPhase(ctx, admissionPhaseOwners, -1)
-		if f.phaseGCRowsWithAccountsTrace(ctx, a.prerequisites.access, o, live, gc, refreshed, accounts) != nil {
+		if f.phaseGCRowsWithAccountsTrace(ctx, a.prerequisites.access, &phase, o, live, gc, refreshed, accounts) != nil {
 			return nil, ErrFixtures
 		}
 		traceAdmissionPhase(ctx, admissionPhaseOwnerLocalClosing, -1)
@@ -429,6 +429,10 @@ func (f *fixtureLedger) accountPhaseTraced(ctx context.Context, o *installobserv
 }
 
 func (f *fixtureLedger) accountPhaseWithAccounts(ctx context.Context, o *installobserve.Observation, floor fixturePhaseBaseline, now time.Time, accounts *phaseServiceAccounts) (fixturePhaseBaseline, [fixtureMaxSlots]runtime.Object, error) {
+	return f.accountPhaseLive(ctx, nil, o, floor, now, accounts)
+}
+
+func (f *fixtureLedger) accountPhaseLive(ctx context.Context, access *HTTPAccess, o *installobserve.Observation, floor fixturePhaseBaseline, now time.Time, accounts *phaseServiceAccounts) (fixturePhaseBaseline, [fixtureMaxSlots]runtime.Object, error) {
 	floorDiagnostic := beginPhaseFloorDiagnostic(ctx)
 	var fixtures [fixtureMaxSlots]runtime.Object
 	zero := fixturePhaseBaseline{}
@@ -509,16 +513,6 @@ func (f *fixtureLedger) accountPhaseWithAccounts(ctx context.Context, o *install
 			if collection.kind == "ServiceAccount" {
 				continue // separately sealed whole rows, including signed Public
 			}
-			// Reconstruct the sealed row only for a kubelet CPU report. The
-			// unmodified current Pod still supplies storage, leader and GC checks.
-			if pod, ok := object.(*corev1.Pod); ok {
-				if original, found := f.podReports[pod.UID]; found && original.version != pod.ResourceVersion {
-					copy := pod.DeepCopy()
-					if original.restore(copy) {
-						object, m = copy, copy
-					}
-				}
-			}
 			row, err := phaseRow(key, m.GetUID(), m.GetResourceVersion(), object)
 			if err != nil {
 				traceAdmissionPhase(ctx, admissionPhaseRowShape, -1)
@@ -550,6 +544,7 @@ func (f *fixtureLedger) accountPhaseWithAccounts(ctx context.Context, o *install
 		phase.Leaders = append(phase.Leaders, leader)
 	}
 	sortFixtureWorlds(phase.Rows)
+	f.confirmListedPods(ctx, access, floor, &phase, observed)
 	if validationErr := phase.validate(o.Journal().Anchor().Namespace); validationErr != nil || !samePhaseBaseline(floor, phase) {
 		traceAdmissionPhase(ctx, admissionPhaseRowFloor, -1)
 		if validationErr != nil {
@@ -657,12 +652,12 @@ func (f *fixtureLedger) phaseGCRows(o *installobserve.Observation, objects [fixt
 }
 
 func (f *fixtureLedger) phaseGCRowsWithAccounts(o *installobserve.Observation, objects [fixtureMaxSlots]*unstructured.Unstructured, gc fixtureGCRows, refreshed map[installstate.Key]*coordinationv1.Lease, accounts *phaseServiceAccounts) error {
-	return f.phaseGCRowsWithAccountsTrace(nil, nil, o, objects, gc, refreshed, accounts)
+	return f.phaseGCRowsWithAccountsTrace(nil, nil, nil, o, objects, gc, refreshed, accounts)
 }
 
 // Closed, same-attempt diagnostics only. Neither a diagnostic nor an unsealed
 // projection supplies accepted observation, owner closure or mutation authority.
-func (f *fixtureLedger) phaseGCRowsWithAccountsTrace(ctx context.Context, access *HTTPAccess, o *installobserve.Observation, objects [fixtureMaxSlots]*unstructured.Unstructured, gc fixtureGCRows, refreshed map[installstate.Key]*coordinationv1.Lease, accounts *phaseServiceAccounts) error {
+func (f *fixtureLedger) phaseGCRowsWithAccountsTrace(ctx context.Context, access *HTTPAccess, phase *fixturePhaseBaseline, o *installobserve.Observation, objects [fixtureMaxSlots]*unstructured.Unstructured, gc fixtureGCRows, refreshed map[installstate.Key]*coordinationv1.Lease, accounts *phaseServiceAccounts) error {
 	recordMismatch := beginTypedMetadataDiagnostic(ctx)
 	traceAdmissionPhase(ctx, admissionPhaseOwnerBinding, -1)
 	if f == nil || !validFixtureRecipe(f.document) || gc == nil || gc.Journal() == nil || !gc.Journal().MatchesJournalBytes(f.document.Journal) || gc.Journal().ResourceVersion() != f.document.JournalResourceVersion {
@@ -735,8 +730,16 @@ func (f *fixtureLedger) phaseGCRowsWithAccountsTrace(ctx context.Context, access
 			wanted := fixtureGCMetadata(m)
 			observed := matches[0].Metadata
 			if !reflect.DeepEqual(observed, wanted) {
-				pod, _ := object.(*corev1.Pod)
-				if !f.confirmRuntimePod(ctx, access, key, pod, observed) {
+				confirmed := false
+				if phase != nil && key.Kind == "Pod" {
+					for i, row := range phase.Rows {
+						if row.Key == key && row.UID == m.GetUID() && row.ResourceVersion == m.GetResourceVersion() {
+							confirmed = f.confirmRuntimePod(ctx, access, phase, i, row, observed)
+							break
+						}
+					}
+				}
+				if !confirmed {
 					recordMismatch(collection.kind, observed, wanted)
 					return ErrFixtures
 				}
