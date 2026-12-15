@@ -123,3 +123,34 @@ func TestOptionClone(t *testing.T) {
 		t.Fatal("clone aliases metadata")
 	}
 }
+
+func TestOptionStringLimits(t *testing.T) {
+	d := optionFixture()
+	o := &d.Options.Supported[0]
+	o.Enum = make([]string, 64)
+	for i := range o.Enum {
+		o.Enum[i] = fmt.Sprintf("mode%d", i)
+	}
+	values, err := json.Marshal(o.Enum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := string(d.SettingsSchema)
+	d.SettingsSchema = []byte(strings.Replace(original, `["easy","hard"]`, string(values), 1))
+	if err := d.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	o.Enum = nil
+	o.Maximum = 1
+	for _, min := range []int{0, 1} {
+		o.Minimum = min
+		bounds := `"maxLength":1`
+		if min == 1 {
+			bounds += `,"minLength":1`
+		}
+		d.SettingsSchema = []byte(strings.Replace(original, `"enum":["easy","hard"]`, bounds, 1))
+		if err := d.Validate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

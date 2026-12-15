@@ -4,6 +4,7 @@
 package factorio
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/gobha-me/arcadectl/internal/platform/game"
@@ -53,6 +54,18 @@ func TestOptionInventoryAndRenderBytes(t *testing.T) {
 		files, err := d.RenderSettingsFiles([]byte(tc.input))
 		if err != nil || len(files) != 1 || string(files[0].Contents) != tc.want {
 			t.Fatalf("render: %s %v", files, err)
+		}
+	}
+}
+
+func TestRejectTrailingSettings(t *testing.T) {
+	for _, tc := range []struct{ suffix, want string }{
+		{" {}", "must contain one JSON value"},
+		{" {", "decode trailing Factorio settings"},
+	} {
+		_, err := Definition().RenderSettingsFiles([]byte(`{"name":"Factory","visibility":"private"}` + tc.suffix))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("want %q, got %v", tc.want, err)
 		}
 	}
 }
