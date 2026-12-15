@@ -129,18 +129,26 @@ func TestUI(t *testing.T) {
 	if body := check("HEAD", "/", "", 200); body != "" {
 		t.Error("HEAD returned content")
 	}
-	f.mu.Lock()
-	f.listFailure = integrationRawCanary + " " + f.auth.credential.Token + " " + f.credentialFile
-	f.mu.Unlock()
-	body := check("GET", "/", "", 502)
-	for _, part := range []string{"<main>", "<h1>", "<code>unavailable</code>", "Check the API"} {
-		if !strings.Contains(body, part) {
-			t.Errorf("error page missing %q", part)
+	// The client rejects reflected credentials before decoding the API error.
+	for _, tc := range []struct {
+		action, wantCode string
+	}{
+		{integrationRawCanary + " " + f.credentialFile, "unavailable"},
+		{integrationRawCanary + " " + f.auth.credential.Token + " " + f.credentialFile, "invalid_response"},
+	} {
+		f.mu.Lock()
+		f.listFailure = tc.action
+		f.mu.Unlock()
+		body := check("GET", "/", "", 502)
+		for _, part := range []string{"<main>", "<h1>", "<code>" + tc.wantCode + "</code>", "Check the API"} {
+			if !strings.Contains(body, part) {
+				t.Errorf("%s error page missing %q", tc.wantCode, part)
+			}
 		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !slices.Equal(f.requests, []string{"GET /v1/servers", "GET /v1/servers", "GET /v1/servers"}) {
+	if !slices.Equal(f.requests, []string{"GET /v1/servers", "GET /v1/servers", "GET /v1/servers", "GET /v1/servers"}) {
 		t.Error("expected one GET /v1/servers per accepted request and no other calls")
 	}
 }
