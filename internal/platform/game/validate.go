@@ -35,6 +35,8 @@ const ConfigurationVolumeName = "arcadectl-configuration"
 const (
 	platformMountRoot          = "/arcadectl"
 	maxRecoveryMountPathLength = 256 // DataPathIdentity.MountPath MaxLength
+	maxPlayerEndpoints         = 16
+	maxPersistentPaths         = 16
 	maxVersionLength           = 64
 	maxVersionPattern          = 256
 	maxTagPrefix               = 64
@@ -179,7 +181,7 @@ func validateEndpoints(endpoints []Endpoint, readiness string, readinessMode Rea
 		port     uint16
 	}
 	ports := make(map[portKey]string, len(endpoints))
-	hasPlayerEndpoint := false
+	playerCount := 0
 	for _, endpoint := range endpoints {
 		if !namePattern.MatchString(endpoint.Name) {
 			return fmt.Errorf("endpoint %q must have a lowercase DNS-label name", endpoint.Name)
@@ -203,14 +205,17 @@ func validateEndpoints(endpoints []Endpoint, readiness string, readinessMode Rea
 		ports[key] = endpoint.Name
 		switch endpoint.Scope {
 		case ScopePlayer:
-			hasPlayerEndpoint = true
+			playerCount++
+			if playerCount > maxPlayerEndpoints {
+				return fmt.Errorf("a definition may declare at most %d player endpoints", maxPlayerEndpoints)
+			}
 		case ScopeAdmin, ScopeInternal:
 		default:
 			return fmt.Errorf("endpoint %q has unsupported scope %q", endpoint.Name, endpoint.Scope)
 		}
 		names[endpoint.Name] = endpoint
 	}
-	if !hasPlayerEndpoint {
+	if playerCount == 0 {
 		return errors.New("at least one player endpoint is required")
 	}
 	if readiness == "" {
@@ -246,6 +251,9 @@ func validateEndpoints(endpoints []Endpoint, readiness string, readinessMode Rea
 }
 
 func validatePersistentPaths(paths []PersistentPath, recovery bool) error {
+	if len(paths) > maxPersistentPaths {
+		return fmt.Errorf("a definition may declare at most %d persistent paths", maxPersistentPaths)
+	}
 	names := make(map[string]struct{}, len(paths))
 	mounts := make([]string, 0, len(paths))
 	for _, persistentPath := range paths {
