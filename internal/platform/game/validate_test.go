@@ -286,3 +286,41 @@ func TestDefinitionPlayerEndpointLimit(t *testing.T) {
 		t.Fatalf("17 player endpoints: got %v, want player endpoint limit error", err)
 	}
 }
+
+func TestConfigurationDestinationComponentBytes(t *testing.T) {
+	t.Parallel()
+
+	ascii := strings.Repeat("a", 255)
+	multibyte := strings.Repeat("é", 127) + "a"
+	for _, tc := range []struct {
+		name      string
+		component string
+		tooLong   bool
+	}{
+		{"ASCII 255", ascii, false},
+		{"ASCII 256", ascii + "a", true},
+		{"UTF-8 255", multibyte, false},
+		{"UTF-8 256", multibyte + "a", true},
+	} {
+		for _, location := range []struct{ name, suffix string }{
+			{"filename", ""},
+			{"directory", "/nested/server.conf"},
+		} {
+			t.Run(location.name+"/"+tc.name, func(t *testing.T) {
+				d := validDefinition()
+				d.ConfigurationTargets[0].MountPath = "/srv/world/config/" + tc.component + location.suffix
+				err := d.Validate()
+				if !tc.tooLong {
+					if err != nil {
+						t.Fatalf("valid destination rejected: %v", err)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), "server-config") ||
+					!strings.Contains(err.Error(), "255 bytes") || len(err.Error()) > 200 {
+					t.Fatalf("expected bounded target and component limit diagnostic, got %v", err)
+				}
+			})
+		}
+	}
+}
