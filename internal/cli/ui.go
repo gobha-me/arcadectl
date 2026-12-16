@@ -43,12 +43,21 @@ func (app *application) uiCommand() *cobra.Command {
 		defer listener.Close()
 		host := listener.Addr().String()
 		server := &http.Server{
-			Handler:           uiHandler(host, app.timeout, client.Read),
-			ReadHeaderTimeout: 5 * time.Second,
-			IdleTimeout:       30 * time.Second,
-			BaseContext:       func(net.Listener) context.Context { return cmd.Context() },
+			DisableGeneralOptionsHandler: true,
+			Handler:                      uiHandler(host, app.timeout, client.Read),
+			ReadHeaderTimeout:            5 * time.Second,
+			IdleTimeout:                  30 * time.Second,
+			BaseContext:                  func(net.Listener) context.Context { return cmd.Context() },
 		}
-		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "http://%s/\n", host); err != nil {
+		url := "http://" + host + "/"
+		if app.output == "json" {
+			if err := app.emit(struct {
+				Version string `json:"version"`
+				URL     string `json:"url"`
+			}{"v1", url}); err != nil {
+				return err
+			}
+		} else if _, err := fmt.Fprintln(cmd.OutOrStdout(), url); err != nil {
 			return failure("local_io", 1)
 		}
 		stop := context.AfterFunc(cmd.Context(), func() { _ = server.Close() })
@@ -82,7 +91,7 @@ func uiHandler(host string, timeout time.Duration, read func(context.Context, st
 		case r.Host != host:
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
-		case r.URL.EscapedPath() != "/":
+		case r.URL.EscapedPath() != "/" && !(r.Method == http.MethodOptions && r.RequestURI == "*"):
 			http.NotFound(w, r)
 			return
 		case r.Method != http.MethodGet && r.Method != http.MethodHead:

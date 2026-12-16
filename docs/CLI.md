@@ -65,6 +65,10 @@ The command verifies the selected context once at startup. Each page load
 reads the current server list from the API. Refresh to update the read-only
 view and press Ctrl+C in the terminal to stop serving it.
 
+Use `arcadectl ui --output json` to read the listener URL from a single
+startup record such as `{"version":"v1","url":"http://127.0.0.1:8080/"}`.
+The page itself always serves HTML.
+
 The default `127.0.0.1:0` selects a free port. To choose a port, use
 `arcadectl ui --listen 127.0.0.1:8080`. Only numeric loopback addresses are
 accepted. Other users on the same machine can access the page while it runs,

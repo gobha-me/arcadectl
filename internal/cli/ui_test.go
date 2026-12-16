@@ -6,6 +6,7 @@ package cli_test
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,6 +35,16 @@ func TestUIRejectsUnsafeListen(t *testing.T) {
 }
 
 func TestUI(t *testing.T) {
+	t.Run("human", func(t *testing.T) { testUI(t, false) })
+	t.Run("json", func(t *testing.T) { testUI(t, true) })
+}
+
+func testUI(t *testing.T, jsonOutput bool) {
+	t.Helper()
+	args := []string{"ui"}
+	if jsonOutput {
+		args = append(args, "--output", "json")
+	}
 	f := newIntegrationFixture(t)
 	f.mu.Lock()
 	f.requests = nil // Exclude the fixture's login.
@@ -43,7 +54,7 @@ func TestUI(t *testing.T) {
 	done := make(chan int, 1)
 	go func() {
 		defer writer.Close()
-		done <- cli.Run(ctx, []string{"ui"}, cli.Options{ConfigDir: f.config, StateDir: f.state, Out: writer, Err: io.Discard})
+		done <- cli.Run(ctx, args, cli.Options{ConfigDir: f.config, StateDir: f.state, Out: writer, Err: io.Discard})
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -60,6 +71,13 @@ func TestUI(t *testing.T) {
 	}
 	url := strings.TrimSpace(line)
 	f.assertSafe(t, url)
+	if jsonOutput {
+		var startup map[string]string
+		if err := json.Unmarshal([]byte(line), &startup); err != nil || len(startup) != 2 || startup["version"] != "v1" {
+			t.Fatal("expected a v1 JSON startup record with the listener URL")
+		}
+		url = startup["url"]
+	}
 	if !strings.HasPrefix(url, "http://127.0.0.1:") {
 		t.Fatal("expected a loopback URL")
 	}
@@ -73,10 +91,11 @@ func TestUI(t *testing.T) {
 	client := &http.Client{Timeout: 5 * time.Second}
 	check := func(method, path, host string, status int) string {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, method, url+path, nil)
+		req, err := http.NewRequestWithContext(ctx, method, url, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
+		req.URL.Path = path
 		if host != "" {
 			req.Host = host
 		}
@@ -112,6 +131,9 @@ func TestUI(t *testing.T) {
 	for _, method := range []string{"POST", "PUT", "DELETE", "OPTIONS"} {
 		check(method, "/", "", 405)
 	}
+	check("OPTIONS", "*", "", 405)
+	check("OPTIONS", "*", "example.org", 403)
+	check("GET", "*", "", 404)
 	for _, path := range []string{"/v1/servers", "/x"} {
 		check("GET", path, "", 404)
 	}
