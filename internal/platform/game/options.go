@@ -9,10 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"reflect"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -73,7 +73,8 @@ var optionID = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,62}$`)
 var release = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
 
 func optionText(s string) bool {
-	return len(s) <= 256 && strings.TrimSpace(s) != "" && utf8.ValidString(s) && !strings.ContainsAny(s, "\x00\r\n")
+	return len(s) <= 256 && strings.TrimSpace(s) != "" && utf8.ValidString(s) &&
+		!strings.ContainsAny(s, "\x00\r\n\v\f\u0085\u2028\u2029")
 }
 
 func (d Definition) validateOptions(root map[string]any, schema *jsonschema.Schema) error {
@@ -191,22 +192,21 @@ func (o Option) validInterval(d Definition) bool {
 // cannot be silently discarded. Preserve exact JSON numbers in the comparison.
 func (o Option) constraints(property any) error {
 	want := map[string]any{"type": o.Type}
-	min, max := json.Number(strconv.Itoa(o.Minimum)), json.Number(strconv.Itoa(o.Maximum))
 	if o.Minimum > o.Maximum {
 		return errors.New("invalid bounds")
 	}
 	switch o.Type {
 	case "integer":
-		want["minimum"], want["maximum"] = min, max
+		want["minimum"], want["maximum"] = o.Minimum, o.Maximum
 	case "string":
 		if len(o.Enum) == 0 {
 			if o.Minimum < 0 || o.Maximum < 1 {
 				return errors.New("invalid string bounds")
 			}
 			if o.Minimum != 0 {
-				want["minLength"] = min
+				want["minLength"] = o.Minimum
 			}
-			want["maxLength"] = max
+			want["maxLength"] = o.Maximum
 		}
 	case "boolean":
 	default:
@@ -228,8 +228,23 @@ func (o Option) constraints(property any) error {
 	if (len(o.Enum) > 0 || o.Type == "boolean") && (o.Minimum != 0 || o.Maximum != 0) {
 		return errors.New("unexpected bounds")
 	}
-	if !reflect.DeepEqual(want, property) {
+	got, ok := property.(map[string]any)
+	if !ok || !maps.EqualFunc(want, got, sameConstraint) {
 		return errors.New("constraints disagree with schema")
 	}
 	return nil
+}
+
+func sameConstraint(want, got any) bool {
+	bound, ok := want.(int)
+	if !ok {
+		return reflect.DeepEqual(want, got)
+	}
+	// Compare JSON numbers by value without rounding fractional mismatches.
+	n, ok := got.(json.Number)
+	if !ok {
+		return false
+	}
+	value, ok := new(big.Rat).SetString(n.String())
+	return ok && value.Cmp(big.NewRat(int64(bound), 1)) == 0
 }
