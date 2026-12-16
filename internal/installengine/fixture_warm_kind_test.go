@@ -196,16 +196,27 @@ func proveKindWarmFixtureRecipe(t *testing.T, recipe string) {
 			phaseRead := func(previous *fixturePhaseObservation, requireRenewal bool) *fixturePhaseObservation {
 				t.Helper()
 				var accepted *fixturePhaseObservation
+				var diagnostic warmPhaseReadDiagnostic
+				var poll int // RF94-LOCAL-ONLY
 				if wait.PollUntilContextTimeout(ctx, 200*time.Millisecond, 90*time.Second, true, func(ctx context.Context) (bool, error) {
-					fresh, err := wire.observePhase(ctx)
+					poll++ // RF94-LOCAL-ONLY
+					fresh, err := wire.observePhaseAttributed(ctx, &diagnostic)
 					if err != nil {
+						t.Logf("rf94-poll ts=%s poll=%d retryable_err=%q", time.Now().UTC().Format(time.RFC3339Nano), poll, err.Error()) // RF94-LOCAL-ONLY
 						return false, nil
 					}
-					if len(fresh.phase.Leaders) != 2 || !samePhaseBaseline(initial.baseline, fresh.phase) {
+					t.Logf("rf94-poll ts=%s poll=%d observe_ok", time.Now().UTC().Format(time.RFC3339Nano), poll) // RF94-LOCAL-ONLY
+					if len(fresh.phase.Leaders) != 2 {
+						diagnostic.record(phaseGateLeaders, nil)
+						return false, ErrFixtures
+					}
+					if !samePhaseBaseline(initial.baseline, fresh.phase) {
+						diagnostic.record(phaseGateBaseline, nil)
 						return false, ErrFixtures
 					}
 					if previous != nil {
 						if !samePhaseBaseline(previous.phase, fresh.phase) {
+							diagnostic.record(phaseGateBaseline, nil)
 							return false, ErrFixtures
 						}
 						for index, leader := range fresh.phase.Leaders {
@@ -215,9 +226,12 @@ func proveKindWarmFixtureRecipe(t *testing.T, recipe string) {
 							oldRenew, oldRenewErr := time.Parse(time.RFC3339Nano, old.RenewTime)
 							freshRenew, freshRenewErr := time.Parse(time.RFC3339Nano, leader.RenewTime)
 							if oldErr != nil || freshErr != nil || oldRenewErr != nil || freshRenewErr != nil {
+								diagnostic.record(phaseGateLeaders, nil)
 								return false, ErrFixtures
 							}
 							if requireRenewal && (freshRV <= oldRV || !freshRenew.After(oldRenew)) {
+								t.Logf("rf94-poll ts=%s poll=%d renewal_pending leader=%d oldRV=%d freshRV=%d", time.Now().UTC().Format(time.RFC3339Nano), poll, index, oldRV, freshRV) // RF94-LOCAL-ONLY
+								diagnostic.record(phaseGateLeaders, nil)
 								return false, nil
 							}
 						}
@@ -226,7 +240,7 @@ func proveKindWarmFixtureRecipe(t *testing.T, recipe string) {
 					return true, nil
 				}) != nil || accepted == nil {
 					phaseUnproved = true
-					t.Fatal("complete original phase did not converge with both renewing native leaders")
+					t.Fatal(warmPhaseReadFailureMessage(&diagnostic))
 				}
 				return accepted
 			}
