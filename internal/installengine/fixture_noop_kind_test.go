@@ -98,17 +98,32 @@ func proveKindFixedNoopReplies(t *testing.T, ctx context.Context, wire *fixtureW
 		if err != nil || !discoveredPermission(discovery, permission) || authorizer == nil || authorizer.authorize(ctx, permission.spec) != nil || !unchanged() {
 			return nil, ErrFixtures
 		}
+		probeCtx := ctx
+		var diagnostic *d1ProbeCapture
+		marker := d1V2LogMarker(ctx)
+		if marker != nil && item.slot == fixtureCancelledDestroy && item.operation == probeUpdateOperation && item.actor == 0 && f.document.DestroySeed == nil {
+			probeCtx, diagnostic = d1ProbeContext(ctx)
+			marker.since = diagnostic.started
+		}
 		t.Logf("checking fixed no-op slot=%d operation=%d actor=%d", item.slot, item.operation, item.actor)
 		var replyErr error
 		var reply = original.DeepCopy()
 		if item.actor == 0 {
-			reply, replyErr = access.probeOperation(ctx, item.operation, original.DeepCopy(), "", "", "")
+			reply, replyErr = access.probeOperation(probeCtx, item.operation, original.DeepCopy(), "", "", "")
 		} else {
 			reply, replyErr = wire.actors.probe(ctx, item.actor, item.operation, original.DeepCopy(), "", "", "")
 		}
+		if diagnostic != nil {
+			diagnostic.recordProbeReturn()
+		}
 		// Reprove every original and the whole domain even on refusal/uncertainty.
 		after, phaseErr := wire.observePhaseLocked(ctx)
-		if phaseErr != nil || after == nil || !samePhaseBaseline(before.phase, after.phase) || !reflect.DeepEqual(before.objects, after.objects) || !unchanged() || replyErr != nil {
+		phaseRefused := phaseErr != nil || after == nil || !samePhaseBaseline(before.phase, after.phase) || !reflect.DeepEqual(before.objects, after.objects) || !unchanged()
+		if phaseRefused || replyErr != nil {
+			if diagnostic != nil {
+				marker.seen = true
+				t.Log(diagnostic.line(replyErr, phaseRefused, false))
+			}
 			return nil, ErrFixtures
 		}
 		if item.slot == fixturePlainPod {
@@ -117,6 +132,10 @@ func proveKindFixedNoopReplies(t *testing.T, ctx context.Context, wire *fixtureW
 			err = f.validateFixtureUnchangedUpdate(item.slot, original, reply, &before.phase, time.Now().UTC())
 		}
 		if err != nil {
+			if diagnostic != nil {
+				marker.seen = true
+				t.Log(diagnostic.line(nil, false, true))
+			}
 			return nil, ErrFixtures
 		}
 		previous = after

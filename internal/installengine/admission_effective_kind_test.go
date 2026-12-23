@@ -85,6 +85,10 @@ func proveKindAdmissionMatrix(t *testing.T, recipe string) {
 					}
 					t.Log("running all 55 production cases, persistent setups, original-only cleanup and retirement")
 					trace := &admissionTrace{}
+					var diagnostic *d1HostedWarm
+					if recipe == fixtureRecipeV2 && profile.id == installrender.Profile137 && warm {
+						diagnostic = d1ObserveWarm(access, trace, plan.Namespace())
+					}
 					traced := context.WithValue(ctx, admissionTraceKey{}, trace)
 					var matrixErr error
 					if recipe == fixtureRecipeV3 {
@@ -94,6 +98,9 @@ func proveKindAdmissionMatrix(t *testing.T, recipe string) {
 						matrixErr = admission.VerifyEffective(traced, request)
 					}
 					if matrixErr != nil {
+						if diagnostic != nil {
+							t.Log(diagnostic.projection())
+						}
 						t.Fatalf("full matrix driver refused: %s", kindAdmissionMatrixFailureSummary(trace))
 					}
 					retirement, err := engine.readFixtureRetirement(snapshot.Anchor())

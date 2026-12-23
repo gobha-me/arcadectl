@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
 )
 
 // Certify actual normal signed-controller cancellation/seed bookkeeping, keeping the
@@ -77,13 +78,25 @@ func proveKindWarmFixtureRecipe(t *testing.T, recipe string) {
 	for index, profile := range []struct{ id, node string }{{installrender.Profile135, targetKind135}, {installrender.Profile137, targetKind137}} {
 		bodyComplete := false
 		success := t.Run(profile.id, func(t *testing.T) {
-			images := targetKindFixtureImages
+			var ctx context.Context
+			var config *rest.Config
+			var node *gcOwnedKindNode
+			var apiImage, controllerImage string
 			if recipe == fixtureRecipeV2 {
-				images = targetKindFixtureImagesV2
+				var current installpackage.Images
+				ctx, config, current, _, node = targetKindFixtureImagesWithOwnedNode(t, profile.node, true, true, false, false, false)
+				apiImage, controllerImage = current.API, current.Controller
+			} else {
+				ctx, config, apiImage, controllerImage = targetKindFixtureImages(t, profile.node, true)
 			}
-			ctx, config, apiImage, controllerImage := images(t, profile.node, true)
 			plan := fixturePlanImages(t, "isolated-install", profile.id, installpackage.Images{Controller: controllerImage, API: apiImage})
 			access, engine, store, snapshot, _ := targetKindInstallation(t, ctx, config, plan, true)
+			var diagnostic *d1HostedLogs
+			if recipe == fixtureRecipeV2 {
+				diagnostic = &d1HostedLogs{since: time.Now()}
+				ctx = context.WithValue(ctx, d1HostedLogKey{}, diagnostic)
+				d1ObserveProbeTransport(access.client)
+			}
 			p, err := NewClusterPrerequisites(engine, access)
 			if err != nil {
 				t.Fatal("original warm prerequisites unavailable")
@@ -377,6 +390,7 @@ func proveKindWarmFixtureRecipe(t *testing.T, recipe string) {
 				stablePhase, err = proveKindFixedNoopReplies(t, ctx, wire, access, stablePhase)
 				if err != nil {
 					phaseUnproved = true
+					d1V2Tails(t, ctx, config, node, plan.Namespace(), diagnostic)
 					t.Fatal("fixed original no-op endpoint or complete surrounding phase refused; requiring owned Kind teardown")
 				}
 				stablePhase, err = proveKindFixedPositiveDeltas(t, ctx, wire, access, stablePhase)
