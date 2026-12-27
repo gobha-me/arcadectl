@@ -112,6 +112,8 @@ type Client struct {
 	now              func() time.Time
 	dial             func(context.Context, string, string) (net.Conn, error)
 	peerSHA256       [32]byte
+
+	uiCredential bool
 }
 
 var labelPattern = regexp.MustCompile("^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")
@@ -302,6 +304,9 @@ func (c *Client) Read(ctx context.Context, path string, out any) (string, error)
 	}
 	status, header, body, e := c.request(ctx, "GET", path, nil, "", Conditional{}, responseLimit(route.ResponseSchema), false)
 	if e != nil {
+		if c.uiCredential && status == http.StatusUnauthorized {
+			return "", &Error{Code: "unauthenticated", HTTPStatus: status}
+		}
 		return "", e
 	}
 	if status != 200 {
@@ -400,21 +405,38 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 		c.mu.Unlock()
 		return 0, nil, nil, problem("context_unavailable")
 	}
-	if !c.now().Before(c.credential.ExpiresAt) {
+	// A projected UI bearer has no local expiry until its identity is verified.
+	bootstrap := c.uiCredential && c.credential.ExpiresAt.IsZero() &&
+		!mutation && method == http.MethodGet && path == "/v1/auth/self"
+	if !bootstrap && !c.now().Before(c.credential.ExpiresAt) {
 		c.mu.Unlock()
 		return 0, nil, nil, problem("credential_expired")
 	}
 	token, config, roots, dial, peerSHA256 := c.credential.Token, c.config, c.roots, c.dial, c.peerSHA256
+	now := c.now
+	var requestExpiry time.Time
+	if c.uiCredential && !bootstrap {
+		requestExpiry = c.credential.ExpiresAt
+	}
 	c.mu.Unlock()
+	if !requestExpiry.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, requestExpiry)
+		defer cancel()
+	}
 	// Fresh HTTP/1 connection and a non-replayable body prevent implicit Go
 	// transport retries of mutations carrying Idempotency-Key.
 	transport := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 10 * time.Second}).DialContext, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: config.TLSServerName, NextProtos: []string{"http/1.1"}}, TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}, ForceAttemptHTTP2: false, DisableKeepAlives: true, DisableCompression: true, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 15 * time.Second, MaxResponseHeaderBytes: 8192}
 	if dial != nil {
 		transport.DialContext = dial
 	}
-	if peerSHA256 != ([32]byte{}) {
+	if peerSHA256 != ([32]byte{}) || !requestExpiry.IsZero() {
 		transport.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
-			if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 || sha256.Sum256(state.PeerCertificates[0].Raw) != peerSHA256 {
+			if !requestExpiry.IsZero() && !now().Before(requestExpiry) {
+				return problem("credential_expired")
+			}
+			if peerSHA256 != ([32]byte{}) && (len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
+				sha256.Sum256(state.PeerCertificates[0].Raw) != peerSHA256) {
 				return problem("tls_unavailable")
 			}
 			return nil
@@ -448,6 +470,9 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 	}
 	response, e := httpClient.Do(request)
 	if e != nil {
+		if !requestExpiry.IsZero() && !now().Before(requestExpiry) {
+			return 0, nil, nil, problem("credential_expired")
+		}
 		return 0, nil, nil, requestFailure(e, mutation)
 	}
 	defer response.Body.Close()

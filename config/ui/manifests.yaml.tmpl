@@ -1,0 +1,166 @@
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: arcadectl-ui
+  namespace: arcadectl-system
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: arcadectl-ui
+  namespace: arcadectl-system
+  labels:
+    app.kubernetes.io/name: arcadectl-ui
+    app.kubernetes.io/part-of: arcadectl
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: arcadectl-ui
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: arcadectl-ui
+        app.kubernetes.io/part-of: arcadectl
+    spec:
+      serviceAccountName: arcadectl-ui
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: ui
+        image: @@UI_IMAGE@@
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+        ports:
+        - name: http
+          containerPort: 8080
+        - name: health
+          containerPort: 8081
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: "1"
+            memory: 256Mi
+        env:
+        - name: GOMAXPROCS
+          value: "2"
+        - name: GOMEMLIMIT
+          value: 192MiB
+        - name: ARCADECTL_UI_HOST
+          value: @@UI_HOST@@
+        - name: ARCADECTL_UI_LISTEN
+          value: ":8080"
+        - name: ARCADECTL_UI_HEALTH_LISTEN
+          value: ":8081"
+        - name: ARCADECTL_UI_API_ORIGIN
+          value: "https://arcadectl-api.arcadectl-system.svc"
+        - name: ARCADECTL_UI_API_TLS_NAME
+          value: @@API_TLS_NAME@@
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: health
+          periodSeconds: 2
+          timeoutSeconds: 1
+        livenessProbe:
+          httpGet:
+            path: /livez
+            port: health
+          periodSeconds: 10
+          timeoutSeconds: 1
+        volumeMounts:
+        - name: credential
+          mountPath: /var/run/arcadectl-ui/credential
+          readOnly: true
+        - name: ca
+          mountPath: /var/run/arcadectl-ui/trust
+          readOnly: true
+      volumes:
+      - name: credential
+        secret:
+          secretName: arcadectl-admin-credential
+          defaultMode: 0440
+          items:
+          - key: token
+            path: token
+      - name: ca
+        configMap:
+          name: @@UI_CA_CONFIGMAP@@
+          items:
+          - key: ca.crt
+            path: ca.crt
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: arcadectl-ui
+  namespace: arcadectl-system
+  annotations:
+    metallb.io/address-pool: primary-pool
+    metallb.io/loadBalancerIPs: @@UI_HOST@@
+spec:
+  type: LoadBalancer
+  allocateLoadBalancerNodePorts: false
+  externalTrafficPolicy: Local
+  loadBalancerSourceRanges:
+@@SERVICE_RANGES@@
+  selector:
+    app.kubernetes.io/name: arcadectl-ui
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+    protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: arcadectl-ui
+  namespace: arcadectl-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: arcadectl-ui
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+@@POLICY_RANGES@@
+    ports:
+    - port: 8080
+      protocol: TCP
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: arcadectl-api
+    ports:
+    - port: 8443
+      protocol: TCP
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          @@DNS_LABEL_KEY@@: @@DNS_LABEL_VALUE@@
+    ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP

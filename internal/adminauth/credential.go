@@ -136,6 +136,9 @@ func generateUUID() (string, error) {
 	return encoded[0:8] + "-" + encoded[8:12] + "-" + encoded[12:16] + "-" + encoded[16:20] + "-" + encoded[20:32], nil
 }
 
+// ValidCredentialID reports whether id has the generated credential ID format.
+func ValidCredentialID(id string) bool { return uuidPattern.MatchString(id) }
+
 // TokenDigest returns the lowercase SHA-256 digest used by verifier bundles.
 func TokenDigest(token string) string {
 	digest := sha256.Sum256([]byte(token))
