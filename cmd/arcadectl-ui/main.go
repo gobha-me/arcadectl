@@ -80,7 +80,10 @@ func newServers(config options) (*http.Server, *http.Server, error) {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	quietLogger := log.New(io.Discard, "", 0)
-	pages := webui.NewHandler(reader, config.allowedHost)
+	pages, err := webui.NewHandler(reader, config.allowedHost)
+	if err != nil {
+		return nil, nil, errors.New("unable to initialize UI forms")
+	}
 	ui := &http.Server{
 		Addr: config.listen,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

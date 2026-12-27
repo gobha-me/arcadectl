@@ -1,4 +1,4 @@
-# Read-only API views
+# Server and operation views
 
 `RenderServerList` and `RenderOperationList` accept administrator API DTOs and
 write passive HTML using `html/template`. They open no connections and perform
@@ -22,5 +22,6 @@ Neither rendering nor sorting changes the caller's list.
 
 The DOM tests use the existing `golang.org/x/net/html` dependency to check the
 landmarks, columns, ordering, private-field omissions and contextual escaping.
-This is structural accessibility coverage; it is not a browser/screen-reader
-audit. Serving, navigation, receipt details and controls are separate slices.
+This is structural accessibility coverage. The internal `arcadectl-ui`
+handler also serves server detail, operation detail, and the fixed lifecycle
+forms described in [the UI contract](../../docs/UI.md).

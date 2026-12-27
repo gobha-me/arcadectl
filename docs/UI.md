@@ -1,6 +1,6 @@
 # UI action contract
 
-The future UI is a client of the authenticated [admin API](ADMIN_API.md). Its
+The UI is a client of the authenticated [admin API](ADMIN_API.md). Its
 mutating controls may call only the routes in the ordered
 [`uicontract.Actions()` table](../internal/uicontract/actions.go). The contract
 tests compare each method, path and authenticated action with
@@ -40,22 +40,47 @@ must never show the confirm route as a standalone action or synthesize, reuse or
 skip the challenge. Follow [DESTROY.md](DESTROY.md) for expiry, identity and backup
 gates. No control offers the no-backup override.
 
-Not decided here: auth/session model, forms (blocked on #30), CSRF design or
-game-option discovery. Read-only rendering (#166) and serving (#167) do not depend
-on this table. Future forms must preserve the existing server-side authorization
-and two-step destruction contract rather than add a second backend or direct
-Kubernetes access.
+The internal v1 UI implements Create, Start, Stop and retain-only Delete. The
+other table entries document the API contract for future work.
 
-## Read-only UI server
+## Internal UI server
 
-`arcadectl-ui` serves the server list at `/` and the operation list at
-`/operations`. It connects to the administrator API over verified HTTPS with
-a server-owned projected token. The browser request authority must match the
-configured value exactly, including the port when the browser sends one.
+`arcadectl-ui` serves the server list at `/`, individual server pages at
+`/servers/{name}`, and operation status at `/operations` and
+`/operations/{operationID}`. It connects to the separate administrator API over
+verified HTTPS with a server-owned projected token. The browser request Host
+must match the configured authority exactly, including a non-default port.
+`arcadectl ui` remains the separate loopback-only status command.
+
+Create accepts a server name and uses the compiled-in Factorio preset. It
+requests version `2.0.76` through the curated API image resolver, and deploys
+to `Running` in a single Create operation. It requests `100m` CPU and
+`256Mi` memory, limits them to `1` CPU and
+`1Gi`, and uses `1Gi` of world storage with the installation's default storage
+class. The preset uses Factorio LAN visibility. Join using the observed player
+Service address and UDP port `34197` after the current server generation is
+Ready. The installation's internal address allocation and network controls
+remain prerequisites.
+
+Start, Stop and Delete use the exact server ETag from the server detail read.
+Delete requires typing the server name and invokes decommission, which keeps
+the world PVC. Record the successful decommission operation ID for retained
+world recovery. The v1 UI has no world-destruction controls.
+
+Forms require POST, a single exact `Origin` of `http://<configured authority>`,
+and a bounded URL-encoded body. Each form has a 30-minute sealed token tied to
+an HTTP-only, host-only, SameSite Strict browser cookie. The cookie is an
+anti-forgery nonce. LAN/VPN network controls govern access to this internal
+HTTP service. Each form supplies one durable API idempotency key. If a
+submission is unconfirmed, use the receipt link first and retry the exact
+request from that response if needed. A process restart invalidates forms.
+Use the existing API or administrator CLI for receipt recovery when the
+browser has lost the original form. Receipt admission and workload readiness
+are separate observations.
 
 | Setting | Purpose |
 | --- | --- |
-| `ARCADECTL_UI_HOST` | Exact browser Host authority. Required. |
+| `ARCADECTL_UI_HOST` | Exact browser Host authority, also used to check form Origin. Required. |
 | `ARCADECTL_UI_LISTEN` | UI listener. Defaults to `127.0.0.1:8080`. |
 | `ARCADECTL_UI_HEALTH_LISTEN` | Separate listener for `/livez` and `/readyz`. Defaults to `127.0.0.1:8081`. |
 | `ARCADECTL_UI_API_ORIGIN` | Administrator API HTTPS origin. Required. |
@@ -67,9 +92,10 @@ configured value exactly, including the port when the browser sends one.
 Mount the token and CA in read-only projection directories so replacing a
 projection is visible to the next request. For each new token, the UI checks
 the API's administrator principal, namespace, credential ID and expiry before
-fetching a list. During a staggered rotation the UI can show that the credential
-is updating. A later refresh reopens the projection and recovers once both pods
-observe the rotation. Both health routes stay responsive during that interval.
+reading status or submitting an action. During a staggered rotation the UI can
+show that the credential is updating. A later refresh reopens the projection
+and recovers once both pods observe the rotation. Both health routes stay
+responsive during that interval.
 [Kubernetes Secret projection updates](https://kubernetes.io/docs/concepts/configuration/secret/#using-secrets-as-files-from-a-pod)
 
 ### Internal deployment candidate

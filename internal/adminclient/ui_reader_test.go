@@ -29,6 +29,7 @@ import (
 
 	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
 	"github.com/gobha-me/arcadectl/internal/adminauth"
+	"github.com/gobha-me/arcadectl/internal/receiptid"
 )
 
 const uiTestNamespace = "isolated-games"
@@ -98,6 +99,104 @@ func newUIFixtureReader(t *testing.T, config ContextConfig) *UIReader {
 		t.Fatal(err)
 	}
 	return reader
+}
+
+func TestUISubmitExpiryDuringTransportPreservesReceipt(t *testing.T) {
+	const key = "fixture-form-expiry"
+	credential := uiCredential(t)
+	id, err := receiptid.ReceiptName(uiTestNamespace, "admin", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expired atomic.Bool
+	client := &Client{
+		config:     ContextConfig{APIOrigin: "https://127.0.0.1", TLSServerName: "127.0.0.1"},
+		credential: adminauth.ClientCredential{Token: credential.Token, ExpiresAt: credential.Bundle.ExpiresAt},
+		identity:   Identity{PrincipalID: "admin", Namespace: uiTestNamespace},
+		verified:   true, uiCredential: true,
+		now: func() time.Time {
+			if expired.Load() {
+				return credential.Bundle.ExpiresAt
+			}
+			return time.Now()
+		},
+		dial: func(context.Context, string, string) (net.Conn, error) {
+			expired.Store(true)
+			return nil, errors.New("fixture transport interrupted")
+		},
+	}
+	for _, duringTransport := range []bool{true, false} {
+		_, err := client.Submit(context.Background(), http.MethodPost, "/v1/servers/factory/stop",
+			[]byte(`{"version":"v1"}`), key, Conditional{IfMatch: `"server:fixture:7"`})
+		var apiError *Error
+		if !errors.As(err, &apiError) || apiError.Code != "credential_expired" || apiError.Ambiguous != duringTransport ||
+			(duringTransport && apiError.OperationID != id) || (!duringTransport && apiError.OperationID != "") {
+			t.Fatalf("wrong expiry result with transport active=%t: %#v", duringTransport, err)
+		}
+	}
+}
+
+func TestUIProjectedSubmitKeepsAttemptAcrossCredentialRotation(t *testing.T) {
+	old, next := uiCredential(t), uiCredential(t)
+	const key = "fixture-form-key"
+	id, err := receiptid.ReceiptName(uiTestNamespace, "admin", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var submissions atomic.Int32
+	config, ca := uiFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		credential := old
+		if submissions.Load() > 0 {
+			credential = next
+		}
+		if r.Header.Get("Authorization") != "Bearer "+credential.Token {
+			t.Error("wrong upstream credential")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/v1/auth/self" && r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(uiSelf(credential))
+			return
+		}
+		if r.URL.Path != "/v1/servers/factory/decommission" || r.Method != http.MethodPost ||
+			r.Header.Get("Idempotency-Key") != key || r.Header.Get("If-Match") != `"server:fixture:7"` ||
+			r.Header.Get("If-None-Match") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("Origin") != "" {
+			t.Error("unexpected upstream request metadata")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if submissions.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(adminv1.Error{Version: "v1", Code: "commit_unknown", OperationID: id})
+			return
+		}
+		w.Header().Set("ETag", `"operation:fixture-op:1"`)
+		_ = json.NewEncoder(w).Encode(adminv1.Operation{
+			Version: "v1", OperationID: id, UID: "fixture-op", Generation: 1,
+			Action: "server.decommission", Phase: "Pending", PollURL: "/v1/operations/" + id,
+		})
+	}))
+	uiProjection(t, config, "..old", old.Token, ca)
+	reader := newUIFixtureReader(t, config)
+	ctx := context.Background()
+	body := []byte(`{"version":"v1"}`)
+	precondition := Conditional{IfMatch: `"server:fixture:7"`}
+	for _, path := range []string{"/v1/servers/factory/destroy", "/v1/servers/factory/restart", "/v1/servers/../decommission"} {
+		if _, err := reader.Submit(ctx, path, body, key, precondition); err == nil {
+			t.Fatalf("projected client submitted %s", path)
+		}
+	}
+	_, err = reader.Submit(ctx, "/v1/servers/factory/decommission", body, key, precondition)
+	var apiError *Error
+	if !errors.As(err, &apiError) || !apiError.Ambiguous || apiError.OperationID != id || submissions.Load() != 1 {
+		t.Fatalf("first attempt did not preserve the receipt for recovery: %v", err)
+	}
+	uiProjection(t, config, "..next", next.Token, ca)
+	receipt, err := reader.Submit(ctx, "/v1/servers/factory/decommission", body, key, precondition)
+	if err != nil || receipt.OperationID != id || submissions.Load() != 2 {
+		t.Fatalf("same attempt after credential rotation: %v", err)
+	}
 }
 
 func TestUIReaderRotatesProjectedToken(t *testing.T) {

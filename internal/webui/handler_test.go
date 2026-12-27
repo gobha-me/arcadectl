@@ -21,6 +21,19 @@ func (read readFunc) Read(ctx context.Context, path string, out any) (string, er
 	return read(ctx, path, out)
 }
 
+func (readFunc) Submit(context.Context, string, []byte, string, adminclient.Conditional) (adminv1.Operation, error) {
+	panic("unexpected upstream mutation")
+}
+
+func testHandler(t *testing.T, client AdminClient, host string) http.Handler {
+	t.Helper()
+	handler, err := NewHandler(client, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return handler
+}
+
 func TestHandlerServesFixedReadRoutes(t *testing.T) {
 	tests := []struct {
 		method, route, apiPath, want string
@@ -33,7 +46,7 @@ func TestHandlerServesFixedReadRoutes(t *testing.T) {
 		t.Run(tt.method+" "+tt.route, func(t *testing.T) {
 			request := httptest.NewRequest(tt.method, tt.route, nil)
 			calls := 0
-			handler := NewHandler(readFunc(func(ctx context.Context, path string, out any) (string, error) {
+			handler := testHandler(t, readFunc(func(ctx context.Context, path string, out any) (string, error) {
 				calls++
 				if ctx != request.Context() || path != tt.apiPath {
 					t.Fatalf("unexpected read route %q or request context", path)
@@ -55,7 +68,8 @@ func TestHandlerServesFixedReadRoutes(t *testing.T) {
 			}
 			if response.Header().Get("Content-Type") != "text/html; charset=utf-8" ||
 				response.Header().Get("Cache-Control") != "no-store" ||
-				response.Header().Get("Content-Security-Policy") != "frame-ancestors 'none'" {
+				response.Header().Get("Referrer-Policy") != "same-origin" ||
+				!strings.Contains(response.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
 				t.Fatalf("unexpected response headers %v", response.Header())
 			}
 			body := response.Body.String()
@@ -70,7 +84,7 @@ func TestHandlerServesFixedReadRoutes(t *testing.T) {
 }
 
 func TestHandlerRejectsUnknownRoutesAndMethods(t *testing.T) {
-	handler := NewHandler(readFunc(func(context.Context, string, any) (string, error) {
+	handler := testHandler(t, readFunc(func(context.Context, string, any) (string, error) {
 		t.Fatal("unexpected upstream read")
 		return "", nil
 	}), "example.com")
@@ -91,7 +105,7 @@ func TestHandlerRejectsUnknownRoutesAndMethods(t *testing.T) {
 }
 
 func TestHandlerDoesNotDiscloseUpstreamErrors(t *testing.T) {
-	handler := NewHandler(readFunc(func(context.Context, string, any) (string, error) {
+	handler := testHandler(t, readFunc(func(context.Context, string, any) (string, error) {
 		return "", errors.New("private upstream failure")
 	}), "example.com")
 	response := httptest.NewRecorder()
@@ -117,7 +131,7 @@ func TestHandlerValidatesConfiguredAuthorityBeforeReading(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			read := false
-			handler := NewHandler(readFunc(func(context.Context, string, any) (string, error) {
+			handler := testHandler(t, readFunc(func(context.Context, string, any) (string, error) {
 				read = true
 				return "", nil
 			}), tt.configured)
@@ -134,7 +148,7 @@ func TestHandlerValidatesConfiguredAuthorityBeforeReading(t *testing.T) {
 }
 
 func TestHandlerShowsCredentialUpdate(t *testing.T) {
-	handler := NewHandler(readFunc(func(context.Context, string, any) (string, error) {
+	handler := testHandler(t, readFunc(func(context.Context, string, any) (string, error) {
 		return "", adminclient.ErrUICredentialUpdating
 	}), "example.com")
 	response := httptest.NewRecorder()
