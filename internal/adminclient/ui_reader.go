@@ -23,7 +23,7 @@ import (
 // ErrUICredentialUpdating describes an unavailable, rejected or expired projected token.
 var ErrUICredentialUpdating = errors.New("administrator credential is updating")
 
-// UIReader reads only the two UI lists through the existing admin client transport.
+// UIReader is the projected-credential client for fixed UI routes.
 type UIReader struct {
 	config    ContextConfig
 	namespace string
@@ -34,7 +34,7 @@ type UIReader struct {
 }
 
 // NewUIReader takes the API identity and projected file paths from trusted deployment
-// settings. It validates their contents on each read so rotation needs no restart.
+// settings. It validates their contents on each request so rotation needs no restart.
 func NewUIReader(config ContextConfig, namespace string) (*UIReader, error) {
 	normalized, err := NormalizeContext(config)
 	if err != nil {
@@ -46,37 +46,77 @@ func NewUIReader(config ContextConfig, namespace string) (*UIReader, error) {
 	return &UIReader{config: normalized, namespace: namespace, serial: make(chan struct{}, 1)}, nil
 }
 
-// Read returns one list from a fixed UI route. Credential observations and
+// Read returns status from a fixed UI route. Credential observations and
 // upstream calls are serialized so an older bearer cannot be sent after a new
 // one has been observed.
 func (r *UIReader) Read(ctx context.Context, path string, out any) (string, error) {
 	route, ok := fixedRoute(http.MethodGet, path)
-	if ctx == nil || !ok || (path != "/v1/servers" && path != "/v1/operations") || !destinationMatches(route.ResponseSchema, out) {
+	if !ok || !destinationMatches(route.ResponseSchema, out) {
 		return "", problem("invalid_request")
+	}
+	switch route.Path {
+	case "/v1/servers", "/v1/servers/{name}", "/v1/operations", "/v1/operations/{operationID}":
+	default:
+		return "", problem("invalid_request")
+	}
+	if err := r.acquire(ctx); err != nil {
+		return "", err
+	}
+	defer r.release()
+	etag, err := r.client.Read(ctx, path, out)
+	return etag, r.checkedError(err)
+}
+
+// Submit exposes only the v1 UI mutations and never retries a submission.
+func (r *UIReader) Submit(ctx context.Context, path string, body []byte, key string, condition Conditional) (adminv1.Operation, error) {
+	route, ok := fixedRoute(http.MethodPost, path)
+	if !ok {
+		return adminv1.Operation{}, problem("invalid_request")
+	}
+	switch route.Action {
+	case "server.create", "server.start", "server.stop", "server.decommission":
+	default:
+		return adminv1.Operation{}, problem("invalid_request")
+	}
+	if err := r.acquire(ctx); err != nil {
+		return adminv1.Operation{}, err
+	}
+	defer r.release()
+	operation, err := r.client.Submit(ctx, route.Method, path, body, key, condition)
+	return operation, r.checkedError(err)
+}
+
+func (r *UIReader) acquire(ctx context.Context) error {
+	if ctx == nil {
+		return problem("invalid_request")
 	}
 	select {
 	case r.serial <- struct{}{}:
-		defer func() { <-r.serial }()
 	case <-ctx.Done():
-		return "", requestFailure(ctx.Err(), false)
+		return requestFailure(ctx.Err(), false)
 	}
 	if err := ctx.Err(); err != nil {
-		return "", requestFailure(err, false)
+		r.release()
+		return requestFailure(err, false)
 	}
-
 	if err := r.refresh(ctx); err != nil {
-		return "", err
+		r.release()
+		return err
 	}
-	etag, err := r.client.Read(ctx, path, out)
-	if unauthorized(err) {
-		r.discard()
-		return "", ErrUICredentialUpdating
-	}
+	return nil
+}
+
+func (r *UIReader) release() { <-r.serial }
+
+func (r *UIReader) checkedError(err error) error {
 	var apiError *Error
-	if errors.As(err, &apiError) && apiError.Code == "credential_expired" {
-		return "", ErrUICredentialUpdating
+	if errors.As(err, &apiError) && (apiError.HTTPStatus == http.StatusUnauthorized || apiError.Code == "credential_expired") {
+		r.discard()
+		if !apiError.Ambiguous {
+			return ErrUICredentialUpdating
+		}
 	}
-	return etag, err
+	return err
 }
 
 func (r *UIReader) discard() {
@@ -138,6 +178,8 @@ func (r *UIReader) refresh(ctx context.Context) error {
 	}
 	client.credential.CredentialID = self.CredentialID
 	client.credential.ExpiresAt = expiry
+	client.identity = Identity{PrincipalID: self.PrincipalID, Namespace: self.Namespace}
+	client.verified = true
 	r.client, r.caHash = client, caHash
 	return nil
 }

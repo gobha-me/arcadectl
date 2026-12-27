@@ -500,7 +500,7 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 	response, e := httpClient.Do(request)
 	if e != nil {
 		if !requestExpiry.IsZero() && !now().Before(requestExpiry) {
-			return 0, nil, nil, problem("credential_expired")
+			return 0, nil, nil, &Error{Code: "credential_expired", Ambiguous: mutation}
 		}
 		return 0, nil, nil, requestFailure(e, mutation)
 	}

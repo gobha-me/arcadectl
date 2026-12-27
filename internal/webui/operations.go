@@ -22,6 +22,7 @@ var operationListTemplate = parsePageTemplate("operations", operationListSource)
 // In particular, the template never receives the full receipt or its challenge.
 type operationRow struct {
 	OperationID, Action, Phase, StartedAt, CompletedAt string
+	Link                                               string
 	Failure                                            *operationFailure
 	started                                            time.Time
 	startedValid                                       bool
@@ -35,6 +36,10 @@ type operationFailure struct {
 // RenderOperationList writes an accessible, read-only operations page. It does
 // not mutate list, follow polling URLs, or expose receipt identity or challenges.
 func RenderOperationList(w io.Writer, list adminv1.OperationList) error {
+	return operationListTemplate.Execute(w, operationRows(list))
+}
+
+func operationRows(list adminv1.OperationList) []operationRow {
 	rows := make([]operationRow, 0, len(list.Items))
 	for _, operation := range list.Items {
 		started, err := time.Parse(time.RFC3339Nano, operation.StartedAt)
@@ -65,5 +70,5 @@ func RenderOperationList(w io.Writer, list adminv1.OperationList) error {
 		}
 		return cmp.Compare(a.OperationID, b.OperationID)
 	})
-	return operationListTemplate.Execute(w, rows)
+	return rows
 }
