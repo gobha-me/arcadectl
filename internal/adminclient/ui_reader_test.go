@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -343,6 +344,41 @@ func TestUIReaderEnforcesExpiryAtTLSBoundary(t *testing.T) {
 		return time.Now()
 	}
 	expireDuringHandshake.Store(true)
+	_, err := reader.Read(ctx, "/v1/servers", list)
+	if !errors.Is(err, ErrUICredentialUpdating) || !expired.Load() || calls.Load() != 2 {
+		t.Fatalf("error = %v, expiry observed = %t, HTTP calls = %d", err, expired.Load(), calls.Load())
+	}
+}
+
+func TestUIReaderEnforcesExpiryAfterTLSHandshake(t *testing.T) {
+	credential := uiCredential(t)
+	var calls atomic.Int32
+	config, ca := uiFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/auth/self" {
+			_ = json.NewEncoder(w).Encode(uiSelf(credential))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(adminv1.ServerList{Version: "v1"})
+	}))
+	uiProjection(t, config, "..valid", credential.Token, ca)
+	reader := newUIFixtureReader(t, config)
+	ctx := context.Background()
+	list := &adminv1.ServerList{}
+	if _, err := reader.Read(ctx, "/v1/servers", list); err != nil {
+		t.Fatal(err)
+	}
+	var expired atomic.Bool
+	reader.client.now = func() time.Time {
+		if expired.Load() {
+			return credential.Bundle.ExpiresAt
+		}
+		return time.Now()
+	}
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { expired.Store(true) },
+	})
 	_, err := reader.Read(ctx, "/v1/servers", list)
 	if !errors.Is(err, ErrUICredentialUpdating) || !expired.Load() || calls.Load() != 2 {
 		t.Fatalf("error = %v, expiry observed = %t, HTTP calls = %d", err, expired.Load(), calls.Load())

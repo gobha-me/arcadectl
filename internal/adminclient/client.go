@@ -392,6 +392,21 @@ func (c *Client) Submit(ctx context.Context, method, path string, body []byte, k
 	}
 	return operation, nil
 }
+
+// uiExpiryConn checks the deadline where TLS records are handed to the socket.
+type uiExpiryConn struct {
+	net.Conn
+	expiry time.Time
+	now    func() time.Time
+}
+
+func (c uiExpiryConn) Write(data []byte) (int, error) {
+	if !c.now().Before(c.expiry) {
+		return 0, problem("credential_expired")
+	}
+	return c.Conn.Write(data)
+}
+
 func (c *Client) request(ctx context.Context, method, path string, body []byte, key string, condition Conditional, max int64, mutation bool) (int, http.Header, []byte, error) {
 	if c == nil || ctx == nil {
 		return 0, nil, nil, problem("invalid_request")
@@ -429,6 +444,20 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 	transport := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 10 * time.Second}).DialContext, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: config.TLSServerName, NextProtos: []string{"http/1.1"}}, TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}, ForceAttemptHTTP2: false, DisableKeepAlives: true, DisableCompression: true, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 15 * time.Second, MaxResponseHeaderBytes: 8192}
 	if dial != nil {
 		transport.DialContext = dial
+	}
+	if !requestExpiry.IsZero() {
+		baseDial := transport.DialContext
+		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := baseDial(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			if err := conn.SetWriteDeadline(requestExpiry); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			return uiExpiryConn{Conn: conn, expiry: requestExpiry, now: now}, nil
+		}
 	}
 	if peerSHA256 != ([32]byte{}) || !requestExpiry.IsZero() {
 		transport.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {

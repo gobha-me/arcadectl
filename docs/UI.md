@@ -76,8 +76,8 @@ observe the rotation. Both health routes stay responsive during that interval.
 
 The separate image recipe is `Dockerfile.ui`. Render
 `config/ui/manifests.yaml.tmpl` with `python3 hack/render-ui-manifest.py`, using
-the exact image manifest digest, assigned internal Service IP, reviewed client
-source ranges, API certificate name, public CA ConfigMap and DNS Pod selector.
+the fully qualified image repository and exact manifest digest, assigned internal
+Service IP, reviewed client source ranges, API certificate name, public CA ConfigMap and DNS Pod selector.
 The renderer takes the source ranges once and applies them to both the Service
 and the NetworkPolicy. The Service uses port 80 and the assigned IP is also the
 configured HTTP authority. The separate health listener is available to pod

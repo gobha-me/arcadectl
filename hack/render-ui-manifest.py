@@ -11,6 +11,37 @@ from pathlib import Path
 import re
 
 
+DNS_LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
+LABEL_VALUE = re.compile(r"[A-Za-z0-9](?:[-_.A-Za-z0-9]{0,61}[A-Za-z0-9])?")
+REPOSITORY_PART = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*")
+
+
+def dns_subdomain(name):
+    return len(name) <= 253 and all(DNS_LABEL.fullmatch(part) for part in name.split("."))
+
+
+def valid_label_key(key):
+    prefix, separator, name = key.rpartition("/")
+    return LABEL_VALUE.fullmatch(name) and (not separator or dns_subdomain(prefix))
+
+
+def pinned_image(image):
+    reference, separator, digest = image.partition("@")
+    if not separator or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        return False
+    registry, slash, repository = reference.partition("/")
+    hostname, colon, port = registry.partition(":")
+    if not slash or (hostname != "localhost" and "." not in hostname and not colon):
+        return False
+    if not dns_subdomain(hostname):
+        return False
+    if colon and (not re.fullmatch(r"[0-9]{1,5}", port) or not 0 < int(port) <= 65535):
+        return False
+    return len(reference) <= 255 and all(
+        REPOSITORY_PART.fullmatch(part) for part in repository.split("/")
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True, help="UI image reference with its manifest digest")
@@ -23,8 +54,8 @@ def main():
     parser.add_argument("--dns-label-value", required=True, help="verified DNS Pod label value")
     args = parser.parse_args()
 
-    if not re.fullmatch(r"[a-z0-9][a-z0-9._/:\-]*@sha256:[0-9a-f]{64}", args.image):
-        parser.error("image must be a digest-pinned reference")
+    if not pinned_image(args.image):
+        parser.error("image must be a fully qualified, digest-pinned repository reference")
     try:
         address = ipaddress.IPv4Address(args.service_ip)
         ranges = [ipaddress.IPv4Network(value) for value in args.source_range]
@@ -36,9 +67,14 @@ def main():
         parser.error("source ranges must be explicit unicast client networks")
     if len(set(ranges)) != len(ranges):
         parser.error("duplicate source range")
-    settings = (args.api_tls_name, args.ca_configmap, args.dns_label_key, args.dns_label_value)
-    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/\-]*", value) for value in settings):
-        parser.error("TLS name, CA ConfigMap and DNS selector must be explicit names")
+    if not dns_subdomain(args.api_tls_name.lower()):
+        parser.error("TLS name must be a DNS hostname")
+    if not dns_subdomain(args.ca_configmap):
+        parser.error("CA ConfigMap must be a DNS subdomain")
+    if not valid_label_key(args.dns_label_key):
+        parser.error("DNS selector key must be a Kubernetes label key")
+    if args.dns_label_value and not LABEL_VALUE.fullmatch(args.dns_label_value):
+        parser.error("DNS selector value must be a Kubernetes label value")
 
     values = {
         "UI_IMAGE": json.dumps(args.image),
