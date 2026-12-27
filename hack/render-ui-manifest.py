@@ -11,13 +11,17 @@ from pathlib import Path
 import re
 
 
-DNS_LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
+DNS_COMPONENT = re.compile(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?")
 LABEL_VALUE = re.compile(r"[A-Za-z0-9](?:[-_.A-Za-z0-9]{0,61}[A-Za-z0-9])?")
 REPOSITORY_PART = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*")
 
 
 def dns_subdomain(name):
-    return len(name) <= 253 and all(DNS_LABEL.fullmatch(part) for part in name.split("."))
+    return len(name) <= 253 and all(DNS_COMPONENT.fullmatch(part) for part in name.split("."))
+
+
+def dns_hostname(name):
+    return dns_subdomain(name) and all(len(part) <= 63 for part in name.split("."))
 
 
 def valid_label_key(key):
@@ -33,7 +37,7 @@ def pinned_image(image):
     hostname, colon, port = registry.partition(":")
     if not slash or (hostname != "localhost" and "." not in hostname and not colon):
         return False
-    if not dns_subdomain(hostname):
+    if not dns_hostname(hostname):
         return False
     if colon and (not re.fullmatch(r"[0-9]{1,5}", port) or not 0 < int(port) <= 65535):
         return False
@@ -67,7 +71,7 @@ def main():
         parser.error("source ranges must be explicit unicast client networks")
     if len(set(ranges)) != len(ranges):
         parser.error("duplicate source range")
-    if not dns_subdomain(args.api_tls_name.lower()):
+    if not dns_hostname(args.api_tls_name):
         parser.error("TLS name must be a DNS hostname")
     if not dns_subdomain(args.ca_configmap):
         parser.error("CA ConfigMap must be a DNS subdomain")
