@@ -15,6 +15,7 @@ import (
 	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
 	"github.com/gobha-me/arcadectl/internal/adminclient"
 	"github.com/gobha-me/arcadectl/internal/canonicaljson"
+	"github.com/gobha-me/arcadectl/internal/catalog"
 )
 
 const formCookie = "arcadectl_form_session"
@@ -180,7 +181,7 @@ func (h *uiHandler) mutate(w http.ResponseWriter, r *http.Request, action string
 
 func submission(intent formIntent) (string, any, adminclient.Conditional) {
 	if intent.Action == "create" {
-		return "/v1/servers", factorioCreate(intent.Name), adminclient.Conditional{IfNoneMatch: true}
+		return "/v1/servers", defaultCreate(intent.Name), adminclient.Conditional{IfNoneMatch: true}
 	}
 	action := intent.Action
 	if action == "delete" {
@@ -190,14 +191,13 @@ func submission(intent formIntent) (string, any, adminclient.Conditional) {
 		adminclient.Conditional{IfMatch: intent.ETag}
 }
 
-func factorioCreate(name string) adminv1.CreateRequest {
-	settings, _ := json.Marshal(map[string]string{"name": name, "visibility": "lan"})
+func defaultCreate(name string) adminv1.CreateRequest {
 	// The image version and quantities follow docs/CLI.md. The UI deploys
 	// directly to Running through the existing Create operation.
 	return adminv1.CreateRequest{
-		Version: adminv1.Version, Name: name, Game: "factorio", DesiredState: "Running",
-		Image:   adminv1.Image{Version: "2.0.76"},
+		Version: adminv1.Version, Name: name, Game: defaultWebPreset.GameID, DesiredState: "Running",
+		Image:   adminv1.Image{Version: defaultWebPreset.ImageVersion},
 		Compute: adminv1.Compute{CPURequest: "100m", CPULimit: "1", MemoryRequest: "256Mi", MemoryLimit: "1Gi"},
-		Storage: adminv1.Storage{Size: "1Gi"}, Settings: settings,
+		Storage: adminv1.Storage{Size: "1Gi"}, Settings: catalog.DefaultWebSettings(name),
 	}
 }

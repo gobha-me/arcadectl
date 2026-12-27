@@ -292,7 +292,7 @@ func TestV1DisplaysOnlyCurrentFactorioPlayerEndpoint(t *testing.T) {
 			if tc.edit != nil {
 				tc.edit(&server)
 			}
-			if got := factorioServerView(server).Endpoint; got != tc.want {
+			if got := serverView(server).Endpoint; got != tc.want {
 				t.Fatalf("endpoint = %q, want %q", got, tc.want)
 			}
 		})
