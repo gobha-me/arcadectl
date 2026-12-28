@@ -106,6 +106,7 @@ type Definition struct {
 	ReadinessEndpoint    string
 	ReadinessMode        ReadinessMode
 	SettingsSchema       json.RawMessage
+	Options              *OptionSet
 	ConfigurationTargets []ConfigurationTarget
 	RenderSettings       SettingsRenderer
 	RuntimeIdentity      RuntimeIdentity
@@ -119,6 +120,7 @@ type Definition struct {
 // original. Catalog callers may safely inspect or modify the returned value.
 func (d Definition) Clone() Definition {
 	clone := d
+	clone.Options = d.Options.clone()
 	if d.ShutdownGraceSeconds != nil {
 		clone.ShutdownGraceSeconds = new(*d.ShutdownGraceSeconds)
 	}

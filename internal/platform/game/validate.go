@@ -83,7 +83,7 @@ func (d Definition) ValidateAndCompileSettings() (*jsonschema.Schema, error) {
 	if d.Capabilities.Restore && !d.Capabilities.ColdBackup {
 		return nil, errors.New("restore capability requires cold backup capability")
 	}
-	schema, err := compileSettingsSchema(d.SettingsSchema)
+	schema, err := d.compileSettingsSchema()
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +293,8 @@ func pathsOverlap(left, right string) bool {
 	return left == right || strings.HasPrefix(left, right+"/") || strings.HasPrefix(right, left+"/")
 }
 
-func compileSettingsSchema(schema []byte) (*jsonschema.Schema, error) {
+func (d Definition) compileSettingsSchema() (*jsonschema.Schema, error) {
+	schema := d.SettingsSchema
 	if len(schema) > 64*1024 {
 		return nil, errors.New("settings schema exceeds the 64 KiB limit")
 	}
@@ -329,6 +330,9 @@ func compileSettingsSchema(schema []byte) (*jsonschema.Schema, error) {
 	compiled, err := compiler.Compile(resource)
 	if err != nil {
 		return nil, fmt.Errorf("compile settings schema: %w", err)
+	}
+	if err := d.validateOptions(schemaDocument.(map[string]any), compiled); err != nil {
+		return nil, err
 	}
 	return compiled, nil
 }

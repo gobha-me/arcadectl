@@ -63,6 +63,38 @@ func Definition() game.Definition {
   },
   "required": ["name", "visibility"]
 }`),
+		Options: &game.OptionSet{
+			Version: 1,
+			Supported: []game.Option{
+				{
+					ID: "name", Label: "Server name",
+					Help: "Name shown to players.", Group: "Server",
+					Type: "string", Minimum: 1, Maximum: 80,
+					Lifecycle: game.Restart, Omission: game.Required,
+				},
+				{
+					ID: "description", Label: "Description",
+					Help: "Server description shown to players.", Group: "Server",
+					Type: "string", Maximum: 200,
+					Lifecycle: game.Restart, Omission: game.UseDefault, Default: json.RawMessage(`""`),
+				},
+				{
+					ID: "maxPlayers", Label: "Player limit",
+					Help: "Omit for unlimited players. The renderer writes zero.", Group: "Access",
+					Type: "integer", Minimum: 1, Maximum: 65535,
+					Lifecycle: game.Restart, Omission: game.RendererDefined,
+				},
+				{
+					ID: "visibility", Label: "Visibility",
+					Help: "Keep private or advertise on the local network.", Group: "Access",
+					Type: "string", Enum: []string{"private", "lan"},
+					Lifecycle: game.Restart, Omission: game.Required,
+				},
+			},
+			Unsupported: map[string]string{
+				"public": "Public visibility requires credential references, which are unavailable.",
+			},
+		},
 		ConfigurationTargets: []game.ConfigurationTarget{{
 			Name:      "server-settings",
 			MountPath: "/factorio/config/server-settings.json",
