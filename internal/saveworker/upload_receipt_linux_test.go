@@ -40,12 +40,16 @@ func TestLocalUploadCompletionRecordsAndReplays(t *testing.T) {
 	staged := stageForPublish(t, root)
 	claim := uploadReceiptClaim
 	checks := 0
-	observe := func(context.Context) (StoppedSaveClaim, error) {
+	ctx := t.Context()
+	observe := func(observedCtx context.Context) (StoppedSaveClaim, error) {
+		if observedCtx != ctx {
+			t.Fatal("claim observation received a different context")
+		}
 		checks++
 		return claim, nil
 	}
 
-	if err := CompleteClaimedUpload(t.Context(), root, claim, staged, observe, recorder.Record); err != nil || checks != 3 {
+	if err := recorder.CompleteOrRecoverClaimedUpload(ctx, root, claim, staged, observe); err != nil || checks != 3 {
 		t.Fatalf("completion with %d fence checks: %v", checks, err)
 	}
 	if _, err := root.Lstat(staged.StageName); !errors.Is(err, fs.ErrNotExist) {
@@ -70,8 +74,11 @@ func TestLocalUploadCompletionRecordsAndReplays(t *testing.T) {
 	if err := replay.Confirm(t.Context(), claim, staged); err != nil {
 		t.Fatalf("confirm after reopen: %v", err)
 	}
-	if err := CleanupClaimedUpload(t.Context(), root, claim, staged, observe); err != nil || checks != 4 {
+	if err := replay.CompleteOrRecoverClaimedUpload(ctx, root, claim, staged, observe); err != nil || checks != 4 {
 		t.Fatalf("cleanup replay with %d fence checks: %v", checks, err)
+	}
+	if body, err := root.ReadFile(staged.SaveName); err != nil || !bytes.Equal(body, testArchive) {
+		t.Fatalf("published archive changed during replay: %v", err)
 	}
 	if err := replay.Record(t.Context(), claim, staged); err != nil {
 		t.Fatalf("exact recorder replay: %v", err)
@@ -129,6 +136,7 @@ func TestLocalUploadCompletionConflictPreservesReceiptAndStage(t *testing.T) {
 type interruptedUploadReceiptFiles struct {
 	*privatefs.Store
 	beforeCreate, afterCreate, beforeConfirm bool
+	afterPin                                 func(string)
 }
 
 func (f interruptedUploadReceiptFiles) CreateExclusive(name string, body []byte) (privatefs.FileIdentity, error) {
@@ -144,6 +152,9 @@ func (f interruptedUploadReceiptFiles) CreateExclusive(name string, body []byte)
 
 func (f interruptedUploadReceiptFiles) Pin(name string, limit int64) ([]byte, privatefs.FileIdentity, *privatefs.FilePin, error) {
 	body, id, pin, err := f.Store.Pin(name, limit)
+	if err == nil && f.afterPin != nil {
+		f.afterPin(name)
+	}
 	if err == nil && f.beforeConfirm {
 		_ = f.Store.Close()
 	}
@@ -189,8 +200,20 @@ func TestLocalUploadCompletionRecoversInterruptedPersistence(t *testing.T) {
 			if fault.beforeCreate && !errors.Is(err, privatefs.ErrNotFound) || !fault.beforeCreate && err != nil {
 				t.Fatalf("unexpected receipt visibility before retry: %v", err)
 			}
-			if err := CompleteClaimedUpload(t.Context(), reopenedRoot, claim, staged, observe, retry.Record); err != nil {
+			if !fault.beforeCreate {
+				// Removing the final alias distinguishes cleanup from publication
+				// replay while the exact stage is still present.
+				if err := reopenedRoot.Remove(staged.SaveName); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := retry.CompleteOrRecoverClaimedUpload(t.Context(), reopenedRoot, claim, staged, observe); err != nil {
 				t.Fatalf("retry failed: %v", err)
+			}
+			body, err := reopenedRoot.ReadFile(staged.SaveName)
+			if fault.beforeCreate && (err != nil || !bytes.Equal(body, testArchive)) ||
+				!fault.beforeCreate && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("unexpected final alias after retry: %v", err)
 			}
 			if err := retry.Confirm(t.Context(), claim, staged); err != nil {
 				t.Fatalf("retry did not produce a durable receipt: %v", err)
@@ -200,6 +223,83 @@ func TestLocalUploadCompletionRecoversInterruptedPersistence(t *testing.T) {
 			}
 			if _, err := reopenedRoot.Lstat(staged.StageName); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("stage still present after durable retry: %v", err)
+			}
+		})
+	}
+}
+
+func TestCompleteOrRecoverClaimedUploadRefusesUnprovenMutation(t *testing.T) {
+	for _, test := range []struct {
+		name                    string
+		witness, stale, noStage bool
+		want, cause             error
+	}{
+		{name: "missing witness and stage", noStage: true, want: ErrStageMismatch},
+		{name: "missing witness with stale fence", stale: true, want: ErrSaveClaimChanged},
+		{name: "exact witness with stale fence", witness: true, stale: true, want: ErrCompletedStageCleanup, cause: ErrSaveClaimChanged},
+		{name: "conflicting grant", witness: true, want: ErrUploadCompletionConflict},
+		{name: "unsafe initial read", want: ErrCompletionUnconfirmed, cause: privatefs.ErrUnsafe},
+		{name: "witness disappears after pin", witness: true, want: ErrCompletionUnconfirmed, cause: privatefs.ErrNotFound},
+		{name: "cancelled during read", witness: true, want: ErrCompletionUnconfirmed, cause: context.Canceled},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "private")
+			files := openUploadReceiptFiles(t, path, true)
+			recorder := NewLocalUploadCompletionRecorder(files)
+			root := temporaryRoot(t)
+			staged := stageForPublish(t, root)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			claim := uploadReceiptClaim
+			if test.witness {
+				if err := PublishUpload(ctx, root, claim.Operation, staged); err != nil {
+					t.Fatal(err)
+				}
+				if err := recorder.Record(ctx, claim, staged); err != nil {
+					t.Fatal(err)
+				}
+				if err := root.Remove(staged.SaveName); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.noStage {
+				if err := root.Remove(staged.StageName); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.want == ErrUploadCompletionConflict {
+				claim.Fence = "new-grant"
+			}
+			observed := claim
+			if test.stale {
+				observed.Fence = "new-grant"
+			}
+			name := "upload-completion-" + claim.Operation + ".json"
+			switch test.cause {
+			case privatefs.ErrUnsafe:
+				if err := os.Symlink("missing", filepath.Join(path, name)); err != nil {
+					t.Fatal(err)
+				}
+			case privatefs.ErrNotFound:
+				recorder.files = interruptedUploadReceiptFiles{Store: files, afterPin: func(name string) {
+					if err := os.Rename(filepath.Join(path, name), filepath.Join(path, "removed.json")); err != nil {
+						t.Fatal(err)
+					}
+				}}
+			case context.Canceled:
+				recorder.files = interruptedUploadReceiptFiles{Store: files, afterPin: func(string) { cancel() }}
+			}
+
+			err := recorder.CompleteOrRecoverClaimedUpload(ctx, root, claim, staged,
+				func(context.Context) (StoppedSaveClaim, error) { return observed, nil })
+			if !errors.Is(err, test.want) || test.cause != nil && !errors.Is(err, test.cause) {
+				t.Fatalf("completion returned %v, want %v (cause %v)", err, test.want, test.cause)
+			}
+			if !test.noStage {
+				assertEntry(t, root, staged)
+			}
+			if _, err := root.Lstat(staged.SaveName); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("final alias published without confirmation: %v", err)
 			}
 		})
 	}

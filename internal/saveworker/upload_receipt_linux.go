@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"unicode/utf8"
 
 	"github.com/gobha-me/arcadectl/internal/privatefs"
@@ -41,6 +42,34 @@ type uploadCompletionWitness struct {
 	Archive StagedUpload     `json:"archive"`
 }
 
+// CompleteOrRecoverClaimedUpload completes or resumes an upload under the
+// controller's exclusive stopped-world grant. The caller holds that grant
+// throughout and supplies the live claim observer and exact staged receipt.
+// An absent witness permits publication. A confirmed durable witness permits
+// only stage cleanup, including a retry after the stage was already retired.
+func (r LocalUploadCompletionRecorder) CompleteOrRecoverClaimedUpload(
+	ctx context.Context, root *os.Root, claim StoppedSaveClaim, staged StagedUpload,
+	observe func(context.Context) (StoppedSaveClaim, error),
+) error {
+	if root == nil || observe == nil {
+		return ErrInput
+	}
+	name, body, err := r.witness(ctx, claim, staged)
+	if err != nil {
+		return err
+	}
+	switch missing, err := r.confirm(ctx, name, body); {
+	case missing:
+		return CompleteClaimedUpload(ctx, root, claim, staged, observe, r.Record)
+	case err == nil:
+		return CleanupClaimedUpload(ctx, root, claim, staged, observe)
+	case errors.Is(err, ErrUploadCompletionConflict):
+		return err
+	default:
+		return errors.Join(ErrCompletionUnconfirmed, err)
+	}
+}
+
 // Record is the completion callback for CompleteClaimedUpload. It requires
 // the caller's verified claim and published staging result.
 func (r LocalUploadCompletionRecorder) Record(ctx context.Context, claim StoppedSaveClaim, staged StagedUpload) error {
@@ -53,7 +82,8 @@ func (r LocalUploadCompletionRecorder) Record(ctx context.Context, claim Stopped
 		// stage in place until a retry can establish the exact durable result.
 		return err
 	}
-	return r.confirm(ctx, name, body)
+	_, err = r.confirm(ctx, name, body)
+	return err
 }
 
 // Confirm checks an existing receipt for an exact durable match. After
@@ -64,22 +94,25 @@ func (r LocalUploadCompletionRecorder) Confirm(ctx context.Context, claim Stoppe
 	if err != nil {
 		return err
 	}
-	return r.confirm(ctx, name, body)
+	_, err = r.confirm(ctx, name, body)
+	return err
 }
 
-func (r LocalUploadCompletionRecorder) confirm(ctx context.Context, name string, expected []byte) error {
+// Only the initial lookup can establish absence. If a pinned witness vanishes
+// during confirmation, the result is inconclusive even if the error is the same.
+func (r LocalUploadCompletionRecorder) confirm(ctx context.Context, name string, expected []byte) (missing bool, err error) {
 	body, _, pin, err := r.files.Pin(name, uploadCompletionMaxBytes)
 	if err != nil {
-		return err
+		return err == privatefs.ErrNotFound, err
 	}
 	defer pin.Close()
 	if !bytes.Equal(body, expected) {
-		return ErrUploadCompletionConflict
+		return false, ErrUploadCompletionConflict
 	}
 	if err := pin.Confirm(); err != nil {
-		return err
+		return false, err
 	}
-	return ctx.Err()
+	return false, ctx.Err()
 }
 
 func (r LocalUploadCompletionRecorder) witness(ctx context.Context, claim StoppedSaveClaim, staged StagedUpload) (string, []byte, error) {
