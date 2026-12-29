@@ -20,8 +20,9 @@ var ErrUploadCompletionConflict = errors.New("save upload completion receipt con
 
 const uploadCompletionMaxBytes = 4096
 
-// LocalUploadCompletionRecorder keeps local completion witnesses. The caller
-// owns the opened, durable private store, separate from the save directory.
+// LocalUploadCompletionRecorder keeps local upload admission and completion
+// witnesses. The caller owns the opened, durable private store, separate from
+// the save directory and within the worker's authorized storage lifetime.
 type LocalUploadCompletionRecorder struct {
 	files uploadCompletionFiles
 }
@@ -47,6 +48,8 @@ type uploadCompletionWitness struct {
 // throughout and supplies the live claim observer and exact staged receipt.
 // An absent witness permits publication. A confirmed durable witness permits
 // only stage cleanup, including a retry after the stage was already retired.
+// CompleteAdmittedClaimedUpload verifies write-ahead admission before calling
+// this method.
 func (r LocalUploadCompletionRecorder) CompleteOrRecoverClaimedUpload(
 	ctx context.Context, root *os.Root, claim StoppedSaveClaim, staged StagedUpload,
 	observe func(context.Context) (StoppedSaveClaim, error),
@@ -122,18 +125,30 @@ func (r LocalUploadCompletionRecorder) witness(ctx context.Context, claim Stoppe
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
+	body, err := encodeUploadWitness("v1", claim, staged)
+	if err != nil {
+		return "", nil, err
+	}
+	return uploadCompletionName(claim.Operation), body, nil
+}
+
+func uploadCompletionName(operation string) string {
+	return "upload-completion-" + operation + ".json"
+}
+
+func encodeUploadWitness(version string, claim StoppedSaveClaim, staged StagedUpload) ([]byte, error) {
 	// JSON replaces invalid UTF-8. Reject it so distinct claim identities
 	// cannot serialize to the same witness. Bound the input before encoding.
 	remaining := uploadCompletionMaxBytes
 	for _, field := range []string{claim.Namespace, claim.ServerName, claim.ServerUID, claim.ClaimName, claim.ClaimUID, claim.LeaseUID, claim.Fence} {
 		if len(field) > remaining || !utf8.ValidString(field) {
-			return "", nil, ErrInput
+			return nil, ErrInput
 		}
 		remaining -= len(field)
 	}
-	body, err := json.Marshal(uploadCompletionWitness{Version: "v1", Claim: claim, Archive: staged})
+	body, err := json.Marshal(uploadCompletionWitness{Version: version, Claim: claim, Archive: staged})
 	if err != nil || len(body) > uploadCompletionMaxBytes {
-		return "", nil, ErrInput
+		return nil, ErrInput
 	}
-	return "upload-completion-" + claim.Operation + ".json", body, nil
+	return body, nil
 }
