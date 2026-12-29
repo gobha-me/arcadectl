@@ -84,6 +84,12 @@ func (reader contextReader) Read(buffer []byte) (int, error) {
 
 func stageUpload(
 	ctx context.Context, root *os.Root, operation, saveName string, body io.Reader, limit int64, sync stageSync,
+) (StagedUpload, error) {
+	return stageUploadWithLength(ctx, root, operation, saveName, body, limit, -1, sync)
+}
+
+func stageUploadWithLength(
+	ctx context.Context, root *os.Root, operation, saveName string, body io.Reader, limit, contentLength int64, sync stageSync,
 ) (result StagedUpload, failure error) {
 	var empty StagedUpload
 	if ctx == nil || root == nil || body == nil || limit < int64(len(zipSignature)) || !operationPattern.MatchString(operation) ||
@@ -91,14 +97,8 @@ func stageUpload(
 		return empty, ErrInput
 	}
 	reader := contextReader{ctx, body}
-	var signature bytes.Buffer
-	// Copy preserves a terminal source error returned with the last
-	// signature bytes. The limited reader keeps this buffer at four bytes.
-	if _, err := io.Copy(&signature, io.LimitReader(reader, int64(len(zipSignature)))); err != nil {
+	if err := readUploadPrefix(reader); err != nil {
 		return empty, err
-	}
-	if !bytes.Equal(signature.Bytes(), zipSignature[:]) {
-		return empty, ErrInput
 	}
 
 	dir, err := root.Open(".")
@@ -131,25 +131,8 @@ func stageUpload(
 	}()
 
 	digest := sha256.New()
-	target := io.MultiWriter(stage, digest)
-	if _, err = target.Write(signature.Bytes()); err != nil {
-		return empty, ErrStorage
-	}
-	limited := &io.LimitedReader{R: reader, N: limit - int64(len(zipSignature))}
-	written, err := io.Copy(target, limited)
+	written, err := copyUploadArchive(ctx, reader, io.MultiWriter(stage, digest), limit, contentLength)
 	if err != nil {
-		return empty, err
-	}
-	if limited.N == 0 {
-		var excess [1]byte
-		switch _, err = io.ReadFull(reader, excess[:]); {
-		case err == nil:
-			return empty, ErrTooLarge
-		case !errors.Is(err, io.EOF):
-			return empty, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
 		return empty, err
 	}
 	file, err := identity(stage)
@@ -161,7 +144,7 @@ func stageUpload(
 	}
 
 	result = StagedUpload{
-		StageName: stageName, SaveName: saveName, Bytes: written + int64(len(zipSignature)),
+		StageName: stageName, SaveName: saveName, Bytes: written,
 		Digest: [sha256.Size]byte(digest.Sum(nil)), Directory: directory, File: file,
 	}
 	retained = true
@@ -171,6 +154,49 @@ func stageUpload(
 		return result, ErrUnconfirmed
 	}
 	return result, nil
+}
+
+func readUploadPrefix(reader io.Reader) error {
+	var signature bytes.Buffer
+	// Copy preserves a terminal source error returned with the last
+	// signature bytes. The limited reader keeps this buffer at four bytes.
+	if _, err := io.Copy(&signature, io.LimitReader(reader, int64(len(zipSignature)))); err != nil {
+		return err
+	}
+	if !bytes.Equal(signature.Bytes(), zipSignature[:]) {
+		return ErrInput
+	}
+	return nil
+}
+
+// copyUploadArchive includes the validated prefix in the destination and byte
+// count. Check framing only after the bounded read establishes EOF.
+func copyUploadArchive(ctx context.Context, reader io.Reader, target io.Writer, limit, contentLength int64) (int64, error) {
+	if _, err := target.Write(zipSignature[:]); err != nil {
+		return 0, ErrStorage
+	}
+	limited := &io.LimitedReader{R: reader, N: limit - int64(len(zipSignature))}
+	written, err := io.Copy(target, limited)
+	if err != nil {
+		return 0, err
+	}
+	if limited.N == 0 {
+		var excess [1]byte
+		switch _, err = io.ReadFull(reader, excess[:]); {
+		case err == nil:
+			return 0, ErrTooLarge
+		case !errors.Is(err, io.EOF):
+			return 0, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	length := written + int64(len(zipSignature))
+	if contentLength >= 0 && length != contentLength {
+		return 0, ErrInput
+	}
+	return length, nil
 }
 
 func identity(file *os.File) (diskIdentity, error) {

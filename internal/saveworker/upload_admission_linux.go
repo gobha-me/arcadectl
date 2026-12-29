@@ -42,6 +42,15 @@ func (r LocalUploadCompletionRecorder) AdmitClaimedUpload(
 	ctx context.Context, root *os.Root, claim StoppedSaveClaim, saveName string, body io.Reader,
 	observe func(context.Context) (StoppedSaveClaim, error),
 ) (UploadArchiveIdentity, error) {
+	return r.AdmitClaimedUploadWithLength(ctx, root, claim, saveName, body, -1, observe)
+}
+
+// AdmitClaimedUploadWithLength checks a known stream length before sealing the
+// stage and recording admission. A negative length indicates unknown framing.
+func (r LocalUploadCompletionRecorder) AdmitClaimedUploadWithLength(
+	ctx context.Context, root *os.Root, claim StoppedSaveClaim, saveName string, body io.Reader, contentLength int64,
+	observe func(context.Context) (StoppedSaveClaim, error),
+) (UploadArchiveIdentity, error) {
 	var empty UploadArchiveIdentity
 	if ctx == nil || root == nil || observe == nil || r.files == nil || body == nil ||
 		!claim.valid() || !operationPattern.MatchString(claim.Operation) || !ValidSaveName(saveName) {
@@ -63,7 +72,8 @@ func (r LocalUploadCompletionRecorder) AdmitClaimedUpload(
 			return empty, errors.Join(ErrUploadAdmissionUnconfirmed, err)
 		}
 	}
-	staged, err := StageUpload(ctx, root, claim.Operation, saveName, body)
+	staged, err := stageUploadWithLength(ctx, root, claim.Operation, saveName, body, MaxUploadBytes, contentLength,
+		stageSync{(*os.File).Sync, (*os.File).Sync})
 	if err != nil {
 		return empty, err
 	}
@@ -99,6 +109,29 @@ func (r LocalUploadCompletionRecorder) AdmitClaimedUpload(
 		return empty, errors.Join(ErrUploadAdmissionUnconfirmed, err)
 	}
 	return staged.archiveIdentity(), nil
+}
+
+// RetryAdmittedClaimedUpload hashes the supplied bounded archive through EOF
+// before resuming durable admission. The caller must resolve the original
+// operation, save root, private recorder and exclusive grant first.
+func (r LocalUploadCompletionRecorder) RetryAdmittedClaimedUpload(
+	ctx context.Context, root *os.Root, claim StoppedSaveClaim, saveName string, body io.Reader, contentLength int64,
+	observe func(context.Context) (StoppedSaveClaim, error),
+) error {
+	if ctx == nil || body == nil || !ValidSaveName(saveName) {
+		return ErrInput
+	}
+	reader := contextReader{ctx, body}
+	if err := readUploadPrefix(reader); err != nil {
+		return err
+	}
+	digest := sha256.New()
+	length, err := copyUploadArchive(ctx, reader, digest, MaxUploadBytes, contentLength)
+	if err != nil {
+		return err
+	}
+	archive := UploadArchiveIdentity{SaveName: saveName, Bytes: length, Digest: [sha256.Size]byte(digest.Sum(nil))}
+	return r.CompleteAdmittedClaimedUpload(ctx, root, claim, archive, observe)
 }
 
 // CompleteAdmittedClaimedUpload loads a durable admission and resumes it with
