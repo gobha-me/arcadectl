@@ -30,7 +30,11 @@ func PublishUpload(ctx context.Context, root *os.Root, operation string, staged 
 }
 
 func validPublication(ctx context.Context, root *os.Root, operation string, staged StagedUpload) bool {
-	return ctx != nil && root != nil && operationPattern.MatchString(operation) &&
+	return ctx != nil && root != nil && validUploadWitness(operation, staged)
+}
+
+func validUploadWitness(operation string, staged StagedUpload) bool {
+	return operationPattern.MatchString(operation) &&
 		staged.StageName == "."+operation+".part" && ValidSaveName(staged.SaveName) &&
 		staged.Bytes >= int64(len(zipSignature)) && staged.Bytes <= MaxUploadBytes
 }
