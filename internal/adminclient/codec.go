@@ -135,6 +135,9 @@ func destinationMatches(schema string, out any) bool {
 	case "Server":
 		_, ok := out.(*adminv1.Server)
 		return ok
+	case "SaveList":
+		_, ok := out.(*adminv1.SaveList)
+		return ok
 	case "ServerList":
 		_, ok := out.(*adminv1.ServerList)
 		return ok
@@ -253,6 +256,11 @@ func validateResponse(out any) error {
 		for _, endpoint := range v.Endpoints {
 			valid = valid && labelPattern.MatchString(endpoint.Name) && len(endpoint.Address) <= 253 && regexp.MustCompile("^[a-z0-9:][a-z0-9.:-]*$").MatchString(endpoint.Address) && (endpoint.Protocol == "TCP" || endpoint.Protocol == "UDP") && endpoint.Port > 0 && endpoint.Port <= 65535
 		}
+	case *adminv1.SaveList:
+		valid = v.Version == "v1" && v.Items != nil
+		for _, item := range v.Items {
+			valid = valid && item.Name != "" && len(item.Name) <= 127 && item.Bytes >= 0
+		}
 	case *adminv1.ServerList:
 		valid = v.Version == "v1" && len(v.Items) <= 100
 		seen := map[string]bool{}
@@ -323,7 +331,7 @@ func safeErrorCode(code string) bool {
 		return true
 	}
 	switch code {
-	case "unauthenticated", "forbidden", "unavailable", "internal", "not_found", "method_not_allowed", "invalid_content_type", "invalid_body", "invalid_idempotency_key", "precondition_required", "invalid_precondition", "precondition_failed", "idempotency_conflict", "commit_unknown":
+	case "unauthenticated", "forbidden", "unavailable", "internal", "not_found", "method_not_allowed", "invalid_content_type", "invalid_body", "invalid_idempotency_key", "save_requires_stopped_server", "save_too_large", "precondition_required", "invalid_precondition", "precondition_failed", "idempotency_conflict", "commit_unknown":
 		return true
 	}
 	return false

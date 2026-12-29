@@ -23,13 +23,13 @@ const formLifetime = 30 * time.Minute
 const formBodyLimit = 4096
 
 type formIntent struct {
-	Action, Name, ETag, Key string
-	Expires                 int64
+	Action, Name, ETag, Key, Save string
+	Expires                       int64
 }
 
 func validAction(action string) bool {
 	switch action {
-	case "create", "start", "stop", "delete":
+	case "create", "start", "stop", "delete", removeSaveAction:
 		return true
 	default:
 		return false
@@ -91,12 +91,19 @@ func (h *uiHandler) openForm(session, token, action string) (formIntent, bool) {
 	return intent, true
 }
 
-func (h *uiHandler) mutate(w http.ResponseWriter, r *http.Request, action string) {
+func (h *uiHandler) requireFormOrigin(w http.ResponseWriter, r *http.Request) bool {
 	// The reviewed browser-facing listener is HTTP. Forwarding headers cannot
 	// change the configured origin, and Host was already checked by ServeHTTP.
 	origins := r.Header.Values("Origin")
 	if len(origins) != 1 || origins[0] != "http://"+h.host {
 		http.Error(w, "Untrusted form origin.", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+func (h *uiHandler) mutate(w http.ResponseWriter, r *http.Request, action string) {
+	if !h.requireFormOrigin(w, r) {
 		return
 	}
 	contentTypes := r.Header.Values("Content-Type")
@@ -125,7 +132,7 @@ func (h *uiHandler) mutate(w http.ResponseWriter, r *http.Request, action string
 	}
 
 	values := r.PostForm
-	field := map[string]string{"create": "name", "delete": "confirm"}[action]
+	field := map[string]string{"create": "name", "delete": "confirm", removeSaveAction: "confirm"}[action]
 	if len(values["form"]) != 1 || (field == "" && len(values) != 1) ||
 		(field != "" && (len(values) != 2 || len(values[field]) != 1)) {
 		http.Error(w, "Invalid form fields.", http.StatusBadRequest)
@@ -135,6 +142,10 @@ func (h *uiHandler) mutate(w http.ResponseWriter, r *http.Request, action string
 	intent, ok := h.openForm(session, values.Get("form"), action)
 	if !ok {
 		http.Error(w, "Invalid or expired form. Open the server page again.", http.StatusForbidden)
+		return
+	}
+	if action == removeSaveAction {
+		h.removeSave(w, r, values.Get("form"), intent, values.Get("confirm"))
 		return
 	}
 	if action == "create" {

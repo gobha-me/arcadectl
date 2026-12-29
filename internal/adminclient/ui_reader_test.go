@@ -581,3 +581,50 @@ func TestUIReaderAcceptsVerifiedCAReplacement(t *testing.T) {
 		t.Fatalf("CA recovery error = %v, HTTP calls = %d", err, calls.Load())
 	}
 }
+
+func TestUIReaderReadsSaveListWithProjectedCredential(t *testing.T) {
+	credential := uiCredential(t)
+	const serverETag = "\"server:original:7\""
+	var calls []string
+	payload := adminv1.SaveList{Version: "v1", Items: []adminv1.SaveListItem{{Name: "world.zip", Bytes: 4}}}
+	config, ca := uiFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.URL.Path)
+		if r.Method != http.MethodGet || r.URL.RawQuery != "" ||
+			r.Header.Get("Authorization") != "Bearer "+credential.Token {
+			t.Error("unexpected projected request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/auth/self":
+			_ = json.NewEncoder(w).Encode(uiSelf(credential))
+		case "/v1/servers/factory/saves":
+			if r.Header.Get("If-Match") != serverETag {
+				t.Error("missing exact server precondition")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set(adminv1.SaveServerETagHeader, serverETag)
+			_ = json.NewEncoder(w).Encode(payload)
+		default:
+			t.Errorf("unexpected API path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	uiProjection(t, config, "first", credential.Token, ca)
+	reader := newUIFixtureReader(t, config)
+	if _, err := reader.ReadSaveList(context.Background(), "", serverETag); err == nil {
+		t.Fatal("empty server accepted")
+	}
+	if len(calls) != 0 {
+		t.Fatal("invalid server contacted the API")
+	}
+	result, err := reader.ReadSaveList(context.Background(), "factory", serverETag)
+	if err != nil || !reflect.DeepEqual(result, payload) {
+		t.Fatalf("list = %#v, error = %v", result, err)
+	}
+	if !reflect.DeepEqual(calls, []string{"/v1/auth/self", "/v1/servers/factory/saves"}) {
+		t.Fatalf("API calls = %v", calls)
+	}
+}
