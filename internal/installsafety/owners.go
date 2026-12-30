@@ -43,11 +43,11 @@ type ownerObservation struct {
 // safety, shared by the full admission phase over its COMPLETE observation.
 // It grants no fixture exemption, mutation, domain/worker settlement or cold
 // checkpoint. The inventory must remain the original signed journal inventory.
-func ValidateRetainedOwnerClosure(plan *installrender.Plan, s *Snapshot, inventory []installstate.Resource) error {
+func ValidateRetainedOwnerClosure(plan *installrender.Plan, s *Snapshot, inventory []installstate.Resource, retiring ...*installrender.Plan) error {
 	if !plan.IsTrusted() || !complete(s) {
 		return ErrInvalid
 	}
-	owned, removable, err := inventoryContract(plan, inventory)
+	owned, removable, err := inventoryContract(plan, inventory, retiring...)
 	if err != nil {
 		return err
 	}
@@ -75,6 +75,7 @@ func validateOwnerClosure(plan *installrender.Plan, s *Snapshot, inventory []ins
 		scopes[pair] = true
 	}
 	for _, r := range inventory {
+		scopes[r.Key.APIVersion+"/"+r.Key.Kind] = r.Key.Namespace != ""
 		if r.Retained {
 			retainedInventory[r.Key] = r.UID
 		}

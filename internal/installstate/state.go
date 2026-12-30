@@ -32,7 +32,7 @@ const (
 	BootstrapAnnotation = "arcade.gobha.me/installation-bootstrap"
 	MutationAnnotation  = "arcade.gobha.me/installation-mutation"
 	MaxBytes            = 64 * 1024
-	MaxResources        = 40 // the reviewed 38 resources plus two administrator Secrets
+	MaxResources        = 42 // 40 current public resources plus two administrator Secrets
 )
 
 var (
@@ -204,33 +204,39 @@ type contract struct {
 	phase    installrender.Phase
 }
 
-func contracts(plans []*installrender.Plan, namespace, profile string) (map[Key]contract, map[string]bool, error) {
+func contracts(plans []*installrender.Plan, namespace, profile string) (map[Key]contract, map[string]map[Key]contract, error) {
 	if len(plans) < 1 || len(plans) > 3 {
 		return nil, nil, ErrInvalid
 	}
 	keys := map[Key]contract{}
-	digests := map[string]bool{}
+	packages := map[string]map[Key]contract{}
 	for _, plan := range plans {
-		if !plan.IsTrusted() || plan.Namespace() != namespace || plan.Profile().ID != profile || digests[plan.Digest()] {
+		if !plan.IsTrusted() || plan.Namespace() != namespace || plan.Profile().ID != profile || packages[plan.Digest()] != nil {
 			return nil, nil, ErrInvalid
 		}
-		digests[plan.Digest()] = true
+		inventory := map[Key]contract{}
 		for _, resource := range plan.ResourceMetadata() {
 			key := Key{resource.APIVersion, resource.Kind, resource.Namespace, resource.Name}
 			value := contract{resource.Retained, resource.Phase}
-			if old, ok := keys[key]; ok && old != value {
+			_, duplicate := inventory[key]
+			if old, ok := keys[key]; duplicate || ok && old != value {
 				return nil, nil, ErrInvalid
 			}
-			keys[key] = value
+			keys[key], inventory[key] = value, value
 		}
+		packages[plan.Digest()] = inventory
 	}
 	for _, name := range []string{adminauth.CredentialSecretName, "arcadectl-api-tls"} {
-		keys[Key{"v1", "Secret", namespace, name}] = contract{true, installrender.API}
+		key, value := Key{"v1", "Secret", namespace, name}, contract{true, installrender.API}
+		keys[key] = value
+		for _, inventory := range packages {
+			inventory[key] = value
+		}
 	}
-	if len(keys) != MaxResources {
+	if len(keys) > MaxResources {
 		return nil, nil, ErrInvalid
 	}
-	return keys, digests, nil
+	return keys, packages, nil
 }
 
 func validate(d Document, plans []*installrender.Plan) error {
@@ -240,9 +246,17 @@ func validate(d Document, plans []*installrender.Plan) error {
 	if d.AdmissionRetirementRevision != 0 && (d.Mode != Uninstall || d.AdmissionRetirementRevision >= d.Revision || d.Stage == Preparing) {
 		return ErrInvalid
 	}
-	keys, digests, err := contracts(plans, d.Namespace, d.ProfileID)
-	if err != nil || !digests[d.TargetPackage] || d.ActivePackage != "" && !digests[d.ActivePackage] || d.PreviousPackage != "" && !digests[d.PreviousPackage] || d.ActivePackage != "" && d.PreviousPackage == d.ActivePackage {
+	_, packages, err := contracts(plans, d.Namespace, d.ProfileID)
+	target, active := packages[d.TargetPackage], packages[d.ActivePackage]
+	if err != nil || target == nil || d.ActivePackage != "" && active == nil || d.PreviousPackage != "" && packages[d.PreviousPackage] == nil || d.ActivePackage != "" && d.PreviousPackage == d.ActivePackage {
 		return ErrInvalid
+	}
+	lookup := func(key Key) (contract, bool) {
+		if c, ok := target[key]; ok {
+			return c, true
+		}
+		c, ok := active[key]
+		return c, ok
 	}
 	if d.ActivePackage == "" && (d.Mode != Install || d.Installed || d.PreviousPackage != "") {
 		return ErrInvalid
@@ -257,7 +271,7 @@ func validate(d Document, plans []*installrender.Plan) error {
 	seenUIDs := map[types.UID]bool{}
 	namespacePresent := false
 	for _, entry := range d.Resources {
-		c, ok := keys[entry.Key]
+		c, ok := lookup(entry.Key)
 		if !ok || entry.Retained != c.retained || entry.Phase != c.phase || !validIdentity(string(entry.UID)) || seenUIDs[entry.UID] || entry.Key.String() <= previous || !validHash(entry.Key, entry.TemplateSHA256) {
 			return ErrInvalid
 		}
@@ -273,10 +287,14 @@ func validate(d Document, plans []*installrender.Plan) error {
 		return ErrInvalid
 	}
 	if d.Stage == Complete {
-		expected := MaxResources
-		if !d.Installed {
-			expected = 20
-		} // 18 retained templates plus two Secrets
+		expected := 0
+		for _, resource := range target {
+			if d.Installed || resource.retained {
+				expected++
+			}
+		}
+		// At completion the active and target digests coincide. Sorted unique
+		// keys, exact membership and the count prove the full target inventory.
 		if len(d.Resources) != expected {
 			return ErrInvalid
 		}
@@ -287,7 +305,7 @@ func validate(d Document, plans []*installrender.Plan) error {
 		}
 	}
 	if p := d.Pending; p != nil {
-		c, ok := keys[p.Key]
+		c, ok := lookup(p.Key)
 		if !ok || d.Stage == Preparing || d.Stage == Complete || !hexID.MatchString(p.CreateNonce) {
 			return ErrInvalid
 		}

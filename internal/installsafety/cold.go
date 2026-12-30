@@ -28,11 +28,11 @@ var ErrCold = errors.New("installation current world or storage detachment is un
 // belong to the bound observer; no typed value or successful check is a lock.
 // Volumes are ONLY exact named GETs derived from bound namespace claims and,
 // when backing worlds exist, the complete global attachment-source closure.
-func ValidateCold(plan *installrender.Plan, s *Snapshot, r *RuntimeSnapshot, inventory []installstate.Resource, volumes []*corev1.PersistentVolume, games *catalog.Catalog) error {
+func ValidateCold(plan *installrender.Plan, s *Snapshot, r *RuntimeSnapshot, inventory []installstate.Resource, volumes []*corev1.PersistentVolume, games *catalog.Catalog, retiring ...*installrender.Plan) error {
 	if games == nil || !plan.IsTrusted() || !runtimeComplete(r, plan.Namespace()) {
 		return ErrInvalid
 	}
-	if err := Validate(plan, s, inventory); err != nil {
+	if err := Validate(plan, s, inventory, retiring...); err != nil {
 		return err
 	}
 	claims := recordedClaims(s)

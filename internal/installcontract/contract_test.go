@@ -221,7 +221,11 @@ func namespaceJournal(t *testing.T, template *Template) (*unstructured.Unstructu
 func TestEveryReviewedResourceAndFrozenPredecessorMatches(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		c := testContract(t, legacy)
-		if len(c.resources) != 38 {
+		count := 40
+		if legacy {
+			count = 38
+		}
+		if len(c.resources) != count {
 			t.Fatal("incomplete contract")
 		}
 		for key := range c.resources {

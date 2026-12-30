@@ -49,7 +49,7 @@ func (e *Engine) bootstrapAccess(ctx context.Context, s *installstate.Snapshot) 
 		key := installstate.Key{APIVersion: resource.APIVersion, Kind: resource.Kind, Namespace: resource.Namespace, Name: resource.Name}
 		entry, _ := e.inventory(d, key)
 		switch key.Kind {
-		case "Service", "Deployment":
+		case "Service", "NetworkPolicy", "Deployment":
 			if entry != nil {
 				return nil, ErrAdmission
 			}

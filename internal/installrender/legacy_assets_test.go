@@ -69,8 +69,13 @@ func TestLegacyAndCurrentRenderUseTheirOwnReviewedRoles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(legacyObjects) != 27 || len(currentObjects) != 27 {
+	if len(legacyObjects) != 27 || len(currentObjects) != 29 {
 		t.Fatal("renderer resource counts changed")
+	}
+	for path, payload := range legacy {
+		if bytes.Contains(payload, []byte("save-handoff")) {
+			t.Fatalf("handoff resource or mount leaked into %s", path)
+		}
 	}
 	if bytes.Contains(legacy[installpackage.ControllerPath], []byte(`"replicasets"`)) || !bytes.Contains(current[installpackage.ControllerPath], []byte(`"replicasets"`)) {
 		t.Fatal("legacy/current read authority was not routed independently")

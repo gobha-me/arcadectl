@@ -26,6 +26,7 @@ import (
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	crdv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -87,6 +88,9 @@ func New(plan *installrender.Plan) (*Contract, error) {
 	for _, r := range plan.Resources() {
 		o := r.Object
 		key := installstate.Key{APIVersion: o.GetAPIVersion(), Kind: o.GetKind(), Namespace: o.GetNamespace(), Name: o.GetName()}
+		if _, duplicate := c.resources[key]; duplicate {
+			return nil, ErrInvalid
+		}
 		c.resources[key] = r
 		for _, paused := range []bool{false, true} {
 			if paused && (key.Kind != "Deployment" || r.Phase != installrender.Controllers) {
@@ -437,6 +441,8 @@ func decodeBody(kind string, body []byte) (runtime.Object, error) {
 		result = &corev1.ServiceAccount{}
 	case "v1/Service":
 		result = &corev1.Service{}
+	case "networking.k8s.io/v1/NetworkPolicy":
+		result = &networkingv1.NetworkPolicy{}
 	case "apps/v1/Deployment":
 		result = &appsv1.Deployment{}
 	case "rbac.authorization.k8s.io/v1/Role":

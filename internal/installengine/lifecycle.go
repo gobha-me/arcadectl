@@ -367,13 +367,14 @@ func (l *Lifecycle) inventory(ctx context.Context, s *installstate.Snapshot, crd
 	if target == nil {
 		return ErrInvalid
 	}
+	retirements := l.engine.rollbackRetirements(d)
 	for _, r := range d.Resources {
 		if r.Key.Kind == "Secret" {
 			continue // private workflow verifies these without public content hashes
 		}
 		_, t := l.engine.inventory(d, r.Key)
 		want, err := target.Template(r.Key, false)
-		if t == nil || err != nil || complete && r.TemplateSHA256 != want.Hash() {
+		if t == nil || err != nil && (complete || !slices.Contains(retirements, r.Key)) || complete && r.TemplateSHA256 != want.Hash() {
 			return ErrOwnership
 		}
 		live, err := l.engine.access.Get(ctx, r.Key)
@@ -396,6 +397,11 @@ func (l *Lifecycle) inventory(ctx context.Context, s *installstate.Snapshot, crd
 		}
 	}
 	if complete {
+		for _, key := range retirements {
+			if _, err := l.engine.access.Get(ctx, key); !apierrors.IsNotFound(err) {
+				return ErrOwnership
+			}
+		}
 		for _, r := range l.engine.plans[d.TargetPackage].Resources() {
 			key := resourceKey(r)
 			entry, _ := l.engine.inventory(d, key)
@@ -447,6 +453,12 @@ func (l *Lifecycle) ordered(d installstate.Document) []installstate.Key {
 		}
 		if installRank(a) == 3 && (a.Kind == "ServiceAccount") != (b.Kind == "ServiceAccount") {
 			if a.Kind == "ServiceAccount" {
+				return -1
+			}
+			return 1
+		}
+		if installRank(a) == 3 && bootstrapRBACKey(a) != bootstrapRBACKey(b) {
+			if bootstrapRBACKey(a) {
 				return -1
 			}
 			return 1
@@ -667,6 +679,19 @@ func (l *Lifecycle) nextApplySelection(d installstate.Document) (lifecycleApplyS
 
 func (l *Lifecycle) applyOwned(ctx context.Context, s *installstate.Snapshot, opts LifecycleOptions, secrets *retainedBootstrapSecrets) (*installstate.Snapshot, error) {
 	d := s.Document()
+	for _, key := range l.engine.rollbackRetirements(d) {
+		if r, _ := l.engine.inventory(d, key); r != nil {
+			for _, gate := range []Checkpoint{AdmissionEffective, ColdSafety, RuntimeStopped} {
+				if err := l.check(ctx, gate, s, opts); err != nil {
+					return s, err
+				}
+			}
+			return l.engine.delete(ctx, s, key, true)
+		}
+		if _, err := l.engine.access.Get(ctx, key); !apierrors.IsNotFound(err) {
+			return s, ErrOwnership
+		}
+	}
 	selection, selected, selectionErr := l.nextApplySelection(d)
 	if d.Mode != installstate.Install {
 		// Upgrade/rollback's rank>=3 action still owes the existing NEW full
@@ -791,7 +816,7 @@ func deleteRank(k installstate.Key) int {
 	switch k.Kind {
 	case "Deployment":
 		return 0
-	case "Service":
+	case "Service", "NetworkPolicy":
 		return 1
 	case "RoleBinding", "ClusterRoleBinding":
 		return 2

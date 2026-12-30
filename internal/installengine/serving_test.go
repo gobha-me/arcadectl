@@ -152,17 +152,21 @@ func newServingFixtureWithPlan(t *testing.T, plan *installrender.Plan, others ..
 			candidate = servingObject(t, deployment)
 		}
 		if key.Kind == "Service" {
-			service = &corev1.Service{}
-			if decodeServing(candidate, service) != nil {
+			allocated := &corev1.Service{}
+			if decodeServing(candidate, allocated) != nil {
 				t.Fatal("service fixture")
 			}
-			service.Spec.SessionAffinity = corev1.ServiceAffinityNone
-			service.Spec.InternalTrafficPolicy = ptr.To(corev1.ServiceInternalTrafficPolicyCluster)
-			service.Spec.IPFamilyPolicy = ptr.To(corev1.IPFamilyPolicySingleStack)
-			service.Spec.ClusterIP = "10.96.0.10"
-			service.Spec.ClusterIPs = []string{"10.96.0.10"}
-			service.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol}
-			candidate = servingObject(t, service)
+			allocated.Spec.SessionAffinity = corev1.ServiceAffinityNone
+			allocated.Spec.InternalTrafficPolicy = ptr.To(corev1.ServiceInternalTrafficPolicyCluster)
+			allocated.Spec.IPFamilyPolicy = ptr.To(corev1.IPFamilyPolicySingleStack)
+			allocated.Spec.ClusterIP = "10.96.0.11"
+			if key.Name == "arcadectl-api" {
+				allocated.Spec.ClusterIP = "10.96.0.10"
+				service = allocated
+			}
+			allocated.Spec.ClusterIPs = []string{allocated.Spec.ClusterIP}
+			allocated.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol}
+			candidate = servingObject(t, allocated)
 		}
 		f.access.objects[key] = candidate
 		doc.Resources = append(doc.Resources, installstate.Resource{Key: key, UID: candidate.GetUID(), TemplateSHA256: template.Hash(), Retained: resource.Retained, Phase: resource.Phase})
@@ -188,7 +192,11 @@ func newServingFixtureWithPlan(t *testing.T, plan *installrender.Plan, others ..
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(doc.Resources) != 40 || deployment == nil || service == nil {
+	wantResources := 42
+	if plan.Manifest().SourceSHA == installrender.LegacySourceSHA {
+		wantResources = 40
+	}
+	if len(doc.Resources) != wantResources || deployment == nil || service == nil {
 		t.Fatal("complete fixture missing")
 	}
 	hash := "bcdfg23456"

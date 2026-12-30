@@ -112,7 +112,7 @@ func TestNamespacePlanConsistentAndDefensive(t *testing.T) {
 			t.Fatal("wrong plan identity")
 		}
 		resources := plan.Resources()
-		if len(resources) != 38 {
+		if len(resources) != 40 {
 			t.Fatalf("resources=%d", len(resources))
 		}
 		retained := 0

@@ -65,11 +65,11 @@ type Snapshot struct {
 // from the original-identity Namespace journal, not labels or name-based
 // adoption. The caller must additionally correlate live resources with the
 // trusted plan and perform actual dry-run admission probes.
-func Validate(plan *installrender.Plan, snapshot *Snapshot, inventory []installstate.Resource) error {
+func Validate(plan *installrender.Plan, snapshot *Snapshot, inventory []installstate.Resource, retiring ...*installrender.Plan) error {
 	if !plan.IsTrusted() || !complete(snapshot) {
 		return ErrInvalid
 	}
-	owned, removable, err := inventoryContract(plan, inventory)
+	owned, removable, err := inventoryContract(plan, inventory, retiring...)
 	if err != nil {
 		return err
 	}
@@ -107,13 +107,28 @@ func complete(s *Snapshot) bool {
 	return true
 }
 
-func inventoryContract(plan *installrender.Plan, inventory []installstate.Resource) (map[installstate.Key]types.UID, map[types.UID]bool, error) {
-	if len(inventory) == 0 || len(inventory) > installstate.MaxResources {
+func inventoryContract(plan *installrender.Plan, inventory []installstate.Resource, retiring ...*installrender.Plan) (map[installstate.Key]types.UID, map[types.UID]bool, error) {
+	if len(inventory) == 0 || len(inventory) > installstate.MaxResources || len(retiring) > 1 {
 		return nil, nil, ErrOwnership
 	}
 	contracts := map[installstate.Key]installrender.ResourceMetadata{}
 	for _, r := range plan.ResourceMetadata() {
 		contracts[installstate.Key{APIVersion: r.APIVersion, Kind: r.Kind, Namespace: r.Namespace, Name: r.Name}] = r
+	}
+	for _, active := range retiring {
+		if !active.IsTrusted() || active.Namespace() != plan.Namespace() || active.Profile() != plan.Profile() {
+			return nil, nil, ErrOwnership
+		}
+		for _, r := range active.ResourceMetadata() {
+			key := installstate.Key{APIVersion: r.APIVersion, Kind: r.Kind, Namespace: r.Namespace, Name: r.Name}
+			if existing, ok := contracts[key]; ok {
+				if existing != r {
+					return nil, nil, ErrOwnership
+				}
+			} else if !r.Retained {
+				contracts[key] = r
+			}
+		}
 	}
 	for _, name := range []string{adminauth.CredentialSecretName, "arcadectl-api-tls"} {
 		contracts[installstate.Key{APIVersion: "v1", Kind: "Secret", Namespace: plan.Namespace(), Name: name}] = installrender.ResourceMetadata{Retained: true, Phase: installrender.API}

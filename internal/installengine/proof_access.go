@@ -185,7 +185,12 @@ func (a *HTTPAccess) checkVersion(ctx context.Context, profile installpackage.Pr
 
 var proofGroups = []string{"v1", "apps/v1", "batch/v1", "coordination.k8s.io/v1", "discovery.k8s.io/v1", "storage.k8s.io/v1", "rbac.authorization.k8s.io/v1", "apiextensions.k8s.io/v1", "admissionregistration.k8s.io/v1", "authorization.k8s.io/v1", "arcade.gobha.me/v1alpha1"}
 
+const networkingGroup = "networking.k8s.io/v1"
+
 func discoveryPath(gv string) (string, error) {
+	if gv == networkingGroup {
+		return "/apis/" + gv, nil
+	}
 	for _, known := range proofGroups {
 		if known == gv {
 			if gv == "v1" {

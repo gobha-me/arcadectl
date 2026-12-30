@@ -299,7 +299,9 @@ func (w *fixtureWire) observePhaseLocked(ctx context.Context) (*fixturePhaseObse
 		traceAdmissionPhase(ctx, admissionPhaseStorage, -1)
 		s, r := o.Snapshot(), o.Runtime()
 		volumes, err := a.prerequisites.coldVolumes(ctx, s, r)
-		if err != nil || installsafety.ValidateCSIDetachment(s.Claims, r.Attachments, volumes) != nil || installsafety.ValidateRetainedOwnerClosure(request.Target, s, request.Snapshot.Document().Resources) != nil || !local() {
+		d := request.Snapshot.Document()
+		if err != nil || installsafety.ValidateCSIDetachment(s.Claims, r.Attachments, volumes) != nil ||
+			installsafety.ValidateRetainedOwnerClosure(request.Target, s, d.Resources, a.prerequisites.engine.rollbackInventory(d)...) != nil || !local() {
 			return nil, ErrFixtures
 		}
 		if phaseVolumesMatch(worlds, phase, live, volumes) != nil {

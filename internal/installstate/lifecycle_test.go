@@ -95,7 +95,7 @@ func TestCompleteInventoryContainsEveryReviewedObject(t *testing.T) {
 				d.Mode = Uninstall
 			}
 			d.Resources = lifecycleResources(t, plan, !installed)
-			want := 40
+			want := 42
 			if !installed {
 				want = 20
 			}

@@ -40,7 +40,11 @@ func TestResourceMetadataMatchesSignedParameterizedResourcesAndIsDefensive(t *te
 			for i, r := range objects {
 				want[i] = ResourceMetadata{APIVersion: r.Object.GetAPIVersion(), Kind: r.Object.GetKind(), Namespace: r.Object.GetNamespace(), Name: r.Object.GetName(), Retained: r.Retained, Phase: r.Phase}
 			}
-			if len(want) != 38 || !reflect.DeepEqual(p.ResourceMetadata(), want) {
+			count := 40
+			if tc.legacy {
+				count = 38
+			}
+			if len(want) != count || !reflect.DeepEqual(p.ResourceMetadata(), want) {
 				t.Fatal("metadata differs from whole signed resources")
 			}
 			returned := p.ResourceMetadata()

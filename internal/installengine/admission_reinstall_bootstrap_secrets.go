@@ -37,7 +37,7 @@ func (w *retainedBootstrapSecrets) release() {
 }
 
 // Selection only, never authority: the owned source and closed signed union
-// are authenticated separately. Once a Service/executor exists, use ordinary
+// are authenticated separately. Once a network resource or executor exists, use ordinary
 // full installed-state verification, not this bootstrap reader.
 func retainedBootstrapPhase(d installstate.Document) bool {
 	if d.Mode != installstate.Install || d.ActivePackage == "" || d.Installed || d.AdmissionRetirementRevision != 0 ||
@@ -45,7 +45,7 @@ func retainedBootstrapPhase(d installstate.Document) bool {
 		return false
 	}
 	for _, entry := range d.Resources {
-		if entry.Key.Kind == "Service" || entry.Key.Kind == "Deployment" {
+		if entry.Key.Kind == "Service" || entry.Key.Kind == "NetworkPolicy" || entry.Key.Kind == "Deployment" {
 			return false
 		}
 	}

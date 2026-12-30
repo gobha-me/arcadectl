@@ -197,14 +197,53 @@ func (e *Engine) desired(d installstate.Document, key installstate.Key, digest s
 	return t, nil
 }
 
-func deletionAllowed(d installstate.Document, r *installstate.Resource, t *installcontract.Template) bool {
+func (e *Engine) deletionAllowed(d installstate.Document, r *installstate.Resource, t *installcontract.Template) bool {
 	if r == nil || t == nil || r.Retained || r.Key.Kind == "Namespace" || r.Key.Kind == "Secret" {
 		return false
 	}
 	if d.Stage == installstate.Quiescing {
 		return r.Key.Kind == "Deployment" && r.Phase == installrender.API
 	}
-	return d.Mode == installstate.Uninstall && d.Stage == installstate.Applying
+	if d.Stage != installstate.Applying {
+		return false
+	}
+	if d.Mode == installstate.Uninstall {
+		return true
+	}
+	if d.Mode != installstate.Rollback || !slices.Contains(e.rollbackRetirements(d), r.Key) {
+		return false
+	}
+	original, err := e.contracts[d.ActivePackage].Template(r.Key, false)
+	return err == nil && original.Hash() == r.TemplateSHA256
+}
+
+// Only non-retained addresses in the exact active package can be retired.
+func (e *Engine) rollbackRetirements(d installstate.Document) []installstate.Key {
+	active := e.rollbackInventory(d)
+	if len(active) == 0 {
+		return nil
+	}
+	var keys []installstate.Key
+	target := e.contracts[d.TargetPackage]
+	for _, r := range active[0].ResourceMetadata() {
+		if r.Retained {
+			continue
+		}
+		key := installstate.Key{APIVersion: r.APIVersion, Kind: r.Kind, Namespace: r.Namespace, Name: r.Name}
+		if _, err := target.Template(key, false); err != nil {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// A signed active rollback source remains part of the safety inventory until
+// its original non-retained resources have been retired.
+func (e *Engine) rollbackInventory(d installstate.Document) []*installrender.Plan {
+	if d.Mode == installstate.Rollback && e.compatible(d) {
+		return []*installrender.Plan{e.plans[d.ActivePackage]}
+	}
+	return nil
 }
 
 // Apply persists an exact public nonce and before UID/RV before ONE real create
@@ -367,7 +406,7 @@ func (e *Engine) delete(ctx context.Context, s *installstate.Snapshot, key insta
 	}
 	d := fresh.Document()
 	r, t := e.inventory(d, key)
-	if d.Pending != nil || !deletionAllowed(d, r, t) {
+	if d.Pending != nil || !e.deletionAllowed(d, r, t) {
 		return nil, ErrInvalid
 	}
 	if d.AdmissionRetirementRevision != 0 && e.verifyRetiredAdmission(ctx, fresh) != nil {
@@ -498,7 +537,7 @@ func (e *Engine) recoverPreparedWithOperation(ctx context.Context, s *installsta
 	var target *installcontract.Template
 	if p.Action == installstate.Delete {
 		r, old := e.inventory(d, p.Key)
-		if !deletionAllowed(d, r, old) {
+		if !e.deletionAllowed(d, r, old) {
 			return fresh, ErrInvalid
 		}
 	} else {
