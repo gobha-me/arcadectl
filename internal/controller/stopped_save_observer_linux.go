@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -17,8 +18,10 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -29,7 +32,6 @@ import (
 type StoppedSaveGrant struct {
 	Claim           saveworker.StoppedSaveClaim
 	DataIdentity    string
-	LeaseHolder     string
 	PVName          string
 	PVUID           types.UID
 	CSIDriver       string
@@ -48,259 +50,287 @@ func StoppedSaveLeaseFence(acquired metav1.MicroTime) string {
 	return "lease-acquired:" + acquired.UTC().Format(time.RFC3339Nano)
 }
 
-// StoppedSaveEvidence supplies reads outside the controller's standing access.
-// Lists must be fresh, complete, unfiltered namespace reads from the same API
-// server as the observer. Driver must be the fresh cluster-scoped CSIDriver GET
-// for the bound PV. The caller must verify that Kubernetes VolumeAttachments
-// govern the exact backing volume on its original path, including any prior
-// use. A current driver setting alone cannot prove that history.
-type StoppedSaveEvidence struct {
-	Grant                        StoppedSaveGrant
-	CronJobs                     *batchv1.CronJobList
-	StatefulSets                 *appsv1.StatefulSetList
-	DaemonSets                   *appsv1.DaemonSetList
-	ReplicationControllers       *corev1.ReplicationControllerList
-	Driver                       *storagev1.CSIDriver
-	VolumeAttachmentPathVerified bool
+// StoppedSaveWorker identifies the exact Job and Pod pinned by the holder.
+// The Pod must be controlled by that Job and reference the granted claim.
+type StoppedSaveWorker struct {
+	Job arcade.ExactLocalReference
+	Pod arcade.ExactLocalReference
 }
 
-// StoppedSaveEvidenceReader is a trusted, already authorized caller's read-only
-// callback. It must collect evidence anew on every invocation under the exact
-// held grant and return that grant with the evidence. The operation boundary
-// must exclude concurrent consumers through the save effect.
-type StoppedSaveEvidenceReader func(context.Context, StoppedSaveGrant) (StoppedSaveEvidence, error)
+func (w StoppedSaveWorker) valid() bool {
+	return w.Job.Name != "" && w.Job.UID != "" && w.Pod.Name != "" && w.Pod.UID != ""
+}
 
-// StoppedSaveObserver is the controller-only entry point. Controller reads
-// alone leave this save path unconfirmed.
+const stoppedSaveOperationAnnotation = "arcade.gobha.me/save-operation"
+
+// StoppedSaveObserver checks the boundary before launching a worker.
 func (r *ArcadeOperationReconciler) StoppedSaveObserver(grant StoppedSaveGrant) func(context.Context) (saveworker.StoppedSaveClaim, error) {
-	return r.StoppedSaveObserverWithEvidence(grant, nil)
+	return r.stoppedSaveObserver(grant, StoppedSaveWorker{})
 }
 
-// StoppedSaveObserverWithEvidence binds the grant by value for ResolvedSaveUpload.
-// It requires the controller's uncached APIReader and a trusted evidence reader.
-// This slice supports one retained CSI filesystem claim with no exempt mount.
-func (r *ArcadeOperationReconciler) StoppedSaveObserverWithEvidence(grant StoppedSaveGrant, readEvidence StoppedSaveEvidenceReader) func(context.Context) (saveworker.StoppedSaveClaim, error) {
+// StoppedSaveWorkerObserver checks the boundary while the exact worker is
+// mounted. Its caller must retain the same Lease through the entire effect.
+func (r *ArcadeOperationReconciler) StoppedSaveWorkerObserver(grant StoppedSaveGrant, worker StoppedSaveWorker) func(context.Context) (saveworker.StoppedSaveClaim, error) {
+	if !worker.valid() {
+		return func(context.Context) (saveworker.StoppedSaveClaim, error) {
+			return saveworker.StoppedSaveClaim{}, stoppedSaveUnconfirmed("incomplete save worker identity")
+		}
+	}
+	return r.stoppedSaveObserver(grant, worker)
+}
+
+func (r *ArcadeOperationReconciler) stoppedSaveObserver(grant StoppedSaveGrant, worker StoppedSaveWorker) func(context.Context) (saveworker.StoppedSaveClaim, error) {
 	return func(ctx context.Context) (saveworker.StoppedSaveClaim, error) {
-		if err := r.observeStoppedSave(ctx, grant, readEvidence); err != nil {
+		_, err := r.observeStoppedSave(ctx, grant, worker, false)
+		if err != nil {
 			return saveworker.StoppedSaveClaim{}, err
 		}
 		return grant.Claim, nil
 	}
 }
 
-func (r *ArcadeOperationReconciler) observeStoppedSave(ctx context.Context, grant StoppedSaveGrant, readEvidence StoppedSaveEvidenceReader) error {
+// ReleaseStoppedSave retires the fence after the exact Job and Pod are gone
+// and the original PV has no remaining attachment. The holder must have
+// finished worker I/O and deleted the Job before requesting release.
+func (r *ArcadeOperationReconciler) ReleaseStoppedSave(ctx context.Context, grant StoppedSaveGrant, worker StoppedSaveWorker) error {
+	if r.Client == nil || !worker.valid() {
+		return stoppedSaveUnconfirmed("incomplete save fence release")
+	}
+	lease, err := r.observeStoppedSave(ctx, grant, worker, true)
+	if err != nil {
+		return err
+	}
+	if err := r.Delete(ctx, lease, client.Preconditions{UID: &lease.UID, ResourceVersion: &lease.ResourceVersion}); err != nil {
+		return errors.Join(stoppedSaveUnconfirmed("save fence release is unconfirmed"), err)
+	}
+	return nil
+}
+
+func (r *ArcadeOperationReconciler) observeStoppedSave(ctx context.Context, grant StoppedSaveGrant, worker StoppedSaveWorker, release bool) (*coordinationv1.Lease, error) {
 	claim := grant.Claim
 	if ctx == nil || r.APIReader == nil || r.Catalog == nil || claim.Operation == "" || claim.Namespace == "" ||
 		claim.ServerName == "" || claim.ServerUID == "" || claim.Generation < 1 || claim.ClaimName == "" || claim.ClaimUID == "" ||
-		claim.LeaseUID == "" || claim.Fence == "" || grant.DataIdentity == "" || grant.LeaseHolder == "" ||
+		claim.LeaseUID == "" || claim.Fence == "" || grant.DataIdentity == "" ||
 		grant.PVName == "" || grant.PVUID == "" || grant.CSIDriver == "" || grant.CSIVolumeHandle == "" {
-		return stoppedSaveUnconfirmed("incomplete stopped save grant or observer")
+		return nil, stoppedSaveUnconfirmed("incomplete stopped save grant or observer")
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	reader := r.reader()
-	if err := verifyStoppedSaveLease(ctx, reader, grant); err != nil {
-		return err
+	if _, err := verifyStoppedSaveLease(ctx, reader, grant); err != nil {
+		return nil, err
 	}
 	serverKey := client.ObjectKey{Namespace: claim.Namespace, Name: claim.ServerName}
 	var server arcade.GameServer
 	if err := reader.Get(ctx, serverKey, &server); err != nil || client.ObjectKeyFromObject(&server) != serverKey ||
 		string(server.UID) != claim.ServerUID || server.Generation != claim.Generation || !server.DeletionTimestamp.IsZero() {
-		return stoppedSaveUnconfirmed("exact GameServer unavailable")
+		return nil, stoppedSaveUnconfirmed("exact GameServer unavailable")
 	}
 	definition, err := r.Catalog.Get(server.Spec.Game)
 	if err != nil {
-		return stoppedSaveUnconfirmed("game definition unavailable")
+		return nil, stoppedSaveUnconfirmed("game definition unavailable")
 	}
 	plan, err := platformkube.BuildStopClaims(&server, definition)
 	if err != nil || plan.DataIdentity != grant.DataIdentity || len(plan.DataClaims) != 1 {
-		return stoppedSaveUnconfirmed("retained data selection is unavailable or ambiguous")
+		return nil, stoppedSaveUnconfirmed("retained data selection is unavailable or ambiguous")
 	}
 	planned := plan.DataClaims[0]
 	if planned.Desired.Name != claim.ClaimName || string(planned.RequiredUID) != claim.ClaimUID {
-		return stoppedSaveUnconfirmed("selected claim differs from the original claim")
+		return nil, stoppedSaveUnconfirmed("selected claim differs from the original claim")
 	}
 	data := &arcade.RetainedDataReference{Identity: grant.DataIdentity, Claims: []arcade.RetainedDataClaimReference{{
 		Path:     planned.Desired.Labels[platformkube.LabelDataPath],
 		ClaimRef: arcade.ExactLocalReference{Name: claim.ClaimName, UID: claim.ClaimUID},
 	}}}
-	if !operationRuntimeObserved(&server, arcade.DesiredStateStopped, data) {
-		return stoppedSaveUnconfirmed("exact stopped generation and retained data are unobserved")
+	if server.Spec.DesiredState != arcade.DesiredStateStopped || !sameDataSelection(data, server.Status.ObservedData) {
+		return nil, stoppedSaveUnconfirmed("desired state is not stopped or retained data selection changed")
 	}
 	var claims corev1.PersistentVolumeClaimList
 	if err := reader.List(ctx, &claims, client.InNamespace(claim.Namespace), client.MatchingLabels{
 		platformkube.LabelDataIdentity: grant.DataIdentity,
-	}); err != nil || !completeStoppedSaveList(claims.ListMeta) || len(claims.Items) != 1 {
-		return stoppedSaveUnconfirmed("retained claim inventory is unavailable or ambiguous")
+	}); err != nil || !installsafety.CompleteObservedList(&claims, claim.Namespace) || len(claims.Items) != 1 {
+		return nil, stoppedSaveUnconfirmed("retained claim inventory is unavailable or ambiguous")
 	}
 	pvc := &claims.Items[0]
 	if client.ObjectKeyFromObject(pvc) != client.ObjectKeyFromObject(planned.Desired) || validateExistingDataClaim(pvc, planned) != nil ||
 		pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName != grant.PVName || !saveFilesystem(pvc.Spec.VolumeMode) {
-		return stoppedSaveUnconfirmed("original retained claim is not exactly bound")
+		return nil, stoppedSaveUnconfirmed("original retained claim is not exactly bound")
 	}
-	if err := verifyStoppedSaveEvidence(ctx, grant, readEvidence); err != nil {
-		return err
+	if err := verifyStoppedSaveRuntime(ctx, reader, &server); err != nil {
+		return nil, err
 	}
-	if err := verifyStoppedSaveRuntime(ctx, reader, &server, pvc.Name); err != nil {
-		return err
+	node, err := observeStoppedSavePods(ctx, reader, grant, worker, release)
+	if err != nil {
+		return nil, err
 	}
-	if err := verifyStoppedSaveBacking(ctx, reader, grant, &claims); err != nil {
-		return err
+	if err := verifyStoppedSaveBacking(ctx, reader, grant, pvc, node); err != nil {
+		return nil, err
 	}
 	// Close the observation with the same server state and lease acquisition.
 	// The caller's held grant provides serialization across these API reads.
 	var current arcade.GameServer
 	if err := reader.Get(ctx, serverKey, &current); err != nil || client.ObjectKeyFromObject(&current) != serverKey ||
 		current.UID != server.UID || server.ResourceVersion == "" || current.ResourceVersion != server.ResourceVersion {
-		return stoppedSaveUnconfirmed("GameServer changed during stopped save observation")
+		return nil, stoppedSaveUnconfirmed("GameServer changed during stopped save observation")
 	}
-	if err := verifyStoppedSaveLease(ctx, reader, grant); err != nil {
-		return err
-	}
-	return ctx.Err()
+	return verifyStoppedSaveLease(ctx, reader, grant)
 }
 
-func verifyStoppedSaveLease(ctx context.Context, reader client.Reader, grant StoppedSaveGrant) error {
+func verifyStoppedSaveLease(ctx context.Context, reader client.Reader, grant StoppedSaveGrant) (*coordinationv1.Lease, error) {
 	claim := grant.Claim
 	key := client.ObjectKey{Namespace: claim.Namespace, Name: platformkube.DataOperationLeaseName(grant.DataIdentity)}
 	var lease coordinationv1.Lease
 	if err := reader.Get(ctx, key, &lease); err != nil || client.ObjectKeyFromObject(&lease) != key ||
-		string(lease.UID) != claim.LeaseUID || !lease.DeletionTimestamp.IsZero() || len(lease.OwnerReferences) != 0 ||
+		string(lease.UID) != claim.LeaseUID || !lease.DeletionTimestamp.IsZero() || lease.ResourceVersion == "" || len(lease.OwnerReferences) != 0 ||
 		lease.Labels[platformkube.LabelManagedBy] != platformkube.ManagerName || lease.Labels[platformkube.LabelInstance] != claim.ServerName ||
 		lease.Labels[platformkube.LabelDataIdentity] != grant.DataIdentity ||
 		lease.Labels[operationReceiptUIDLabel] != "" || lease.Labels[platformkube.LabelBackupUID] != "" ||
 		lease.Labels[platformkube.LabelRestoreUID] != "" || lease.Labels[platformkube.LabelDestroyUID] != "" ||
-		lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != grant.LeaseHolder || lease.Spec.LeaseDurationSeconds != nil ||
+		lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != claim.Operation || lease.Spec.LeaseDurationSeconds != nil ||
 		lease.Spec.Strategy != nil || lease.Spec.PreferredHolder != nil || (lease.Spec.LeaseTransitions != nil && *lease.Spec.LeaseTransitions != 0) ||
 		lease.Spec.AcquireTime == nil || StoppedSaveLeaseFence(*lease.Spec.AcquireTime) != claim.Fence {
-		return stoppedSaveUnconfirmed("exact stopped save lease acquisition is unconfirmed")
+		return nil, stoppedSaveUnconfirmed("exact stopped save lease acquisition is unconfirmed")
 	}
-	return nil
+	return &lease, ctx.Err()
 }
 
-func verifyStoppedSaveRuntime(ctx context.Context, reader client.Reader, server *arcade.GameServer, claimName string) error {
+func verifyStoppedSaveRuntime(ctx context.Context, reader client.Reader, server *arcade.GameServer) error {
 	var deployments appsv1.DeploymentList
-	if err := reader.List(ctx, &deployments, client.InNamespace(server.Namespace)); err != nil || !completeStoppedSaveList(deployments.ListMeta) {
+	if err := reader.List(ctx, &deployments, client.InNamespace(server.Namespace)); err != nil || !installsafety.CompleteObservedList(&deployments, server.Namespace) {
 		return stoppedSaveUnconfirmed("Deployment inventory is unavailable or incomplete")
 	}
-	claims := map[string]bool{claimName: true}
+	var sets appsv1.ReplicaSetList
+	if err := reader.List(ctx, &sets, client.InNamespace(server.Namespace)); err != nil || !installsafety.CompleteObservedList(&sets, server.Namespace) {
+		return stoppedSaveUnconfirmed("ReplicaSet inventory is unavailable or incomplete")
+	}
+	gameDeployments := map[string]bool{server.Name: true}
 	for _, deployment := range deployments.Items {
-		if deployment.Name == server.Name || controlledBy(deployment.OwnerReferences, "GameServer", server.Name, server.UID) ||
-			runtimePodBlocksDrain(deployment.Spec.Template.Labels, deployment.Spec.Template.Spec, server.Name, claims, true) {
-			return stoppedSaveUnconfirmed("a Deployment can still produce a runtime or retained claim consumer")
+		if deployment.Name != server.Name && !controlledBy(deployment.OwnerReferences, "GameServer", server.Name, server.UID) &&
+			!saveGamePod(deployment.Spec.Template.Labels, server.Name) {
+			continue
+		}
+		gameDeployments[deployment.Name] = true
+		if !saveReplicasZero(deployment.Spec.Replicas, deployment.Status.Replicas, deployment.Status.TerminatingReplicas, deployment.Generation, deployment.Status.ObservedGeneration) {
+			return stoppedSaveUnconfirmed("game Deployment replicas are not confirmed zero")
 		}
 	}
-	var jobs batchv1.JobList
-	if err := reader.List(ctx, &jobs, client.InNamespace(server.Namespace)); err != nil || !installsafety.CompleteObservedList(&jobs, server.Namespace) {
-		return stoppedSaveUnconfirmed("Job inventory is unavailable or incomplete")
-	}
-	for _, job := range jobs.Items {
-		template := &job.Spec.Template
-		if runtimePodBlocksDrain(template.Labels, template.Spec, server.Name, claims, true) {
-			return stoppedSaveUnconfirmed("a Job can still produce a runtime or retained claim consumer")
+	for _, set := range sets.Items {
+		owner := metav1.GetControllerOf(&set)
+		if !saveGamePod(set.Spec.Template.Labels, server.Name) && !(owner != nil && owner.Kind == "Deployment" && gameDeployments[owner.Name]) {
+			continue
 		}
-	}
-	runtime := GameServerReconciler{APIReader: reader}
-	if remains, err := runtime.runtimePodsRemainWithMounts(ctx, server, nil, true); err != nil || remains {
-		return stoppedSaveUnconfirmed("runtime or retained claim consumers are not confirmed drained")
+		if !saveReplicasZero(set.Spec.Replicas, set.Status.Replicas, set.Status.TerminatingReplicas, set.Generation, set.Status.ObservedGeneration) {
+			return stoppedSaveUnconfirmed("game ReplicaSet replicas are not confirmed zero")
+		}
 	}
 	return nil
 }
 
-func verifyStoppedSaveEvidence(ctx context.Context, grant StoppedSaveGrant, readEvidence StoppedSaveEvidenceReader) error {
-	if readEvidence == nil {
-		return stoppedSaveUnconfirmed("authorized producer and CSI path evidence is required")
-	}
-	evidence, err := readEvidence(ctx, grant)
-	if err != nil || evidence.Grant != grant {
-		return stoppedSaveUnconfirmed("authorized evidence for the exact grant is unavailable")
-	}
-	driver := evidence.Driver
-	if !evidence.VolumeAttachmentPathVerified || driver == nil || driver.Name != grant.CSIDriver || driver.Namespace != "" ||
-		driver.UID == "" || driver.ResourceVersion == "" || !driver.DeletionTimestamp.IsZero() || driver.Spec.AttachRequired == nil || !*driver.Spec.AttachRequired {
-		return stoppedSaveUnconfirmed("the original CSI path is not confirmed to require VolumeAttachment")
-	}
-	namespace := grant.Claim.Namespace
-	if evidence.CronJobs == nil || !installsafety.CompleteObservedList(evidence.CronJobs, namespace) ||
-		evidence.StatefulSets == nil || !installsafety.CompleteObservedList(evidence.StatefulSets, namespace) ||
-		evidence.DaemonSets == nil || !installsafety.CompleteObservedList(evidence.DaemonSets, namespace) ||
-		evidence.ReplicationControllers == nil || !installsafety.CompleteObservedList(evidence.ReplicationControllers, namespace) {
-		return stoppedSaveUnconfirmed("additional workload producer inventory is unavailable or incomplete")
-	}
-	claims := map[string]bool{grant.Claim.ClaimName: true}
-	blocks := func(template *corev1.PodTemplateSpec) bool {
-		return template == nil || runtimePodBlocksDrain(template.Labels, template.Spec, grant.Claim.ServerName, claims, true)
-	}
-	for _, job := range evidence.CronJobs.Items {
-		if blocks(&job.Spec.JobTemplate.Spec.Template) {
-			return stoppedSaveUnconfirmed("a CronJob can still produce a runtime or retained claim consumer")
+func saveGamePod(labels map[string]string, serverName string) bool {
+	return runtimePodBlocksDrain(labels, corev1.PodSpec{}, serverName, nil, true)
+}
+
+func saveReplicasZero(desired *int32, current int32, terminating *int32, generation, observed int64) bool {
+	return desired != nil && *desired == 0 && current == 0 && ptr.Deref(terminating, 0) == 0 &&
+		generation > 0 && observed == generation
+}
+
+// A worker may have an attachment while it is mounted. In both other phases
+// this returns an empty node, requiring absence of every attachment for the PV.
+func observeStoppedSavePods(ctx context.Context, reader client.Reader, grant StoppedSaveGrant, worker StoppedSaveWorker, release bool) (string, error) {
+	claim := grant.Claim
+	claims := map[string]bool{claim.ClaimName: true}
+	if worker.valid() {
+		if worker.Job.Name != "save-"+claim.Operation {
+			return "", stoppedSaveUnconfirmed("save Job name does not match the grant")
 		}
-	}
-	for _, set := range evidence.StatefulSets.Items {
-		if blocks(&set.Spec.Template) {
-			return stoppedSaveUnconfirmed("a StatefulSet can still produce a runtime or retained claim consumer")
-		}
-		for _, template := range set.Spec.VolumeClaimTemplates {
-			if installsafety.StatefulSetClaimNameMatches(grant.Claim.ClaimName, set.Name, template.Name) {
-				return stoppedSaveUnconfirmed("a StatefulSet claim template can still select the retained claim")
+		var job batchv1.Job
+		key := client.ObjectKey{Namespace: claim.Namespace, Name: worker.Job.Name}
+		err := reader.Get(ctx, key, &job)
+		switch {
+		case release:
+			if !apierrors.IsNotFound(err) {
+				return "", stoppedSaveUnconfirmed("save Job disappearance is unconfirmed")
 			}
+		case err != nil || client.ObjectKeyFromObject(&job) != key || string(job.UID) != worker.Job.UID ||
+			job.ResourceVersion == "" || job.Annotations[stoppedSaveOperationAnnotation] != claim.Operation || !job.DeletionTimestamp.IsZero() ||
+			!runtimePodBlocksDrain(nil, job.Spec.Template.Spec, claim.ServerName, claims, true):
+			return "", stoppedSaveUnconfirmed("exact save Job is unavailable")
 		}
 	}
-	for _, set := range evidence.DaemonSets.Items {
-		if blocks(&set.Spec.Template) {
-			return stoppedSaveUnconfirmed("a DaemonSet can still produce a runtime or retained claim consumer")
+	var pods corev1.PodList
+	if err := reader.List(ctx, &pods, client.InNamespace(claim.Namespace)); err != nil || !installsafety.CompleteObservedList(&pods, claim.Namespace) {
+		return "", stoppedSaveUnconfirmed("Pod inventory is unavailable or incomplete")
+	}
+	node := ""
+	for _, pod := range pods.Items {
+		usesClaim := runtimePodBlocksDrain(nil, pod.Spec, claim.ServerName, claims, true)
+		owner := metav1.GetControllerOf(&pod)
+		workerOwned := owner != nil && owner.APIVersion == "batch/v1" && owner.Kind == "Job" &&
+			owner.Name == worker.Job.Name && string(owner.UID) == worker.Job.UID
+		if worker.valid() && (pod.Name == worker.Pod.Name || string(pod.UID) == worker.Pod.UID || workerOwned) {
+			if release || pod.Name != worker.Pod.Name || string(pod.UID) != worker.Pod.UID || !workerOwned ||
+				!usesClaim || pod.Spec.NodeName == "" || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
+				return "", stoppedSaveUnconfirmed("exact save Pod is unavailable or another worker remains")
+			}
+			node = pod.Spec.NodeName
+			continue
+		}
+		if usesClaim || saveGamePod(pod.Labels, claim.ServerName) {
+			return "", stoppedSaveUnconfirmed("a game Pod or another retained claim consumer remains")
 		}
 	}
-	for _, controller := range evidence.ReplicationControllers.Items {
-		if blocks(controller.Spec.Template) {
-			return stoppedSaveUnconfirmed("a ReplicationController template is unavailable or can still use the retained claim")
-		}
+	if worker.valid() && !release && node == "" {
+		return "", stoppedSaveUnconfirmed("exact save Pod is unavailable")
 	}
-	return nil
+	return node, nil
 }
 
-func verifyStoppedSaveBacking(ctx context.Context, reader client.Reader, grant StoppedSaveGrant, claims *corev1.PersistentVolumeClaimList) error {
-	pvc := &claims.Items[0]
+func verifyStoppedSaveBacking(ctx context.Context, reader client.Reader, grant StoppedSaveGrant, pvc *corev1.PersistentVolumeClaim, workerNode string) error {
 	bound := &corev1.PersistentVolume{}
 	if err := reader.Get(ctx, client.ObjectKey{Name: grant.PVName}, bound); err != nil || bound.Name != grant.PVName ||
-		bound.UID != grant.PVUID || bound.Status.Phase != corev1.VolumeBound || !saveFilesystem(bound.Spec.VolumeMode) ||
+		bound.Namespace != "" || bound.UID != grant.PVUID || bound.ResourceVersion == "" || !bound.DeletionTimestamp.IsZero() ||
+		bound.Status.Phase != corev1.VolumeBound || !saveFilesystem(bound.Spec.VolumeMode) ||
 		bound.Spec.ClaimRef == nil || bound.Spec.ClaimRef.Namespace != pvc.Namespace || bound.Spec.ClaimRef.Name != pvc.Name ||
 		bound.Spec.ClaimRef.UID != pvc.UID || bound.Spec.CSI == nil || bound.Spec.CSI.Driver != grant.CSIDriver ||
 		bound.Spec.CSI.VolumeHandle != grant.CSIVolumeHandle {
 		return stoppedSaveUnconfirmed("original backing volume is not bound to the exact retained claim")
 	}
 	var attachments storagev1.VolumeAttachmentList
-	if err := reader.List(ctx, &attachments); err != nil || !completeStoppedSaveList(attachments.ListMeta) || len(attachments.Items) > installsafety.MaxObjectsPerList {
+	if err := reader.List(ctx, &attachments); err != nil || !installsafety.CompleteObservedList(&attachments, "") {
 		return stoppedSaveUnconfirmed("volume attachment inventory is unavailable or incomplete")
 	}
-	volumes := []*corev1.PersistentVolume{bound}
-	seen := map[string]bool{bound.Name: true}
+	matched := false
 	for _, attachment := range attachments.Items {
-		name := attachment.Spec.Source.PersistentVolumeName
-		if name == nil || seen[*name] {
+		source := attachment.Spec.Source
+		if (source.PersistentVolumeName == nil) == (source.InlineVolumeSpec == nil) {
+			return stoppedSaveUnconfirmed("volume attachment source is ambiguous")
+		}
+		if source.PersistentVolumeName == nil {
+			if csi := source.InlineVolumeSpec.CSI; csi != nil && csi.Driver == grant.CSIDriver && csi.VolumeHandle == grant.CSIVolumeHandle {
+				return stoppedSaveUnconfirmed("an inline attachment names the original backing volume")
+			}
 			continue
 		}
-		// A different PV name can refer to the same physical CSI volume.
-		volume := &corev1.PersistentVolume{}
-		if err := reader.Get(ctx, client.ObjectKey{Name: *name}, volume); err != nil || volume.Name != *name {
-			return stoppedSaveUnconfirmed("backing volume of an attachment is unavailable")
+		if *source.PersistentVolumeName == "" {
+			return stoppedSaveUnconfirmed("volume attachment source is incomplete")
 		}
-		volumes = append(volumes, volume)
-		seen[*name] = true
-	}
-	if err := installsafety.ValidateCSIDetachment(claims, &attachments, volumes); err != nil {
-		return stoppedSaveUnconfirmed("original backing volume detachment is unconfirmed")
+		if *source.PersistentVolumeName != grant.PVName {
+			continue
+		}
+		if matched || workerNode == "" || attachment.Spec.NodeName != workerNode || attachment.Spec.Attacher != grant.CSIDriver ||
+			!attachment.DeletionTimestamp.IsZero() || !attachment.Status.Attached ||
+			attachment.Status.AttachError != nil || attachment.Status.DetachError != nil {
+			return stoppedSaveUnconfirmed("original volume attachment is not confirmed for the exact worker")
+		}
+		matched = true
 	}
 	return nil
 }
 
 func saveFilesystem(mode *corev1.PersistentVolumeMode) bool {
 	return mode == nil || *mode == corev1.PersistentVolumeFilesystem
-}
-
-func completeStoppedSaveList(meta metav1.ListMeta) bool {
-	return meta.Continue == "" && (meta.RemainingItemCount == nil || *meta.RemainingItemCount == 0)
 }
 
 func stoppedSaveUnconfirmed(reason string) error {

@@ -66,11 +66,11 @@ func newStoppedSaveFixture(t *testing.T) stoppedSaveFixture {
 	acquired := metav1.NewMicroTime(time.Date(2026, 12, 1, 2, 3, 4, 123456000, time.UTC))
 	lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: platformkube.DataOperationLeaseName(plan.DataIdentity), Namespace: server.Namespace, UID: "lease-uid",
 		Labels: map[string]string{platformkube.LabelManagedBy: platformkube.ManagerName, platformkube.LabelInstance: server.Name, platformkube.LabelDataIdentity: plan.DataIdentity}},
-		Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("trusted-holder"), AcquireTime: &acquired}}
+		Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("upload-operation"), AcquireTime: &acquired}}
 	grant := StoppedSaveGrant{Claim: saveworker.StoppedSaveClaim{Operation: "upload-operation", Namespace: server.Namespace, ServerName: server.Name,
 		ServerUID: string(server.UID), Generation: server.Generation, ClaimName: claim.Name, ClaimUID: string(claim.UID),
 		LeaseUID: string(lease.UID), Fence: "lease-acquired:2026-12-01T02:03:04.123456Z"},
-		DataIdentity: plan.DataIdentity, LeaseHolder: *lease.Spec.HolderIdentity, PVName: volume.Name, PVUID: volume.UID,
+		DataIdentity: plan.DataIdentity, PVName: volume.Name, PVUID: volume.UID,
 		CSIDriver: volume.Spec.CSI.Driver, CSIVolumeHandle: volume.Spec.CSI.VolumeHandle}
 	return stoppedSaveFixture{grant: grant, server: server, claim: claim, volume: volume, lease: lease}
 }
@@ -117,20 +117,7 @@ func (f stoppedSaveFixture) reconciler(t *testing.T, hooks interceptor.Funcs) (*
 		envelope.SetResourceVersion("1000")
 		return nil
 	}
-	return &ArcadeOperationReconciler{APIReader: interceptor.NewClient(kube, hooks), Catalog: native.Catalog}, kube
-}
-
-func (f stoppedSaveFixture) readEvidence(context.Context, StoppedSaveGrant) (StoppedSaveEvidence, error) {
-	metadata := metav1.ListMeta{ResourceVersion: "1000"}
-	return StoppedSaveEvidence{
-		Grant: f.grant, VolumeAttachmentPathVerified: true,
-		CronJobs: &batchv1.CronJobList{ListMeta: metadata}, StatefulSets: &appsv1.StatefulSetList{ListMeta: metadata},
-		DaemonSets: &appsv1.DaemonSetList{ListMeta: metadata}, ReplicationControllers: &corev1.ReplicationControllerList{ListMeta: metadata},
-		Driver: &storagev1.CSIDriver{
-			ObjectMeta: metav1.ObjectMeta{Name: f.grant.CSIDriver, UID: "csi-driver-uid", ResourceVersion: "1000"},
-			Spec:       storagev1.CSIDriverSpec{AttachRequired: ptr.To(true)},
-		},
-	}, nil
+	return &ArcadeOperationReconciler{Client: kube, APIReader: interceptor.NewClient(kube, hooks), Catalog: native.Catalog}, kube
 }
 
 func TestStoppedSaveObserverExactGrant(t *testing.T) {
@@ -138,15 +125,18 @@ func TestStoppedSaveObserverExactGrant(t *testing.T) {
 	if got := StoppedSaveLeaseFence(*f.lease.Spec.AcquireTime); got != f.grant.Claim.Fence {
 		t.Fatalf("acquisition fence = %q, want %q", got, f.grant.Claim.Fence)
 	}
-	unrelated := f.volume.DeepCopy()
-	unrelated.Name, unrelated.UID, unrelated.Spec.CSI.VolumeHandle = "unrelated-pv", "unrelated-uid", "other-disk"
-	f.extra = []client.Object{unrelated, stoppedSaveAttachment(unrelated.Name), &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: "unrelated-job", Namespace: f.claim.Namespace, UID: "unrelated-job-uid"},
-		Spec:       batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: stoppedSavePodSpec("other-claim")}},
-	}}
+	f.server.Status.Phase = arcade.PhaseStopping
+	f.extra = []client.Object{
+		stoppedSaveAttachment("unrelated-pv"),
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: f.server.Name, Namespace: f.server.Namespace, UID: "deployment", Generation: 2},
+			Spec:       appsv1.DeploymentSpec{Replicas: ptr.To[int32](0)},
+			Status:     appsv1.DeploymentStatus{ObservedGeneration: 2},
+		},
+	}
 	r, kube := f.reconciler(t, interceptor.Funcs{})
 	ctx := t.Context()
-	observe := r.StoppedSaveObserverWithEvidence(f.grant, f.readEvidence)
+	observe := r.StoppedSaveObserver(f.grant)
 	check := func() {
 		t.Helper()
 		if got, err := observe(ctx); err != nil || got != f.grant.Claim {
@@ -175,7 +165,7 @@ func TestStoppedSaveObserverExactReattach(t *testing.T) {
 	f := newStoppedSaveFixture(t)
 	f.reattach("retained-claim")
 	r, _ := f.reconciler(t, interceptor.Funcs{})
-	if got, err := r.StoppedSaveObserverWithEvidence(f.grant, f.readEvidence)(t.Context()); err != nil || got != f.grant.Claim {
+	if got, err := r.StoppedSaveObserver(f.grant)(t.Context()); err != nil || got != f.grant.Claim {
 		t.Fatalf("observe reattached claim = %#v, %v", got, err)
 	}
 }
@@ -196,6 +186,9 @@ func (f *stoppedSaveFixture) reattach(claimName string) {
 func TestStoppedSaveObserverResolvedUpload(t *testing.T) {
 	f := newStoppedSaveFixture(t)
 	f.grant.Claim.Operation = "ao-" + strings.Repeat("a", 52)
+	f.lease.Spec.HolderIdentity = &f.grant.Claim.Operation
+	worker, job, pod := f.workerObjects()
+	f.extra = []client.Object{job, pod}
 	r, kube := f.reconciler(t, interceptor.Funcs{})
 	base := t.TempDir()
 	saves := filepath.Join(base, "saves")
@@ -214,7 +207,7 @@ func TestStoppedSaveObserverResolvedUpload(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	claim := f.grant.Claim
 	resolved := apiserver.ResolvedSaveUpload{Resolution: apiserver.SaveUploadFresh, Claim: claim, Saves: root,
-		Recorder: saveworker.NewLocalUploadCompletionRecorder(store), Observe: r.StoppedSaveObserverWithEvidence(f.grant, f.readEvidence)}
+		Recorder: saveworker.NewLocalUploadCompletionRecorder(store), Observe: r.StoppedSaveWorkerObserver(f.grant, worker)}
 	const archive = "PK\x03\x04synthetic-test-stream"
 	request := apiserver.SaveUploadRequest{SaveMutationRequest: apiserver.SaveMutationRequest{
 		Namespace: claim.Namespace, ServerName: claim.ServerName, SaveName: "fixture.zip", OperationID: claim.Operation,
@@ -244,9 +237,7 @@ func TestStoppedSaveObserverRejectsChangedOrMissingEvidence(t *testing.T) {
 		{"server absent", func(f *stoppedSaveFixture) { f.server = nil }},
 		{"server replaced", func(f *stoppedSaveFixture) { f.server.UID = "replacement" }},
 		{"server generation advanced", func(f *stoppedSaveFixture) { f.server.Generation++ }},
-		{"stale stopped status", func(f *stoppedSaveFixture) { f.server.Status.ObservedGeneration-- }},
 		{"desired running", func(f *stoppedSaveFixture) { f.server.Spec.DesiredState = arcade.DesiredStateRunning }},
-		{"runtime draining", func(f *stoppedSaveFixture) { f.server.Status.Phase = arcade.PhaseStopping }},
 		{"missing observed data", func(f *stoppedSaveFixture) { f.server.Status.ObservedData = nil }},
 		{"status-only attachment switch", func(f *stoppedSaveFixture) {
 			f.server.Status.ActiveData = f.server.Status.ObservedData.DeepCopy()
@@ -275,13 +266,13 @@ func TestStoppedSaveObserverRejectsChangedOrMissingEvidence(t *testing.T) {
 		{"unobservable opaque fence", func(f *stoppedSaveFixture) { f.grant.Claim.Fence = "opaque-grant" }},
 		{"lease transferred", func(f *stoppedSaveFixture) { f.lease.Spec.LeaseTransitions = ptr.To[int32](1) }},
 		{"expiring lease", func(f *stoppedSaveFixture) { f.lease.Spec.LeaseDurationSeconds = ptr.To[int32](30) }},
-		{"foreign lifecycle lease", func(f *stoppedSaveFixture) { f.lease.Labels[operationReceiptUIDLabel] = f.grant.LeaseHolder }},
+		{"foreign lifecycle lease", func(f *stoppedSaveFixture) { f.lease.Labels[operationReceiptUIDLabel] = f.grant.Claim.Operation }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newStoppedSaveFixture(t)
 			tc.change(&f)
 			r, _ := f.reconciler(t, interceptor.Funcs{})
-			assertStoppedSaveUnconfirmed(t, r.StoppedSaveObserverWithEvidence(f.grant, f.readEvidence))
+			assertStoppedSaveUnconfirmed(t, r.StoppedSaveObserver(f.grant))
 		})
 	}
 }
@@ -291,49 +282,40 @@ func TestStoppedSaveObserverRejectsRuntimeAndAttachmentIntent(t *testing.T) {
 		name  string
 		extra func(stoppedSaveFixture) []client.Object
 	}{
-		{"deployment still present", func(f stoppedSaveFixture) []client.Object {
-			return []client.Object{&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: f.server.Name, Namespace: f.server.Namespace}}}
+		{"game Deployment still has a replica", func(f stoppedSaveFixture) []client.Object {
+			return []client.Object{&appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: f.server.Name, Namespace: f.server.Namespace, UID: "deployment", Generation: 2},
+				Spec:       appsv1.DeploymentSpec{Replicas: ptr.To[int32](1)},
+				Status:     appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 1},
+			}}
 		}},
-		{"renamed deployment with claim", func(f stoppedSaveFixture) []client.Object {
-			return []client.Object{&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "other-deployment", Namespace: f.server.Namespace},
-				Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: stoppedSavePodSpec(f.claim.Name)}}}}
-		}},
-		{"surviving ReplicaSet with claim", func(f stoppedSaveFixture) []client.Object {
-			return []client.Object{&appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "old-replica-set", Namespace: f.server.Namespace},
-				Spec: appsv1.ReplicaSetSpec{Template: corev1.PodTemplateSpec{Spec: stoppedSavePodSpec(f.claim.Name)}}}}
-		}},
-		{"suspended Job with read-only claim and no Pods", func(f stoppedSaveFixture) []client.Object {
-			return []client.Object{&batchv1.Job{ObjectMeta: f.producerMetadata(), Spec: batchv1.JobSpec{
-				Suspend: ptr.To(true), Template: corev1.PodTemplateSpec{Spec: stoppedSavePodSpec(f.claim.Name)},
-			}}}
+		{"old game ReplicaSet still has a live replica", func(f stoppedSaveFixture) []client.Object {
+			return []client.Object{&appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "old-replica-set", Namespace: f.server.Namespace, UID: "replica-set", Generation: 2,
+					OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: f.server.Name, UID: "old-deployment", Controller: ptr.To(true)}}},
+				Spec:   appsv1.ReplicaSetSpec{Replicas: ptr.To[int32](0)},
+				Status: appsv1.ReplicaSetStatus{ObservedGeneration: 2, Replicas: 1},
+			}}
 		}},
 		{"terminal read-only Pod with claim", func(f stoppedSaveFixture) []client.Object {
-			return []client.Object{&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "old-pod", Namespace: f.server.Namespace},
+			return []client.Object{&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "old-pod", Namespace: f.server.Namespace, UID: "old-pod-uid"},
 				Spec: stoppedSavePodSpec(f.claim.Name), Status: corev1.PodStatus{Phase: corev1.PodSucceeded}}}
 		}},
 		{"pending VolumeAttachment", func(f stoppedSaveFixture) []client.Object {
 			return []client.Object{stoppedSaveAttachment(f.volume.Name)}
-		}},
-		{"attachment with missing named PV", func(f stoppedSaveFixture) []client.Object {
-			return []client.Object{stoppedSaveAttachment("unresolved-pv")}
-		}},
-		{"attachment by CSI alias", func(f stoppedSaveFixture) []client.Object {
-			alias := f.volume.DeepCopy()
-			alias.Name, alias.UID = "alias-pv", "alias-uid"
-			return []client.Object{alias, stoppedSaveAttachment(alias.Name)}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newStoppedSaveFixture(t)
 			f.extra = tc.extra(f)
 			r, _ := f.reconciler(t, interceptor.Funcs{})
-			assertStoppedSaveUnconfirmed(t, r.StoppedSaveObserverWithEvidence(f.grant, f.readEvidence))
+			assertStoppedSaveUnconfirmed(t, r.StoppedSaveObserver(f.grant))
 		})
 	}
 }
 
 func TestStoppedSaveObserverRejectsIncompleteOrFailedReads(t *testing.T) {
-	for _, kind := range []string{"PersistentVolumeClaimList", "DeploymentList", "ReplicaSetList", "PodList", "JobList", "VolumeAttachmentList"} {
+	for _, kind := range []string{"PersistentVolumeClaimList", "DeploymentList", "ReplicaSetList", "PodList", "VolumeAttachmentList"} {
 		for _, fail := range []bool{false, true} {
 			name := "partial " + kind
 			if fail {
@@ -350,8 +332,8 @@ func TestStoppedSaveObserverRejectsIncompleteOrFailedReads(t *testing.T) {
 						return c.List(ctx, out, opts...)
 					}
 					if fail {
-						if kind == "JobList" {
-							return apierrors.NewForbidden(schema.GroupResource{Group: "batch", Resource: "jobs"}, "", errors.New("read denied"))
+						if kind == "VolumeAttachmentList" {
+							return apierrors.NewForbidden(schema.GroupResource{Group: "storage.k8s.io", Resource: "volumeattachments"}, "", errors.New("read denied"))
 						}
 						return errors.New("Kubernetes list unavailable")
 					}
@@ -366,130 +348,9 @@ func TestStoppedSaveObserverRejectsIncompleteOrFailedReads(t *testing.T) {
 					return nil
 				}})
 				r.Client = kube // Healthy cached evidence cannot replace the direct read.
-				assertStoppedSaveUnconfirmed(t, r.StoppedSaveObserverWithEvidence(f.grant, f.readEvidence))
+				assertStoppedSaveUnconfirmed(t, r.StoppedSaveObserver(f.grant))
 			})
 		}
-	}
-}
-
-func TestStoppedSaveObserverRequiresAuthorizedEvidence(t *testing.T) {
-	f := newStoppedSaveFixture(t)
-	r, _ := f.reconciler(t, interceptor.Funcs{})
-	assertStoppedSaveUnconfirmed(t, r.StoppedSaveObserver(f.grant))
-	for _, tc := range []struct {
-		name   string
-		change func(*StoppedSaveEvidence)
-	}{
-		{"zero value", func(e *StoppedSaveEvidence) { *e = StoppedSaveEvidence{} }},
-		{"other operation", func(e *StoppedSaveEvidence) { e.Grant.Claim.Operation = "other" }},
-		{"other lease fence", func(e *StoppedSaveEvidence) { e.Grant.Claim.Fence = "other" }},
-		{"other volume handle", func(e *StoppedSaveEvidence) { e.Grant.CSIVolumeHandle = "other" }},
-		{"absent driver", func(e *StoppedSaveEvidence) { e.Driver = nil }},
-		{"same-name driver without path proof", func(e *StoppedSaveEvidence) { e.VolumeAttachmentPathVerified = false }},
-		{"other driver", func(e *StoppedSaveEvidence) { e.Driver.Name = "other.csi.example" }},
-		{"unversioned driver", func(e *StoppedSaveEvidence) { e.Driver.ResourceVersion = "" }},
-		{"terminating driver", func(e *StoppedSaveEvidence) { e.Driver.DeletionTimestamp = ptr.To(metav1.Now()) }},
-		{"AttachRequired unknown", func(e *StoppedSaveEvidence) { e.Driver.Spec.AttachRequired = nil }},
-		{"AttachRequired false", func(e *StoppedSaveEvidence) { e.Driver.Spec.AttachRequired = ptr.To(false) }},
-		{"absent CronJob inventory", func(e *StoppedSaveEvidence) { e.CronJobs = nil }},
-		{"absent StatefulSet inventory", func(e *StoppedSaveEvidence) { e.StatefulSets = nil }},
-		{"absent DaemonSet inventory", func(e *StoppedSaveEvidence) { e.DaemonSets = nil }},
-		{"absent ReplicationController inventory", func(e *StoppedSaveEvidence) { e.ReplicationControllers = nil }},
-		{"paginated CronJobs", func(e *StoppedSaveEvidence) { e.CronJobs.Continue = "more" }},
-		{"truncated StatefulSets", func(e *StoppedSaveEvidence) { e.StatefulSets.RemainingItemCount = ptr.To(int64(1)) }},
-		{"unversioned DaemonSets", func(e *StoppedSaveEvidence) { e.DaemonSets.ResourceVersion = "" }},
-		{"foreign namespace CronJob", func(e *StoppedSaveEvidence) {
-			metadata := f.producerMetadata()
-			metadata.Namespace = "other"
-			e.CronJobs.Items = []batchv1.CronJob{{ObjectMeta: metadata}}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			observe := r.StoppedSaveObserverWithEvidence(f.grant, func(ctx context.Context, grant StoppedSaveGrant) (StoppedSaveEvidence, error) {
-				evidence, _ := f.readEvidence(ctx, grant)
-				tc.change(&evidence)
-				return evidence, nil
-			})
-			assertStoppedSaveUnconfirmed(t, observe)
-		})
-	}
-}
-
-func TestStoppedSaveObserverRejectsSurvivingSupplementalProducers(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		reason string
-		change func(*StoppedSaveEvidence, stoppedSaveFixture)
-	}{
-		{"suspended CronJob", "a CronJob", func(e *StoppedSaveEvidence, f stoppedSaveFixture) {
-			e.CronJobs.Items = []batchv1.CronJob{{ObjectMeta: f.producerMetadata(), Spec: batchv1.CronJobSpec{
-				Suspend: ptr.To(true), JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: stoppedSavePodSpec(f.claim.Name)}}},
-			}}}
-		}},
-		{"scaled down StatefulSet with an explicit claim", "a StatefulSet can", func(e *StoppedSaveEvidence, f stoppedSaveFixture) {
-			e.StatefulSets.Items = []appsv1.StatefulSet{{ObjectMeta: f.producerMetadata(), Spec: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(0)), Template: corev1.PodTemplateSpec{Spec: stoppedSavePodSpec(f.claim.Name)},
-			}}}
-		}},
-		{"scaled down StatefulSet with a generated claim", "a StatefulSet claim template", func(e *StoppedSaveEvidence, f stoppedSaveFixture) {
-			e.StatefulSets.Items = []appsv1.StatefulSet{{ObjectMeta: f.producerMetadata(), Spec: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(0)), VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "world"}}},
-			}}}
-		}},
-		{"DaemonSet", "a DaemonSet", func(e *StoppedSaveEvidence, f stoppedSaveFixture) {
-			e.DaemonSets.Items = []appsv1.DaemonSet{{ObjectMeta: f.producerMetadata(), Spec: appsv1.DaemonSetSpec{
-				Template: corev1.PodTemplateSpec{Spec: stoppedSavePodSpec(f.claim.Name)},
-			}}}
-		}},
-		{"ReplicationController", "a ReplicationController template", func(e *StoppedSaveEvidence, f stoppedSaveFixture) {
-			e.ReplicationControllers.Items = []corev1.ReplicationController{{ObjectMeta: f.producerMetadata(), Spec: corev1.ReplicationControllerSpec{
-				Template: &corev1.PodTemplateSpec{Spec: stoppedSavePodSpec(f.claim.Name)},
-			}}}
-		}},
-		{"ReplicationController without a template", "a ReplicationController template", func(e *StoppedSaveEvidence, f stoppedSaveFixture) {
-			e.ReplicationControllers.Items = []corev1.ReplicationController{{ObjectMeta: f.producerMetadata()}}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newStoppedSaveFixture(t)
-			f.reattach("world-" + f.producerMetadata().Name + "-12")
-			r, _ := f.reconciler(t, interceptor.Funcs{})
-			observe := r.StoppedSaveObserverWithEvidence(f.grant, func(ctx context.Context, grant StoppedSaveGrant) (StoppedSaveEvidence, error) {
-				evidence, _ := f.readEvidence(ctx, grant)
-				tc.change(&evidence, f)
-				return evidence, nil
-			})
-			if err := assertStoppedSaveUnconfirmed(t, observe); !strings.Contains(err.Error(), tc.reason) {
-				t.Fatalf("observe returned an unrelated failure: %v", err)
-			}
-		})
-	}
-}
-
-func TestStoppedSaveObserverRefreshesAuthorizedEvidence(t *testing.T) {
-	f := newStoppedSaveFixture(t)
-	r, _ := f.reconciler(t, interceptor.Funcs{})
-	reads := 0
-	observe := r.StoppedSaveObserverWithEvidence(f.grant, func(ctx context.Context, grant StoppedSaveGrant) (StoppedSaveEvidence, error) {
-		if grant != f.grant || ctx != t.Context() {
-			t.Fatal("evidence read was not scoped to this grant and invocation")
-		}
-		reads++
-		evidence, _ := f.readEvidence(ctx, grant)
-		evidence.CronJobs.Items = []batchv1.CronJob{{ObjectMeta: f.producerMetadata(), Spec: batchv1.CronJobSpec{
-			JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: stoppedSavePodSpec("other-claim")}}},
-		}}}
-		if reads == 2 {
-			return evidence, errors.New("evidence reader lost access")
-		}
-		return evidence, nil
-	})
-	if got, err := observe(t.Context()); err != nil || got != f.grant.Claim {
-		t.Fatalf("unrelated CronJob blocked observation = %#v, %v", got, err)
-	}
-	assertStoppedSaveUnconfirmed(t, observe)
-	if reads != 2 {
-		t.Fatalf("authorized evidence reads = %d, want 2", reads)
 	}
 }
 
@@ -521,7 +382,7 @@ func TestStoppedSaveObserverRechecksServerAndLeaseAfterStorage(t *testing.T) {
 				}
 				return nil
 			}})
-			assertStoppedSaveUnconfirmed(t, r.StoppedSaveObserverWithEvidence(f.grant, f.readEvidence))
+			assertStoppedSaveUnconfirmed(t, r.StoppedSaveObserver(f.grant))
 			if reads != 2 {
 				t.Fatalf("closing %s reads = %d, want 2", check, reads)
 			}
@@ -538,10 +399,6 @@ func stoppedSavePodSpec(claimName string) corev1.PodSpec {
 	return corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
 		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claimName, ReadOnly: true},
 	}}}}
-}
-
-func (f stoppedSaveFixture) producerMetadata() metav1.ObjectMeta {
-	return metav1.ObjectMeta{Name: "other-producer", Namespace: f.claim.Namespace, UID: "producer-uid", ResourceVersion: "1000"}
 }
 
 func assertStoppedSaveUnconfirmed(t *testing.T, observe func(context.Context) (saveworker.StoppedSaveClaim, error)) error {
