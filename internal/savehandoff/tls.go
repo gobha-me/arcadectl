@@ -43,8 +43,8 @@ func ServerTLS(namespace string, certificate tls.Certificate, trustPEM []byte) (
 	config.ClientAuth = tls.RequireAndVerifyClientCert
 	config.ClientCAs = roots
 	config.VerifyConnection = func(connection tls.ConnectionState) error {
-		if len(connection.VerifiedChains) == 0 || len(connection.PeerCertificates) == 0 {
-			return errors.New("verified save handoff client certificate required")
+		if !verifiedPeerUsage(connection, x509.ExtKeyUsageClientAuth) {
+			return errors.New("verified save handoff client certificate with client authentication required")
 		}
 		uris := connection.PeerCertificates[0].URIs
 		if len(uris) != 1 || uris[0].String() != identity {
@@ -67,7 +67,21 @@ func ClientTLS(namespace string, certificate tls.Certificate, trustPEM []byte) (
 	}
 	config.ServerName = name
 	config.RootCAs = roots
+	config.VerifyConnection = func(connection tls.ConnectionState) error {
+		if !verifiedPeerUsage(connection, x509.ExtKeyUsageServerAuth) {
+			return errors.New("verified save handoff controller certificate with server authentication required")
+		}
+		return nil
+	}
 	return config, nil
+}
+
+func verifiedPeerUsage(connection tls.ConnectionState, want x509.ExtKeyUsage) bool {
+	if len(connection.VerifiedChains) == 0 || len(connection.PeerCertificates) == 0 {
+		return false
+	}
+	usages := connection.PeerCertificates[0].ExtKeyUsage
+	return len(usages) == 1 && usages[0] == want
 }
 
 func peerTLS(certificate tls.Certificate, trustPEM []byte) (*tls.Config, *x509.CertPool, error) {

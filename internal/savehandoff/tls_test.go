@@ -37,6 +37,13 @@ func TestMutualTLSChecksExactPeers(t *testing.T) {
 	wrongAPI := testPeer(t, authority, sign, "", otherAPI, x509.ExtKeyUsageClientAuth)
 	wrongService := testPeer(t, authority, sign, "different.arcadectl-system.svc", "", x509.ExtKeyUsageServerAuth)
 	wrongUsage := testPeer(t, authority, sign, "", apiName, x509.ExtKeyUsageServerAuth)
+	unscopedAPI := testPeer(t, authority, sign, "", apiName)
+	unscopedController := testPeer(t, authority, sign, serviceName, "", x509.ExtKeyUsageAny)
+	expiredValidity := *authority
+	expiredValidity.NotBefore = time.Now().Add(-2 * time.Hour)
+	expiredValidity.NotAfter = time.Now().Add(-time.Hour)
+	expiredAPI := testPeer(t, &expiredValidity, sign, "", apiName, x509.ExtKeyUsageClientAuth)
+	expiredController := testPeer(t, &expiredValidity, sign, serviceName, "", x509.ExtKeyUsageServerAuth)
 
 	for _, check := range []struct {
 		name       string
@@ -48,6 +55,10 @@ func TestMutualTLSChecksExactPeers(t *testing.T) {
 		{name: "exact peers", api: api, controller: controller, apiTrust: trust, want: true},
 		{name: "different API identity", api: wrongAPI, controller: controller, apiTrust: trust},
 		{name: "API certificate without client use", api: wrongUsage, controller: controller, apiTrust: trust},
+		{name: "API certificate with unrestricted usage", api: unscopedAPI, controller: controller, apiTrust: trust},
+		{name: "controller certificate with unrestricted usage", api: api, controller: unscopedController, apiTrust: trust},
+		{name: "expired API certificate", api: expiredAPI, controller: controller, apiTrust: trust},
+		{name: "expired controller certificate", api: api, controller: expiredController, apiTrust: trust},
 		{name: "different service DNS", api: api, controller: wrongService, apiTrust: trust},
 		{name: "different trust root", api: api, controller: controller, apiTrust: otherTrust},
 	} {
@@ -150,7 +161,7 @@ func testAuthority(t *testing.T) ([]byte, *x509.Certificate, ed25519.PrivateKey)
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: encoded}), parsed, key
 }
 
-func testPeer(t *testing.T, authority *x509.Certificate, sign ed25519.PrivateKey, dns, identity string, usage x509.ExtKeyUsage) tls.Certificate {
+func testPeer(t *testing.T, authority *x509.Certificate, sign ed25519.PrivateKey, dns, identity string, usage ...x509.ExtKeyUsage) tls.Certificate {
 	t.Helper()
 	public, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -162,7 +173,7 @@ func testPeer(t *testing.T, authority *x509.Certificate, sign ed25519.PrivateKey
 	}
 	certificate := &x509.Certificate{
 		SerialNumber: serial, NotBefore: authority.NotBefore, NotAfter: authority.NotAfter,
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{usage},
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: usage,
 	}
 	if dns != "" {
 		certificate.DNSNames = []string{dns}
