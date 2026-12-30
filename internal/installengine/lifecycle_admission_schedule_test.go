@@ -17,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Independent original ordered-loop oracle: no scheduling helper under test.
@@ -60,6 +61,14 @@ func TestLifecycleApplyingOneFreshAdmissionMatrixPerStep(t *testing.T) {
 	for _, mode := range []installstate.Mode{installstate.Upgrade, installstate.Rollback} {
 		t.Run(string(mode), func(t *testing.T) {
 			v, s := admissionScheduleTransition(t, mode)
+			var retirements []installstate.Key
+			if mode == installstate.Rollback {
+				ns := s.Document().Namespace
+				retirements = []installstate.Key{
+					{APIVersion: "v1", Kind: "Service", Namespace: ns, Name: "arcadectl-save-handoff"},
+					{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy", Namespace: ns, Name: "arcadectl-save-handoff"},
+				}
+			}
 			applying, fullForStep := false, false
 			v.probe = func(request LifecycleCheck) error {
 				if request.Checkpoint == AdmissionEffective {
@@ -78,12 +87,34 @@ func TestLifecycleApplyingOneFreshAdmissionMatrixPerStep(t *testing.T) {
 				before := s.Document()
 				applying, fullForStep = before.Stage == installstate.Applying && before.Pending == nil, false
 				key, selected := originalNextApplyKey(t, v, before)
-				// A new coordinator on EVERY Step must still owe a new matrix.
+				// Rebuild the coordinator between successful Steps. Each
+				// attempt still owes a fresh matrix.
 				l, err := NewLifecycleWithChecks(v.f.engine, v.l.secrets, v)
 				if err != nil {
 					t.Fatal(err)
 				}
 				v.l, v.checks = l, nil
+				retiring := applying && len(retirements) != 0
+				effects := len(v.effects)
+				var originalUID types.UID
+				var originalRV string
+				if retiring {
+					key := retirements[0]
+					index := slices.IndexFunc(before.Resources, func(r installstate.Resource) bool { return r.Key == key })
+					live := v.f.access.objects[key]
+					if index < 0 || live == nil || live.GetUID() != before.Resources[index].UID {
+						t.Fatalf("retirement Step has no live original %s", key.Kind)
+					}
+					originalUID, originalRV = live.GetUID(), live.GetResourceVersion()
+					writes, dryRuns, journalWrites := v.f.access.writes+v.private.writes, v.f.access.dryRuns, v.f.nsUpdates
+					v.fail = AdmissionEffective
+					next, err := v.l.Step(t.Context(), s, v.opts)
+					if !errors.Is(err, ErrLifecycle) || !slices.Contains(v.checks, AdmissionEffective) || !next.SameJournalBytes(s) ||
+						v.f.access.writes+v.private.writes != writes || v.f.access.dryRuns != dryRuns || v.f.nsUpdates != journalWrites {
+						t.Fatalf("refused retirement of %s advanced intent or attempted an effect", key.Kind)
+					}
+					v.fail, v.checks = 0, nil
+				}
 				s = v.step(t, s)
 				if before.Stage != installstate.Applying || before.Pending != nil {
 					continue
@@ -98,7 +129,22 @@ func TestLifecycleApplyingOneFreshAdmissionMatrixPerStep(t *testing.T) {
 				if full != 1 {
 					t.Fatalf("application Step ran %d full matrices, want exactly one", full)
 				}
-				if selected && installRank(key) >= 3 {
+				if retiring {
+					for _, checkpoint := range []Checkpoint{ColdSafety, APIStopped, CRDsAvailable, RuntimeStopped} {
+						if index := slices.Index(v.checks, checkpoint); index < 0 || index >= fullIndex {
+							t.Fatalf("rollback retirement ran its full matrix before checkpoint %v", checkpoint)
+						}
+					}
+					key := retirements[0]
+					preconditions := v.f.access.deleteOptions.Preconditions
+					if !slices.Equal(v.effects[effects:], []installstate.Key{key}) || v.f.access.objects[key] != nil ||
+						slices.ContainsFunc(s.Document().Resources, func(r installstate.Resource) bool { return r.Key == key }) ||
+						preconditions == nil || preconditions.UID == nil || *preconditions.UID != originalUID ||
+						preconditions.ResourceVersion == nil || *preconditions.ResourceVersion != originalRV {
+						t.Fatalf("rollback failed to retire exactly the original %s", key.Kind)
+					}
+					retirements = retirements[1:]
+				} else if selected && installRank(key) >= 3 {
 					qualified++
 					for _, checkpoint := range []Checkpoint{ColdSafety, CRDsAvailable} {
 						index := slices.Index(v.checks, checkpoint)
@@ -116,7 +162,7 @@ func TestLifecycleApplyingOneFreshAdmissionMatrixPerStep(t *testing.T) {
 					noAction = noAction || !selected
 				}
 			}
-			if s.Document().Stage != installstate.Complete || qualified < 2 || !noAction {
+			if s.Document().Stage != installstate.Complete || len(retirements) != 0 || qualified < 2 || !noAction {
 				t.Fatal("did not exercise successive qualified Steps and the no-action transition")
 			}
 		})
@@ -247,7 +293,8 @@ func TestLifecycleApplyingKeepsEntryAdmissionForLowerRanksAndInvalidSelection(t 
 				if index >= 0 {
 					d.Resources[index].TemplateSHA256 = template.Hash()
 				} else {
-					d.Resources = append(d.Resources, installstate.Resource{Key: key, UID: "selection-only", TemplateSHA256: template.Hash(), Phase: template.Phase(), Retained: template.Retained()})
+					uid := types.UID(fmt.Sprintf("selection-only-%d", len(d.Resources)))
+					d.Resources = append(d.Resources, installstate.Resource{Key: key, UID: uid, TemplateSHA256: template.Hash(), Phase: template.Phase(), Retained: template.Retained()})
 				}
 				if rank >= 0 && installRank(key) == rank && missing.Kind == "" {
 					missing = key

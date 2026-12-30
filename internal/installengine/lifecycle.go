@@ -681,7 +681,9 @@ func (l *Lifecycle) applyOwned(ctx context.Context, s *installstate.Snapshot, op
 	d := s.Document()
 	for _, key := range l.engine.rollbackRetirements(d) {
 		if r, _ := l.engine.inventory(d, key); r != nil {
-			for _, gate := range []Checkpoint{AdmissionEffective, ColdSafety, RuntimeStopped} {
+			// A retirement is a rank-three effect. Take the fresh behavioral
+			// matrix after the observational gates and before recording DELETE.
+			for _, gate := range []Checkpoint{ColdSafety, APIStopped, CRDsAvailable, RuntimeStopped, AdmissionEffective} {
 				if err := l.check(ctx, gate, s, opts); err != nil {
 					return s, err
 				}
