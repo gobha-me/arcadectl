@@ -52,6 +52,12 @@ func (r *GameServerReconciler) runtimeReplacementDraining(ctx context.Context, s
 // API phase alone cannot prove their mounts have been released. Readonly backup
 // workers may remain as audit evidence without preventing normal lifecycle.
 func (r *GameServerReconciler) runtimePodsRemain(ctx context.Context, server *arcade.GameServer, volumes []corev1.Volume) (bool, error) {
+	return r.runtimePodsRemainWithMounts(ctx, server, volumes, false)
+}
+
+// A stopped save has no verified worker mount to exempt yet. It requires all
+// claim consumers, including read-only consumers, to have drained.
+func (r *GameServerReconciler) runtimePodsRemainWithMounts(ctx context.Context, server *arcade.GameServer, volumes []corev1.Volume, blockReadOnly bool) (bool, error) {
 	claims := make(map[string]bool)
 	identities := make(map[string]bool)
 	if identity, err := platformkube.DataIdentity(server.UID); err == nil {
@@ -98,7 +104,7 @@ func (r *GameServerReconciler) runtimePodsRemain(ctx context.Context, server *ar
 		return false, errors.New("ReplicaSet drain observation was incomplete")
 	}
 	for _, replicaSet := range replicaSets.Items {
-		if runtimePodBlocksDrain(replicaSet.Spec.Template.Labels, replicaSet.Spec.Template.Spec, server.Name, claims) {
+		if runtimePodBlocksDrain(replicaSet.Spec.Template.Labels, replicaSet.Spec.Template.Spec, server.Name, claims, blockReadOnly) {
 			return true, nil
 		}
 	}
@@ -110,20 +116,20 @@ func (r *GameServerReconciler) runtimePodsRemain(ctx context.Context, server *ar
 		return false, errors.New("Pod drain observation was incomplete")
 	}
 	for _, pod := range pods.Items {
-		if runtimePodBlocksDrain(pod.Labels, pod.Spec, server.Name, claims) {
+		if runtimePodBlocksDrain(pod.Labels, pod.Spec, server.Name, claims, blockReadOnly) {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-func runtimePodBlocksDrain(labels map[string]string, spec corev1.PodSpec, name string, claims map[string]bool) bool {
+func runtimePodBlocksDrain(labels map[string]string, spec corev1.PodSpec, name string, claims map[string]bool, blockReadOnly bool) bool {
 	if labels[platformkube.LabelManagedBy] == platformkube.ManagerName &&
 		labels[platformkube.LabelName] == "game-server" && labels[platformkube.LabelInstance] == name {
 		return true
 	}
 	for _, volume := range spec.Volumes {
-		if volume.PersistentVolumeClaim != nil && claims[volume.PersistentVolumeClaim.ClaimName] && !runtimeVolumeReadOnly(spec, volume) {
+		if volume.PersistentVolumeClaim != nil && claims[volume.PersistentVolumeClaim.ClaimName] && (blockReadOnly || !runtimeVolumeReadOnly(spec, volume)) {
 			return true
 		}
 	}
