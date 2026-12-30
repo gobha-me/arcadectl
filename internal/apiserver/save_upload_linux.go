@@ -59,6 +59,16 @@ func (server *Server) uploadSave(
 	if !bindSaveMutationTarget(writer, request, &intent) {
 		return
 	}
+	serveSaveUpload(writer, request, intent, func(upload SaveUploadRequest) error {
+		return server.ExecuteMutation(capability, func(ctx context.Context) error { return admit(ctx, upload) })
+	})
+}
+
+func serveSaveUpload(writer http.ResponseWriter, request *http.Request, intent SaveMutationRequest, admit func(SaveUploadRequest) error) {
+	if request.Body == nil || request.Body == http.NoBody {
+		operationError(writer, http.StatusBadRequest, "invalid_request", "")
+		return
+	}
 	if request.ContentLength > saveworker.MaxUploadBytes {
 		operationError(writer, http.StatusRequestEntityTooLarge, "save_too_large", "")
 		return
@@ -67,13 +77,7 @@ func (server *Server) uploadSave(
 	state := request.Context().Value(requestStateKey{}).(*requestState)
 	body := http.MaxBytesReader(writer, request.Body, saveworker.MaxUploadBytes)
 	defer body.Close()
-	err := server.ExecuteMutation(capability, func(ctx context.Context) error {
-		return admit(ctx, SaveUploadRequest{
-			SaveMutationRequest: intent,
-			ContentLength:       request.ContentLength,
-			Body:                body,
-		})
-	})
+	err := admit(SaveUploadRequest{SaveMutationRequest: intent, ContentLength: request.ContentLength, Body: body})
 
 	var oversized *http.MaxBytesError
 	switch {

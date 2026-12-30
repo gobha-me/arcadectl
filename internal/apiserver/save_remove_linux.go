@@ -100,8 +100,13 @@ func (server *Server) removeSave(
 		return
 	}
 
+	serveSaveRemoval(writer, request, intent, server.ExecuteMutation(capability, func(ctx context.Context) error {
+		return admit(ctx, intent)
+	}))
+}
+
+func serveSaveRemoval(writer http.ResponseWriter, request *http.Request, intent SaveMutationRequest, err error) {
 	state := request.Context().Value(requestStateKey{}).(*requestState)
-	err := server.ExecuteMutation(capability, func(ctx context.Context) error { return admit(ctx, intent) })
 	switch err {
 	case nil:
 		operationJSON(writer, http.StatusAccepted, adminv1.SaveRemovalAccepted{Version: "v1", OperationID: intent.OperationID})
