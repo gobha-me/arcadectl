@@ -73,7 +73,7 @@ func fixtureGrant(operation string) controller.StoppedSaveGrant {
 	return controller.StoppedSaveGrant{
 		Claim: saveworker.StoppedSaveClaim{Operation: operation, Namespace: namespace, ServerName: "game", ServerUID: "original-server",
 			Generation: 7, ClaimName: "original-claim", ClaimUID: "claim-uid", LeaseUID: "lease-uid", Fence: "fence"},
-		DataIdentity: "data", LeaseHolder: "holder", PVName: "original-volume", PVUID: "volume-uid",
+		DataIdentity: "data", PVName: "original-volume", PVUID: "volume-uid",
 		CSIDriver: "fixture-driver", CSIVolumeHandle: "volume-handle",
 	}
 }

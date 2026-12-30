@@ -116,7 +116,7 @@ func completeSaveHandoffGrant(grant controller.StoppedSaveGrant) bool {
 	claim := grant.Claim
 	return claim.Namespace != "" && claim.ServerName != "" && claim.ServerUID != "" && claim.Generation > 0 &&
 		claim.Operation != "" && claim.ClaimName != "" && claim.ClaimUID != "" && claim.LeaseUID != "" && claim.Fence != "" &&
-		grant.DataIdentity != "" && grant.LeaseHolder != "" && grant.PVName != "" && grant.PVUID != "" &&
+		grant.DataIdentity != "" && grant.PVName != "" && grant.PVUID != "" &&
 		grant.CSIDriver != "" && grant.CSIVolumeHandle != ""
 }
 
