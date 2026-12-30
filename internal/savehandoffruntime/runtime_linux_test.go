@@ -4,14 +4,17 @@
 package savehandoffruntime
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -78,15 +81,19 @@ func fixtureGrant(operation string) controller.StoppedSaveGrant {
 	}
 }
 
-func fixtureTransport(t *testing.T, dir string, timeout time.Duration, resolve SaveHandoffResolver) (*savehandoff.Client, *http.Client, string) {
+func fixtureTransport(t *testing.T, dir string, timeout time.Duration, release func() error, resolve SaveHandoffResolver) (*savehandoff.Client, *http.Client, string) {
 	t.Helper()
 	reader := apiserver.SaveReadSource{Reader: fixtureReader{}, Pin: func(_ context.Context, identity apiserver.SaveReadIdentity) (apiserver.PinnedSaveRead, error) {
 		root, err := os.OpenRoot(dir)
 		if err != nil {
 			return apiserver.PinnedSaveRead{}, err
 		}
+		closeSnapshot := root.Close
+		if release != nil {
+			closeSnapshot = func() error { return errors.Join(root.Close(), release()) }
+		}
 		return apiserver.PinnedSaveRead{
-			Identity: identity, Root: root, Release: root.Close,
+			Identity: identity, Root: root, Release: closeSnapshot,
 			Provenance: func(_ context.Context, name string) (saveworker.FrozenSaveSelection, error) {
 				if name != "retained.zip" {
 					return saveworker.FrozenSaveSelection{}, errors.New("archive provenance unavailable")
@@ -209,7 +216,7 @@ func TestPrivateSaveHandoffRoundTrip(t *testing.T) {
 	}
 	defer store.Close()
 	var resolved, released atomic.Int32
-	handoff, raw, base := fixtureTransport(t, dir, 30*time.Second, func(_ context.Context, action apiserver.Action, intent apiserver.SaveMutationRequest) (*SaveHandoffWork, error) {
+	handoff, raw, base := fixtureTransport(t, dir, 30*time.Second, nil, func(_ context.Context, action apiserver.Action, intent apiserver.SaveMutationRequest) (*SaveHandoffWork, error) {
 		resolved.Add(1)
 		if intent.Namespace != namespace || intent.ServerName != "game" || intent.Principal.ID != "admin" ||
 			intent.Principal.CredentialID != "" || intent.ExpectedServer.UID != "original-server" ||
@@ -285,6 +292,12 @@ func TestPrivateSaveHandoffRoundTrip(t *testing.T) {
 	if strings.Count(audit.String(), `"phase":"intent"`) != 2 || strings.Count(audit.String(), `"phase":"outcome"`) != 4 {
 		t.Fatalf("unexpected audit records: %s", &audit)
 	}
+	for _, line := range bytes.Split(bytes.TrimSpace(audit.Bytes()), []byte("\n")) {
+		var event apiserver.AuditEvent
+		if err := json.Unmarshal(line, &event); err != nil || (event.Action == apiserver.ActionSaveDownload && event.Outcome != "succeeded") {
+			t.Fatalf("unexpected audit event %s: %v", line, err)
+		}
+	}
 	for _, secret := range []string{token, archive, saveName, "original-secret-key-"} {
 		if strings.Contains(audit.String(), secret) {
 			t.Fatal("audit contains unsanitized request material")
@@ -338,6 +351,153 @@ func TestPrivateSaveHandoffRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPrivateSaveHandoffDownloadAuditsSnapshotReleaseFailure(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "retained.zip"), []byte(archive), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var releases atomic.Int32
+	const releaseError = "synthetic snapshot release failure"
+	handoff, _, _ := fixtureTransport(t, dir, 3*time.Second, func() error {
+		releases.Add(1)
+		return errors.New(releaseError)
+	}, func(context.Context, apiserver.Action, apiserver.SaveMutationRequest) (*SaveHandoffWork, error) {
+		return nil, errors.New("unexpected mutation")
+	})
+	var audit bytes.Buffer
+	api, err := apiserver.New(apiserver.Config{Namespace: namespace, Authenticator: fixtureAuth{},
+		Authorizer: apiserver.AdministratorAuthorizer{}, Audit: apiserver.NewJSONAudit(&audit)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := api.RegisterSaveHandoff(handoff); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, savePath+"/retained.zip/download", nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("If-Match", serverTag)
+	w := httptest.NewRecorder()
+	api.ServeHTTP(w, request)
+	response := w.Result()
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || w.Body.String() != archive || response.ContentLength != int64(len(archive)) ||
+		response.Header.Get(adminv1.SaveServerETagHeader) != serverTag || response.Header.Get("Content-Type") != "application/zip" ||
+		response.Header.Get("Content-Disposition") != "attachment; filename=retained.zip" || releases.Load() != 1 {
+		t.Fatalf("expected a complete public archive and one release: %d %v %q, %d releases", response.StatusCode, response.Header, w.Body, releases.Load())
+	}
+	if response.Header.Get("Trailer") != "" || len(response.Trailer) != 0 ||
+		response.Header.Get("X-Arcadectl-Download-Outcome") != "" || response.Header.Get("X-Arcadectl-Download-Length") != "" {
+		t.Fatalf("private download framing reached the public response: %v %v", response.Header, response.Trailer)
+	}
+	var event apiserver.AuditEvent
+	if strings.Contains(audit.String(), releaseError) || json.Unmarshal(audit.Bytes(), &event) != nil ||
+		event.Action != apiserver.ActionSaveDownload || event.Outcome != "unavailable" || event.Status != http.StatusOK {
+		t.Fatalf("unexpected audit for committed download: %s", &audit)
+	}
+}
+
+func TestPrivateSaveHandoffBoundsUnreadRejectedBodies(t *testing.T) {
+	const timeout = 200 * time.Millisecond
+	var resolved atomic.Bool
+	_, raw, base := fixtureTransport(t, t.TempDir(), timeout, nil, func(context.Context, apiserver.Action, apiserver.SaveMutationRequest) (*SaveHandoffWork, error) {
+		resolved.Store(true)
+		return nil, errors.New("unexpected mutation")
+	})
+	transport := raw.Transport.(*http.Transport)
+	authority := strings.TrimPrefix(base, "https://")
+	for _, tc := range []struct {
+		name, host, path, headers string
+		status                    int
+	}{
+		{"authority", "other.fixture.svc:" + savehandoff.Port, savePath + "/world.zip/upload", "", http.StatusNotFound},
+		{"route", authority, "/unmatched", "", http.StatusNotFound},
+		{"header", authority, savePath + "/world.zip/upload", "Content-Encoding: gzip\r\n", http.StatusBadRequest},
+		{"mutation intent", authority, savePath + "/world.zip/upload", "", http.StatusBadRequest},
+		{"expect continue", authority, "/unmatched", "Expect: 100-continue\r\n", http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := transport.DialContext(t.Context(), "tcp", authority)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			peer := tls.Client(conn, transport.TLSClientConfig)
+			// Leave a small body unread so HTTP/1.1 attempts to drain it at handler return.
+			if _, err := fmt.Fprintf(peer, "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Length: 12\r\n%s\r\n", tc.path, tc.host, tc.headers); err != nil {
+				t.Fatal(err)
+			}
+			reader := bufio.NewReader(peer)
+			response, err := http.ReadResponse(reader, nil)
+			if err != nil {
+				t.Fatalf("rejection stalled with an unread body: %v", err)
+			}
+			defer response.Body.Close()
+			if _, err := io.Copy(io.Discard, response.Body); err != nil || response.StatusCode != tc.status {
+				t.Fatalf("rejection status %d, want %d, body error %v", response.StatusCode, tc.status, err)
+			}
+			if response.Close {
+				if _, err := reader.ReadByte(); err != io.EOF {
+					t.Fatalf("rejected connection did not finish cleanup: %v", err)
+				}
+			}
+		})
+	}
+	if resolved.Load() {
+		t.Fatal("rejected request reached the controller resolver")
+	}
+}
+
+func TestPrivateSaveHandoffBoundsRejectedWrites(t *testing.T) {
+	trust, leaf := fixtureCertificates(t)
+	dns, _ := savehandoff.ServiceDNSName(namespace)
+	identity, _ := savehandoff.APIIdentity(namespace)
+	stub := apiserver.SaveReadSource{}
+	backend := apiserver.SaveHandoffBackend{
+		List: stub.List, Download: stub.Download,
+		Upload: func(context.Context, apiserver.SaveUploadRequest) error { return saveworker.ErrUnconfirmed },
+		Remove: func(context.Context, apiserver.SaveMutationRequest) error { return saveworker.ErrUnconfirmed },
+	}
+	server, err := apiserver.NewSaveHandoffServer(namespace, leaf(dns, "", x509.ExtKeyUsageServerAuth), trust, backend, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.WriteTimeout <= 0 {
+		t.Fatal("private listener has no response write deadline")
+	}
+	server.WriteTimeout = 200 * time.Millisecond
+	listener := &fixtureListener{connections: make(chan net.Conn), closed: make(chan struct{})}
+	t.Cleanup(func() { _ = server.Close() })
+	go func() { _ = server.ServeTLS(listener, "", "") }()
+	config, err := savehandoff.ClientTLS(namespace, leaf("", identity, x509.ExtKeyUsageClientAuth), trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	conn, err := listener.dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	peer := tls.Client(conn, config)
+	if _, err := io.WriteString(peer, "GET /unmatched HTTP/1.1\r\nHost: wrong.fixture.svc\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	// Leave the response write blocked until after its deadline. Reading then
+	// lets TLS finish closing the connection and must not return response bytes.
+	time.Sleep(3 * server.WriteTimeout)
+	var first [1]byte
+	if n, err := peer.Read(first[:]); n != 0 || err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("stalled rejection returned %d bytes with error %v", n, err)
+	}
+}
+
 func TestPrivateSaveHandoffCancellationAndTimeout(t *testing.T) {
 	for _, expire := range []bool{false, true} {
 		name, timeout, want := "disconnect", 5*time.Second, context.Canceled
@@ -349,7 +509,7 @@ func TestPrivateSaveHandoffCancellationAndTimeout(t *testing.T) {
 			workerResult := make(chan error, 1)
 			cleanupResult := make(chan error, 1)
 			var release atomic.Bool
-			handoff, _, _ := fixtureTransport(t, t.TempDir(), timeout, func(_ context.Context, _ apiserver.Action, intent apiserver.SaveMutationRequest) (*SaveHandoffWork, error) {
+			handoff, _, _ := fixtureTransport(t, t.TempDir(), timeout, nil, func(_ context.Context, _ apiserver.Action, intent apiserver.SaveMutationRequest) (*SaveHandoffWork, error) {
 				grant := fixtureGrant(intent.OperationID)
 				return &SaveHandoffWork{
 					Grant:          grant,
@@ -441,7 +601,7 @@ func (zeroStream) Read(p []byte) (int, error) {
 func TestPrivateSaveHandoffIngressLimit(t *testing.T) {
 	var resolved atomic.Int32
 	began := make(chan struct{}, 1)
-	handoff, _, _ := fixtureTransport(t, t.TempDir(), 30*time.Second, func(_ context.Context, _ apiserver.Action, intent apiserver.SaveMutationRequest) (*SaveHandoffWork, error) {
+	handoff, _, _ := fixtureTransport(t, t.TempDir(), 30*time.Second, nil, func(_ context.Context, _ apiserver.Action, intent apiserver.SaveMutationRequest) (*SaveHandoffWork, error) {
 		resolved.Add(1)
 		grant := fixtureGrant(intent.OperationID)
 		return &SaveHandoffWork{
@@ -513,6 +673,79 @@ func TestPrivateSaveHandoffIngressLimit(t *testing.T) {
 	check(<-responseDone, <-errorDone)
 	if resolved.Load() != 1 {
 		t.Fatalf("got %d resolutions for one streamed request", resolved.Load())
+	}
+}
+
+func TestPublicSaveHandoffChunkedUploadLimitWithUnconfirmedCleanup(t *testing.T) {
+	var resolved, released atomic.Int32
+	cleaned := make(chan struct{}, 1)
+	handoff, _, _ := fixtureTransport(t, t.TempDir(), 30*time.Second, nil, func(_ context.Context, _ apiserver.Action, intent apiserver.SaveMutationRequest) (*SaveHandoffWork, error) {
+		resolved.Add(1)
+		grant := fixtureGrant(intent.OperationID)
+		return &SaveHandoffWork{
+			Grant:          grant,
+			ObserveStopped: func(context.Context) (controller.StoppedSaveGrant, error) { return grant, nil },
+			Upload: func(_ context.Context, request apiserver.SaveUploadRequest) error {
+				_, err := io.Copy(io.Discard, request.Body)
+				return err
+			},
+			Cleanup: func(context.Context) (SaveHandoffCleanup, error) {
+				cleaned <- struct{}{}
+				return SaveHandoffCleanup{Grant: grant, WorkerGone: true}, nil
+			},
+			Release: func(context.Context, controller.StoppedSaveGrant) error { released.Add(1); return nil },
+		}, nil
+	})
+	api, err := apiserver.New(apiserver.Config{Namespace: namespace, Authenticator: fixtureAuth{},
+		Authorizer: apiserver.AdministratorAuthorizer{}, Audit: apiserver.NewJSONAudit(io.Discard)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := api.RegisterSaveHandoff(handoff); err != nil {
+		t.Fatal(err)
+	}
+	const key = "synthetic-public-oversize-upload"
+	operation, err := operations.ReceiptName(namespace, "admin", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, code, operationID string
+		length, wantUnread      int64
+		status                  int
+	}{
+		{"known length", "save_too_large", "", adminv1.MaxSaveUploadBytes + 2, adminv1.MaxSaveUploadBytes + 2, http.StatusRequestEntityTooLarge},
+		{"chunked", "commit_unknown", operation, -1, 1, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &io.LimitedReader{R: zeroStream{}, N: adminv1.MaxSaveUploadBytes + 2}
+			request := httptest.NewRequest(http.MethodPost, savePath+"/world.zip/upload", body)
+			request.ContentLength = tc.length
+			if tc.length == -1 {
+				request.TransferEncoding = []string{"chunked"}
+			}
+			request.Header.Set("Authorization", "Bearer "+token)
+			request.Header.Set("If-Match", serverTag)
+			request.Header.Set("Idempotency-Key", key)
+			w := httptest.NewRecorder()
+			api.ServeHTTP(w, request)
+			var failure adminv1.Error
+			if err := json.Unmarshal(w.Body.Bytes(), &failure); err != nil || w.Code != tc.status ||
+				failure.Code != tc.code || failure.OperationID != tc.operationID || body.N != tc.wantUnread {
+				t.Fatalf("status %d, body %s, %d unread bytes, decode error %v", w.Code, w.Body, body.N, err)
+			}
+			if tc.length >= 0 && resolved.Load() != 0 {
+				t.Fatal("known oversized request reached the controller")
+			}
+		})
+	}
+	select {
+	case <-cleaned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("controller did not attempt cleanup")
+	}
+	if resolved.Load() != 1 || released.Load() != 0 {
+		t.Fatalf("expected controller to retain the fence: %d resolutions, %d releases", resolved.Load(), released.Load())
 	}
 }
 

@@ -36,6 +36,7 @@ func TestMutualTLSChecksExactPeers(t *testing.T) {
 	api := testPeer(t, authority, sign, "", apiName, x509.ExtKeyUsageClientAuth)
 	wrongAPI := testPeer(t, authority, sign, "", otherAPI, x509.ExtKeyUsageClientAuth)
 	wrongService := testPeer(t, authority, sign, "different.arcadectl-system.svc", "", x509.ExtKeyUsageServerAuth)
+	wildcardService := testPeer(t, authority, sign, "*.arcadectl-system.svc", "", x509.ExtKeyUsageServerAuth)
 	wrongUsage := testPeer(t, authority, sign, "", apiName, x509.ExtKeyUsageServerAuth)
 	unscopedAPI := testPeer(t, authority, sign, "", apiName)
 	unscopedController := testPeer(t, authority, sign, serviceName, "", x509.ExtKeyUsageAny)
@@ -60,6 +61,7 @@ func TestMutualTLSChecksExactPeers(t *testing.T) {
 		{name: "expired API certificate", api: expiredAPI, controller: controller, apiTrust: trust},
 		{name: "expired controller certificate", api: api, controller: expiredController, apiTrust: trust},
 		{name: "different service DNS", api: api, controller: wrongService, apiTrust: trust},
+		{name: "wildcard service DNS", api: api, controller: wildcardService, apiTrust: trust},
 		{name: "different trust root", api: api, controller: controller, apiTrust: otherTrust},
 	} {
 		t.Run(check.name, func(t *testing.T) {
@@ -103,20 +105,8 @@ func TestMutualTLSChecksExactPeers(t *testing.T) {
 
 func checkHandshake(t *testing.T, serverConfig, clientConfig *tls.Config, want bool) {
 	t.Helper()
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	clientConn, err := net.DialTimeout("tcp4", listener.Addr().String(), 2*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
+	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
-	serverConn, err := listener.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer serverConn.Close()
 	deadline := time.Now().Add(2 * time.Second)
 	if err := serverConn.SetDeadline(deadline); err != nil {
@@ -128,8 +118,12 @@ func checkHandshake(t *testing.T, serverConfig, clientConfig *tls.Config, want b
 	server := tls.Server(serverConn, serverConfig)
 	client := tls.Client(clientConn, clientConfig)
 	serverResult := make(chan error, 1)
-	go func() { serverResult <- server.Handshake() }()
+	go func() {
+		serverResult <- server.Handshake()
+		_ = serverConn.Close()
+	}()
 	clientErr := client.Handshake()
+	_ = clientConn.Close()
 	serverErr := <-serverResult
 	if got := clientErr == nil && serverErr == nil; got != want {
 		t.Fatalf("handshake success = %v, want %v (server: %v, client: %v)", got, want, serverErr, clientErr)

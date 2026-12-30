@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"time"
 
 	adminv1 "github.com/gobha-me/arcadectl/api/admin/v1"
@@ -32,13 +33,12 @@ type SaveHandoffBackend struct {
 
 // NewSaveHandoffServer serves four save actions on the dedicated mTLS listener.
 func NewSaveHandoffServer(namespace string, certificate tls.Certificate, trustPEM []byte, backend SaveHandoffBackend, timeout time.Duration) (*http.Server, error) {
-	if backend.List == nil || backend.Download == nil || backend.Upload == nil || backend.Remove == nil ||
-		timeout <= 0 || timeout > 5*time.Minute {
-		return nil, errors.New("invalid save handoff backend or timeout")
+	if backend.List == nil || backend.Download == nil || backend.Upload == nil || backend.Remove == nil {
+		return nil, errors.New("invalid save handoff backend")
 	}
 	saves := &Server{namespace: namespace}
 	reject := func(w http.ResponseWriter, _ *http.Request) { writeError(w, http.StatusNotFound, "not_found") }
-	return savehandoff.NewServer(namespace, certificate, trustPEM, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return savehandoff.NewServer(namespace, certificate, trustPEM, timeout, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		action, ok := savehandoff.Match(r)
@@ -54,18 +54,21 @@ func NewSaveHandoffServer(namespace string, certificate tls.Certificate, trustPE
 		now := time.Now()
 		ctx, cancel := context.WithDeadline(r.Context(), now.Add(timeout))
 		defer cancel()
-		// An operation deadline must also unblock an HTTP/1.1 body read or write.
-		connection := http.NewResponseController(w)
-		_ = connection.SetReadDeadline(now.Add(timeout))
-		_ = connection.SetWriteDeadline(now.Add(timeout + 10*time.Second))
-		defer connection.SetReadDeadline(time.Time{})
 		state := &requestState{started: now}
 		r = r.WithContext(context.WithValue(ctx, requestStateKey{}, state))
 		switch action {
 		case savehandoff.List:
 			saves.listSaves(w, r, backend.List)
 		case savehandoff.Download:
-			saves.downloadSave(w, r, backend.Download)
+			archive := &saveHandoffDownloadWriter{ResponseWriter: w}
+			saves.downloadSave(archive, r, backend.Download)
+			if archive.committed {
+				outcome := saveHandoffDownloadUnavailable
+				if state.outcome == "" {
+					outcome = saveHandoffDownloadSucceeded
+				}
+				w.Header().Set(saveHandoffDownloadOutcomeTrailer, string(outcome))
+			}
 		case savehandoff.Upload, savehandoff.Remove:
 			intent, ok := handoffMutationIntent(w, r, namespace, now)
 			if !ok {
@@ -80,6 +83,36 @@ func NewSaveHandoffServer(namespace string, certificate tls.Certificate, trustPE
 			serveSaveRemoval(w, r, intent, backend.Remove(ctx, intent))
 		}
 	}), reject)
+}
+
+const (
+	saveHandoffDownloadLengthHeader   = "X-Arcadectl-Download-Length"
+	saveHandoffDownloadOutcomeTrailer = "X-Arcadectl-Download-Outcome"
+)
+
+type saveHandoffDownloadOutcome string
+
+const (
+	saveHandoffDownloadSucceeded   saveHandoffDownloadOutcome = "succeeded"
+	saveHandoffDownloadUnavailable saveHandoffDownloadOutcome = "unavailable"
+)
+
+type saveHandoffDownloadWriter struct {
+	http.ResponseWriter
+	committed bool
+}
+
+func (w *saveHandoffDownloadWriter) WriteHeader(status int) {
+	if status == http.StatusOK {
+		// HTTP/1.1 trailers use chunked framing. Carry the pinned length separately
+		// so the outer API can still send an ordinary Content-Length response.
+		header := w.Header()
+		header.Set(saveHandoffDownloadLengthHeader, header.Get("Content-Length"))
+		header.Del("Content-Length")
+		header.Add("Trailer", saveHandoffDownloadOutcomeTrailer)
+		w.committed = true
+	}
+	w.ResponseWriter.WriteHeader(status)
 }
 
 func hasSaveHandoffBody(r *http.Request) bool {
@@ -165,20 +198,47 @@ func forwardSaveRead(w http.ResponseWriter, r *http.Request, client *savehandoff
 		writeError(w, http.StatusPreconditionFailed, "precondition_failed")
 		return
 	}
-	if resp.StatusCode != http.StatusOK || resp.Header.Get(adminv1.SaveServerETagHeader) != precondition.etag ||
-		(action == savehandoff.Download && resp.ContentLength < 0) {
+	if resp.StatusCode != http.StatusOK || resp.Header.Get(adminv1.SaveServerETagHeader) != precondition.etag {
 		state.outcome = "unavailable"
 		writeError(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
-	for _, key := range []string{"Content-Type", "Content-Length", "Content-Disposition", adminv1.SaveServerETagHeader} {
+	length := resp.Header.Get("Content-Length")
+	body := io.Reader(resp.Body)
+	var archiveLength int64
+	if action == savehandoff.Download {
+		value, single := singleHeader(resp.Header, saveHandoffDownloadLengthHeader)
+		archiveLength, err = strconv.ParseInt(value, 10, 64)
+		if !single || err != nil || archiveLength < 0 || resp.ContentLength != -1 {
+			state.outcome = "unavailable"
+			writeError(w, http.StatusServiceUnavailable, "unavailable")
+			return
+		}
+		length = strconv.FormatInt(archiveLength, 10)
+		body = io.LimitReader(resp.Body, archiveLength)
+	}
+	if length != "" {
+		w.Header().Set("Content-Length", length)
+	}
+	for _, key := range []string{"Content-Type", "Content-Disposition", adminv1.SaveServerETagHeader} {
 		if value := resp.Header.Get(key); value != "" {
 			w.Header().Set(key, value)
 		}
 	}
 	w.WriteHeader(http.StatusOK)
-	if _, err := io.Copy(w, resp.Body); err != nil {
+	written, err := io.Copy(w, body)
+	if err != nil {
 		state.outcome = "unavailable"
+		return
+	}
+	if action == savehandoff.Download {
+		// A successful copy can stop at the pinned length before reading the trailer.
+		var extra [1]byte
+		_, end := io.ReadFull(resp.Body, extra[:])
+		outcome, single := singleHeader(resp.Trailer, saveHandoffDownloadOutcomeTrailer)
+		if written != archiveLength || end != io.EOF || !single || saveHandoffDownloadOutcome(outcome) != saveHandoffDownloadSucceeded {
+			state.outcome = "unavailable"
+		}
 	}
 }
 
@@ -189,7 +249,9 @@ func forwardSaveMutation(ctx context.Context, client *savehandoff.Client, action
 		KeyDigest: intent.KeyDigest, Principal: intent.Principal.ID, RequestID: intent.RequestID,
 	})
 	if err != nil {
-		return err
+		// A local body or transport error can end the request before the controller
+		// confirms cleanup, including when the public upload limiter stops a chunked body.
+		return saveworker.ErrUnconfirmed
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4097))

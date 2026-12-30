@@ -161,7 +161,7 @@ func (client *Client) Do(ctx context.Context, action Action, input Request) (*ht
 
 // NewServer creates the private TLS listener configuration. Serve with ServeTLS
 // on the dedicated listener after the controller backend is installed.
-func NewServer(namespace string, certificate tls.Certificate, trustPEM []byte, handler http.Handler, reject http.HandlerFunc) (*http.Server, error) {
+func NewServer(namespace string, certificate tls.Certificate, trustPEM []byte, timeout time.Duration, handler http.Handler, reject http.HandlerFunc) (*http.Server, error) {
 	config, err := ServerTLS(namespace, certificate, trustPEM)
 	if err != nil {
 		return nil, err
@@ -169,12 +169,17 @@ func NewServer(namespace string, certificate tls.Certificate, trustPEM []byte, h
 	if handler == nil || reject == nil {
 		return nil, errors.New("missing save handoff handler")
 	}
+	if timeout <= 0 || timeout > 5*time.Minute {
+		return nil, errors.New("invalid save handoff timeout")
+	}
 	name, _ := ServiceDNSName(namespace)
 	authority := net.JoinHostPort(name, Port)
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	return &http.Server{
 		Addr: ":" + Port, TLSConfig: config, Protocols: protocols,
+		// These listener deadlines also cover rejection and net/http's final body drain and flush.
+		ReadTimeout: timeout, WriteTimeout: timeout + 10*time.Second,
 		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second,
 		MaxHeaderBytes: 16 << 10, DisableGeneralOptionsHandler: true,
 		Handler: http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {

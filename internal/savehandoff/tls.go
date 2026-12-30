@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"slices"
 
 	"k8s.io/apimachinery/pkg/util/validation"
 )
@@ -70,6 +71,9 @@ func ClientTLS(namespace string, certificate tls.Certificate, trustPEM []byte) (
 	config.VerifyConnection = func(connection tls.ConnectionState) error {
 		if !verifiedPeerUsage(connection, x509.ExtKeyUsageServerAuth) {
 			return errors.New("verified save handoff controller certificate with server authentication required")
+		}
+		if !slices.Contains(connection.PeerCertificates[0].DNSNames, name) {
+			return errors.New("unexpected save handoff controller identity")
 		}
 		return nil
 	}
