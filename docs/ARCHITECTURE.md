@@ -174,6 +174,55 @@ proof has been completed for a real Factorio world on isolated CSI storage.
 The complete identity, idempotency, cancellation, retention, and state-machine
 contract is documented in [BACKUP_RESTORE.md](BACKUP_RESTORE.md).
 
+### Stopped-save evidence for #449 D1
+
+The offline stopped-save observer covers one retained filesystem PVC and its
+original CSI PV. It verifies the stopped GameServer generation, original PVC
+name and UID, exact bidirectional PVC/PV binding, PV name and UID, CSI driver
+and volume handle, and the original holder, UID and acquisition fence of the
+non-expiring data-operation Lease. The observer checks the GameServer and Lease
+again after collecting evidence. The grant must stay held through the save
+effect and be revalidated for each observation, including retries.
+
+- The controller uses its uncached reads for the namespace Deployment, Job,
+  ReplicaSet and Pod checks. A caller with existing read authorization must
+  supply fresh, complete, unfiltered lists of CronJobs, StatefulSets, DaemonSets
+  and ReplicationControllers for that same namespace and API server. A matching
+  Pod or template blocks even when read-only, terminal, terminating, suspended
+  or scaled to zero. This includes CronJob Job templates and generated
+  StatefulSet claim names, regardless of the current ordinal range. A
+  ReplicationController with an unavailable template blocks. A generic
+  ephemeral volume can reuse only its own Pod-owned PVC. The retained PVC must
+  be ownerless, so it cannot be that PVC.
+- The caller must read the exact, live cluster-scoped `CSIDriver` with explicit
+  `spec.attachRequired: true` and verify that the actual Kubernetes CSI path
+  requires VolumeAttachments for the original PV, including any prior use.
+  Verify continuity of that path and normal external-attacher cleanup. Driver
+  names, current driver settings alone and an empty attachment list cannot
+  establish that history.
+  The controller checks the complete cluster attachment list and the exact
+  named PVs referenced by it for surviving intent, including aliases of the
+  same driver and volume handle. Any matching attachment object blocks,
+  regardless of status. Missing or uncomparable attachment sources block.
+- The trusted caller must keep the exact grant exclusive throughout the
+  operation. The boundary must exclude new or changing producers, competing
+  data operations, storage rebinding and new mounts while evidence is gathered
+  and used. Namespace reads cover the listed built-ins and their direct PVC
+  references. The caller must also rule out any other route to a consumer or
+  the backing volume, including custom controllers, admission rewriting,
+  cross-namespace backing aliases, orphaned node or out-of-band mounts and
+  attachment removal that bypassed CSI cleanup. A Lease and separate API reads
+  cannot supply this exclusion on their own.
+
+The installed controller's standing access does not provide the supplemental
+producer and CSI driver reads. `StoppedSaveObserverWithEvidence` requests those
+reads anew under the same trusted grant on every observation. Missing, denied,
+partial or mismatched evidence leaves the save unconfirmed, as does the
+controller-only observer. A path with `AttachRequired` false or unknown remains
+unsupported by this slice. It would need authoritative node or storage evidence
+of release under the same boundary before it could be supported. D1 contains no
+production evidence provider or production acceptance.
+
 ## Extension test
 
 Every adapter runs the shared conformance suite. A second real game is accepted

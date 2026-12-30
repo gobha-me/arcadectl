@@ -13,6 +13,7 @@ import (
 	platformkube "github.com/gobha-me/arcadectl/internal/platform/kube"
 	"github.com/gobha-me/arcadectl/internal/saveworker"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -47,20 +48,47 @@ func StoppedSaveLeaseFence(acquired metav1.MicroTime) string {
 	return "lease-acquired:" + acquired.UTC().Format(time.RFC3339Nano)
 }
 
-// StoppedSaveObserver binds a trusted grant by value for ResolvedSaveUpload.
-// It requires the controller's uncached APIReader. This slice supports a single
-// retained claim with CSI backing and no Kubernetes mount to exempt. The reads
-// validate the caller's held fence and volume at each invocation.
+// StoppedSaveEvidence supplies reads outside the controller's standing access.
+// Lists must be fresh, complete, unfiltered namespace reads from the same API
+// server as the observer. Driver must be the fresh cluster-scoped CSIDriver GET
+// for the bound PV. The caller must verify that Kubernetes VolumeAttachments
+// govern the exact backing volume on its original path, including any prior
+// use. A current driver setting alone cannot prove that history.
+type StoppedSaveEvidence struct {
+	Grant                        StoppedSaveGrant
+	CronJobs                     *batchv1.CronJobList
+	StatefulSets                 *appsv1.StatefulSetList
+	DaemonSets                   *appsv1.DaemonSetList
+	ReplicationControllers       *corev1.ReplicationControllerList
+	Driver                       *storagev1.CSIDriver
+	VolumeAttachmentPathVerified bool
+}
+
+// StoppedSaveEvidenceReader is a trusted, already authorized caller's read-only
+// callback. It must collect evidence anew on every invocation under the exact
+// held grant and return that grant with the evidence. The operation boundary
+// must exclude concurrent consumers through the save effect.
+type StoppedSaveEvidenceReader func(context.Context, StoppedSaveGrant) (StoppedSaveEvidence, error)
+
+// StoppedSaveObserver is the controller-only entry point. Controller reads
+// alone leave this save path unconfirmed.
 func (r *ArcadeOperationReconciler) StoppedSaveObserver(grant StoppedSaveGrant) func(context.Context) (saveworker.StoppedSaveClaim, error) {
+	return r.StoppedSaveObserverWithEvidence(grant, nil)
+}
+
+// StoppedSaveObserverWithEvidence binds the grant by value for ResolvedSaveUpload.
+// It requires the controller's uncached APIReader and a trusted evidence reader.
+// This slice supports one retained CSI filesystem claim with no exempt mount.
+func (r *ArcadeOperationReconciler) StoppedSaveObserverWithEvidence(grant StoppedSaveGrant, readEvidence StoppedSaveEvidenceReader) func(context.Context) (saveworker.StoppedSaveClaim, error) {
 	return func(ctx context.Context) (saveworker.StoppedSaveClaim, error) {
-		if err := r.observeStoppedSave(ctx, grant); err != nil {
+		if err := r.observeStoppedSave(ctx, grant, readEvidence); err != nil {
 			return saveworker.StoppedSaveClaim{}, err
 		}
 		return grant.Claim, nil
 	}
 }
 
-func (r *ArcadeOperationReconciler) observeStoppedSave(ctx context.Context, grant StoppedSaveGrant) error {
+func (r *ArcadeOperationReconciler) observeStoppedSave(ctx context.Context, grant StoppedSaveGrant, readEvidence StoppedSaveEvidenceReader) error {
 	claim := grant.Claim
 	if ctx == nil || r.APIReader == nil || r.Catalog == nil || claim.Operation == "" || claim.Namespace == "" ||
 		claim.ServerName == "" || claim.ServerUID == "" || claim.Generation < 1 || claim.ClaimName == "" || claim.ClaimUID == "" ||
@@ -111,6 +139,9 @@ func (r *ArcadeOperationReconciler) observeStoppedSave(ctx context.Context, gran
 		pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName != grant.PVName || !saveFilesystem(pvc.Spec.VolumeMode) {
 		return stoppedSaveUnconfirmed("original retained claim is not exactly bound")
 	}
+	if err := verifyStoppedSaveEvidence(ctx, grant, readEvidence); err != nil {
+		return err
+	}
 	if err := verifyStoppedSaveRuntime(ctx, reader, &server, pvc.Name); err != nil {
 		return err
 	}
@@ -160,9 +191,71 @@ func verifyStoppedSaveRuntime(ctx context.Context, reader client.Reader, server 
 			return stoppedSaveUnconfirmed("a Deployment can still produce a runtime or retained claim consumer")
 		}
 	}
+	var jobs batchv1.JobList
+	if err := reader.List(ctx, &jobs, client.InNamespace(server.Namespace)); err != nil || !installsafety.CompleteObservedList(&jobs, server.Namespace) {
+		return stoppedSaveUnconfirmed("Job inventory is unavailable or incomplete")
+	}
+	for _, job := range jobs.Items {
+		template := &job.Spec.Template
+		if runtimePodBlocksDrain(template.Labels, template.Spec, server.Name, claims, true) {
+			return stoppedSaveUnconfirmed("a Job can still produce a runtime or retained claim consumer")
+		}
+	}
 	runtime := GameServerReconciler{APIReader: reader}
 	if remains, err := runtime.runtimePodsRemainWithMounts(ctx, server, nil, true); err != nil || remains {
 		return stoppedSaveUnconfirmed("runtime or retained claim consumers are not confirmed drained")
+	}
+	return nil
+}
+
+func verifyStoppedSaveEvidence(ctx context.Context, grant StoppedSaveGrant, readEvidence StoppedSaveEvidenceReader) error {
+	if readEvidence == nil {
+		return stoppedSaveUnconfirmed("authorized producer and CSI path evidence is required")
+	}
+	evidence, err := readEvidence(ctx, grant)
+	if err != nil || evidence.Grant != grant {
+		return stoppedSaveUnconfirmed("authorized evidence for the exact grant is unavailable")
+	}
+	driver := evidence.Driver
+	if !evidence.VolumeAttachmentPathVerified || driver == nil || driver.Name != grant.CSIDriver || driver.Namespace != "" ||
+		driver.UID == "" || driver.ResourceVersion == "" || !driver.DeletionTimestamp.IsZero() || driver.Spec.AttachRequired == nil || !*driver.Spec.AttachRequired {
+		return stoppedSaveUnconfirmed("the original CSI path is not confirmed to require VolumeAttachment")
+	}
+	namespace := grant.Claim.Namespace
+	if evidence.CronJobs == nil || !installsafety.CompleteObservedList(evidence.CronJobs, namespace) ||
+		evidence.StatefulSets == nil || !installsafety.CompleteObservedList(evidence.StatefulSets, namespace) ||
+		evidence.DaemonSets == nil || !installsafety.CompleteObservedList(evidence.DaemonSets, namespace) ||
+		evidence.ReplicationControllers == nil || !installsafety.CompleteObservedList(evidence.ReplicationControllers, namespace) {
+		return stoppedSaveUnconfirmed("additional workload producer inventory is unavailable or incomplete")
+	}
+	claims := map[string]bool{grant.Claim.ClaimName: true}
+	blocks := func(template *corev1.PodTemplateSpec) bool {
+		return template == nil || runtimePodBlocksDrain(template.Labels, template.Spec, grant.Claim.ServerName, claims, true)
+	}
+	for _, job := range evidence.CronJobs.Items {
+		if blocks(&job.Spec.JobTemplate.Spec.Template) {
+			return stoppedSaveUnconfirmed("a CronJob can still produce a runtime or retained claim consumer")
+		}
+	}
+	for _, set := range evidence.StatefulSets.Items {
+		if blocks(&set.Spec.Template) {
+			return stoppedSaveUnconfirmed("a StatefulSet can still produce a runtime or retained claim consumer")
+		}
+		for _, template := range set.Spec.VolumeClaimTemplates {
+			if installsafety.StatefulSetClaimNameMatches(grant.Claim.ClaimName, set.Name, template.Name) {
+				return stoppedSaveUnconfirmed("a StatefulSet claim template can still select the retained claim")
+			}
+		}
+	}
+	for _, set := range evidence.DaemonSets.Items {
+		if blocks(&set.Spec.Template) {
+			return stoppedSaveUnconfirmed("a DaemonSet can still produce a runtime or retained claim consumer")
+		}
+	}
+	for _, controller := range evidence.ReplicationControllers.Items {
+		if blocks(controller.Spec.Template) {
+			return stoppedSaveUnconfirmed("a ReplicationController template is unavailable or can still use the retained claim")
+		}
 	}
 	return nil
 }
