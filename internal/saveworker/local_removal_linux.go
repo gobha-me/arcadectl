@@ -22,7 +22,7 @@ func (r LocalUploadCompletionRecorder) RemoveManagedSave(
 	ctx context.Context, root *os.Root, removal, original StoppedSaveClaim, name string,
 	observe func(context.Context) (StoppedSaveClaim, error), admitNew bool,
 ) error {
-	if ctx == nil || observe == nil || !removal.valid() || !operationPattern.MatchString(removal.Operation) ||
+	if ctx == nil || observe == nil || !ValidSaveName(name) || !removal.valid() || !operationPattern.MatchString(removal.Operation) ||
 		removal.Operation == original.Operation || removal.Namespace != original.Namespace ||
 		removal.ServerName != original.ServerName || removal.ServerUID != original.ServerUID ||
 		removal.ClaimName != original.ClaimName || removal.ClaimUID != original.ClaimUID {
@@ -31,11 +31,15 @@ func (r LocalUploadCompletionRecorder) RemoveManagedSave(
 	if err := removal.verify(ctx, observe); err != nil {
 		return err
 	}
-	selection, err := r.ConfirmedManagedSave(ctx, original, name)
+	staged, err := r.managedUploadAdmission(ctx, original)
 	if err != nil {
 		return err
 	}
-	staged := *selection.Completion
+	if name == staged.SaveName {
+		if err := r.Confirm(ctx, original, staged); err != nil {
+			return err
+		}
+	}
 	if !validRemoval(ctx, root, original.Operation, removal.Operation, staged) {
 		return ErrInput
 	}
@@ -55,6 +59,13 @@ func (r LocalUploadCompletionRecorder) RemoveManagedSave(
 	prefix := "removal-" + removal.Operation
 	intent, holding, completion := prefix+"-intent.json", prefix+"-holding.json", prefix+"-completion.json"
 	intentMissing, intentErr := r.confirm(ctx, intent, body)
+	if name != staged.SaveName {
+		// The exact recorded intent proves which filename this key selected.
+		if intentErr == nil {
+			return ErrRemovalReceiptConflict
+		}
+		return ErrDownloadMismatch
+	}
 	if !intentMissing && errors.Is(intentErr, ErrUploadCompletionConflict) {
 		return ErrRemovalReceiptConflict
 	}

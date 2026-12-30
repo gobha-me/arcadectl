@@ -75,7 +75,7 @@ func newStoppedSaveFixture(t *testing.T) stoppedSaveFixture {
 	return stoppedSaveFixture{grant: grant, server: server, claim: claim, volume: volume, lease: lease}
 }
 
-func (f stoppedSaveFixture) reconciler(t *testing.T, hooks interceptor.Funcs) (*ArcadeOperationReconciler, client.Client) {
+func (f stoppedSaveFixture) reconciler(t *testing.T, hooks interceptor.Funcs) (*ArcadeOperationReconciler, client.WithWatch) {
 	t.Helper()
 	native, _ := newTestReconciler(t)
 	if err := batchv1.AddToScheme(native.Scheme); err != nil {

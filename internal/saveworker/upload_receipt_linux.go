@@ -158,18 +158,32 @@ func encodeUploadWitness(version string, claim StoppedSaveClaim, staged StagedUp
 // resolved the original upload claim. A missing receipt is never preexisting
 // save provenance.
 func (r LocalUploadCompletionRecorder) ConfirmedManagedSave(ctx context.Context, original StoppedSaveClaim, name string) (FrozenSaveSelection, error) {
-	if ctx == nil || r.files == nil || !original.valid() || !operationPattern.MatchString(original.Operation) || !ValidSaveName(name) {
+	if !ValidSaveName(name) {
 		return FrozenSaveSelection{}, ErrInput
 	}
-	receipt, err := r.loadUploadAdmission(ctx, original.Operation)
+	staged, err := r.managedUploadAdmission(ctx, original)
 	if err != nil {
 		return FrozenSaveSelection{}, err
 	}
-	if receipt.Claim != original || receipt.Archive.SaveName != name {
+	if staged.SaveName != name {
 		return FrozenSaveSelection{}, ErrDownloadMismatch
 	}
-	if err := r.Confirm(ctx, original, receipt.Archive); err != nil {
+	if err := r.Confirm(ctx, original, staged); err != nil {
 		return FrozenSaveSelection{}, err
 	}
-	return FrozenSaveSelection{Name: name, Origin: ManagedSaveOrigin, UploadOperation: original.Operation, Completion: &receipt.Archive}, nil
+	return FrozenSaveSelection{Name: name, Origin: ManagedSaveOrigin, UploadOperation: original.Operation, Completion: &staged}, nil
+}
+
+func (r LocalUploadCompletionRecorder) managedUploadAdmission(ctx context.Context, original StoppedSaveClaim) (StagedUpload, error) {
+	if ctx == nil || r.files == nil || !original.valid() || !operationPattern.MatchString(original.Operation) {
+		return StagedUpload{}, ErrInput
+	}
+	receipt, err := r.loadUploadAdmission(ctx, original.Operation)
+	if err != nil {
+		return StagedUpload{}, err
+	}
+	if receipt.Claim != original {
+		return StagedUpload{}, ErrDownloadMismatch
+	}
+	return receipt.Archive, nil
 }

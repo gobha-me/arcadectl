@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	arcade "github.com/gobha-me/arcadectl/api/v1alpha1"
@@ -38,6 +39,8 @@ type StoppedSaveGrant struct {
 	CSIVolumeHandle string
 }
 
+const stoppedSaveFencePrefix = "lease-acquired:"
+
 // StoppedSaveLeaseFence encodes the acquisition of a non-expiring data-operation
 // Lease, used together with the exact Lease UID and holder. RenewTime and
 // resourceVersion can change within the same grant. The current Lease contract
@@ -47,7 +50,7 @@ func StoppedSaveLeaseFence(acquired metav1.MicroTime) string {
 	if acquired.IsZero() {
 		return ""
 	}
-	return "lease-acquired:" + acquired.UTC().Format(time.RFC3339Nano)
+	return stoppedSaveFencePrefix + acquired.UTC().Format(time.RFC3339Nano)
 }
 
 // StoppedSaveWorker identifies the exact Job and Pod pinned by the holder.
@@ -55,10 +58,13 @@ func StoppedSaveLeaseFence(acquired metav1.MicroTime) string {
 type StoppedSaveWorker struct {
 	Job arcade.ExactLocalReference
 	Pod arcade.ExactLocalReference
+	// JobCreateAborted is release evidence from the holder that Job creation
+	// definitively did not commit. A timed-out or unresolved create cannot set it.
+	JobCreateAborted bool
 }
 
 func (w StoppedSaveWorker) valid() bool {
-	return w.Job.Name != "" && w.Job.UID != "" && w.Pod.Name != "" && w.Pod.UID != ""
+	return !w.JobCreateAborted && w.Job.Name != "" && w.Job.UID != "" && w.Pod.Name != "" && w.Pod.UID != ""
 }
 
 const stoppedSaveOperationAnnotation = "arcade.gobha.me/save-operation"
@@ -89,15 +95,25 @@ func (r *ArcadeOperationReconciler) stoppedSaveObserver(grant StoppedSaveGrant, 
 	}
 }
 
-// ReleaseStoppedSave retires the fence after the exact Job and Pod are gone
-// and the original PV has no remaining attachment. The holder must have
-// finished worker I/O and deleted the Job before requesting release.
+// ReleaseStoppedSave retires the pinned fence after confirming worker and
+// attachment absence. The holder must have ended the launch and worker I/O.
+// Supply the exact Job after its deletion, with an empty Pod reference if no
+// Pod was created, or the intended Job name with a definitive create abort.
+// An already absent original Lease finishes reconciliation without a write
+// and confers no authority for further worker effects.
 func (r *ArcadeOperationReconciler) ReleaseStoppedSave(ctx context.Context, grant StoppedSaveGrant, worker StoppedSaveWorker) error {
-	if r.Client == nil || !worker.valid() {
+	jobPinned := worker.Job.UID != ""
+	noPod := worker.Pod == (arcade.ExactLocalReference{}) && jobPinned != worker.JobCreateAborted
+	if r.Client == nil || worker.Job.Name != "save-"+grant.Claim.Operation || (!worker.valid() && !noPod) {
 		return stoppedSaveUnconfirmed("incomplete save fence release")
 	}
+	stamp, ok := strings.CutPrefix(grant.Claim.Fence, stoppedSaveFencePrefix)
+	acquired, err := time.Parse(time.RFC3339Nano, stamp)
+	if !ok || err != nil || StoppedSaveLeaseFence(metav1.NewMicroTime(acquired)) != grant.Claim.Fence {
+		return stoppedSaveUnconfirmed("invalid original save fence acquisition")
+	}
 	lease, err := r.observeStoppedSave(ctx, grant, worker, true)
-	if err != nil {
+	if err != nil || lease == nil {
 		return err
 	}
 	if err := r.Delete(ctx, lease, client.Preconditions{UID: &lease.UID, ResourceVersion: &lease.ResourceVersion}); err != nil {
@@ -118,8 +134,8 @@ func (r *ArcadeOperationReconciler) observeStoppedSave(ctx context.Context, gran
 		return nil, err
 	}
 	reader := r.reader()
-	if _, err := verifyStoppedSaveLease(ctx, reader, grant); err != nil {
-		return nil, err
+	if lease, err := verifyStoppedSaveLease(ctx, reader, grant, release); err != nil || lease == nil {
+		return lease, err
 	}
 	serverKey := client.ObjectKey{Namespace: claim.Namespace, Name: claim.ServerName}
 	var server arcade.GameServer
@@ -174,15 +190,25 @@ func (r *ArcadeOperationReconciler) observeStoppedSave(ctx context.Context, gran
 		current.UID != server.UID || server.ResourceVersion == "" || current.ResourceVersion != server.ResourceVersion {
 		return nil, stoppedSaveUnconfirmed("GameServer changed during stopped save observation")
 	}
-	return verifyStoppedSaveLease(ctx, reader, grant)
+	return verifyStoppedSaveLease(ctx, reader, grant, release)
 }
 
-func verifyStoppedSaveLease(ctx context.Context, reader client.Reader, grant StoppedSaveGrant) (*coordinationv1.Lease, error) {
+func verifyStoppedSaveLease(ctx context.Context, reader client.Reader, grant StoppedSaveGrant, release bool) (*coordinationv1.Lease, error) {
 	claim := grant.Claim
 	key := client.ObjectKey{Namespace: claim.Namespace, Name: platformkube.DataOperationLeaseName(grant.DataIdentity)}
 	var lease coordinationv1.Lease
-	if err := reader.Get(ctx, key, &lease); err != nil || client.ObjectKeyFromObject(&lease) != key ||
-		string(lease.UID) != claim.LeaseUID || !lease.DeletionTimestamp.IsZero() || lease.ResourceVersion == "" || len(lease.OwnerReferences) != 0 ||
+	err := reader.Get(ctx, key, &lease)
+	if release && apierrors.IsNotFound(err) {
+		return nil, ctx.Err()
+	}
+	if err != nil || client.ObjectKeyFromObject(&lease) != key || lease.UID == "" || lease.ResourceVersion == "" {
+		return nil, stoppedSaveUnconfirmed("exact stopped save lease acquisition is unconfirmed")
+	}
+	if release && string(lease.UID) != claim.LeaseUID {
+		// A different UID at the exact key confirms the original is gone.
+		return nil, ctx.Err()
+	}
+	if string(lease.UID) != claim.LeaseUID || !lease.DeletionTimestamp.IsZero() || len(lease.OwnerReferences) != 0 ||
 		lease.Labels[platformkube.LabelManagedBy] != platformkube.ManagerName || lease.Labels[platformkube.LabelInstance] != claim.ServerName ||
 		lease.Labels[platformkube.LabelDataIdentity] != grant.DataIdentity ||
 		lease.Labels[operationReceiptUIDLabel] != "" || lease.Labels[platformkube.LabelBackupUID] != "" ||
@@ -241,7 +267,7 @@ func saveReplicasZero(desired *int32, current int32, terminating *int32, generat
 func observeStoppedSavePods(ctx context.Context, reader client.Reader, grant StoppedSaveGrant, worker StoppedSaveWorker, release bool) (string, error) {
 	claim := grant.Claim
 	claims := map[string]bool{claim.ClaimName: true}
-	if worker.valid() {
+	if release || worker.valid() {
 		if worker.Job.Name != "save-"+claim.Operation {
 			return "", stoppedSaveUnconfirmed("save Job name does not match the grant")
 		}
@@ -267,8 +293,11 @@ func observeStoppedSavePods(ctx context.Context, reader client.Reader, grant Sto
 	for _, pod := range pods.Items {
 		usesClaim := runtimePodBlocksDrain(nil, pod.Spec, claim.ServerName, claims, true)
 		owner := metav1.GetControllerOf(&pod)
-		workerOwned := owner != nil && owner.APIVersion == "batch/v1" && owner.Kind == "Job" &&
-			owner.Name == worker.Job.Name && string(owner.UID) == worker.Job.UID
+		jobOwned := owner != nil && owner.APIVersion == "batch/v1" && owner.Kind == "Job"
+		if release && jobOwned && (owner.Name == worker.Job.Name || (worker.Job.UID != "" && string(owner.UID) == worker.Job.UID)) {
+			return "", stoppedSaveUnconfirmed("a save Job Pod remains")
+		}
+		workerOwned := jobOwned && owner.Name == worker.Job.Name && string(owner.UID) == worker.Job.UID
 		if worker.valid() && (pod.Name == worker.Pod.Name || string(pod.UID) == worker.Pod.UID || workerOwned) {
 			if release || pod.Name != worker.Pod.Name || string(pod.UID) != worker.Pod.UID || !workerOwned ||
 				!usesClaim || pod.Spec.NodeName == "" || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {

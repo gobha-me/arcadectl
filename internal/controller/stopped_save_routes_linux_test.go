@@ -28,6 +28,7 @@ import (
 	"github.com/gobha-me/arcadectl/internal/privatefs"
 	"github.com/gobha-me/arcadectl/internal/saveworker"
 	batchv1 "k8s.io/api/batch/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -155,6 +156,97 @@ func TestStoppedSaveWorkerFenceLifecycle(t *testing.T) {
 	if locked, failure := game.dataOperationLocked(ctx, f.server, platformkube.Plan{DataIdentity: f.grant.DataIdentity}); locked || failure != nil {
 		t.Fatalf("fence after verified release = %t, %v", locked, failure)
 	}
+}
+
+func TestStoppedSaveReleaseWithoutPod(t *testing.T) {
+	for _, launch := range []string{"aborted create", "Job retired without a Pod"} {
+		t.Run(launch, func(t *testing.T) {
+			f := newStoppedSaveFixture(t)
+			r, kube := f.reconciler(t, interceptor.Funcs{})
+			ctx := t.Context()
+			worker, job, pod := f.workerObjects()
+			worker.Pod = arcade.ExactLocalReference{}
+			blocked := func(grant StoppedSaveGrant, worker StoppedSaveWorker) {
+				t.Helper()
+				if err := r.ReleaseStoppedSave(ctx, grant, worker); !errors.Is(err, saveworker.ErrSaveClaimChanged) {
+					t.Fatalf("release = %v, want ErrSaveClaimChanged", err)
+				}
+				if err := kube.Get(ctx, client.ObjectKeyFromObject(f.lease), &coordinationv1.Lease{}); err != nil {
+					t.Fatalf("original Lease missing after refusal: %v", err)
+				}
+			}
+			blocked(f.grant, StoppedSaveWorker{Job: arcade.ExactLocalReference{Name: job.Name}})
+			if launch == "aborted create" {
+				worker.Job.UID = ""
+				worker.JobCreateAborted = true
+			}
+			wrong := worker
+			wrong.Job.Name = "save-another-operation"
+			blocked(f.grant, wrong)
+			wrongFence := f.grant
+			wrongFence.Claim.Fence = StoppedSaveLeaseFence(metav1.NewMicroTime(f.lease.Spec.AcquireTime.Add(time.Second)))
+			blocked(wrongFence, worker)
+			// Even a terminal Job-owned Pod without the claim blocks retirement.
+			pod.Spec.Volumes = nil
+			pod.Status.Phase = corev1.PodFailed
+			for _, obj := range []client.Object{job, pod, stoppedSaveAttachment(f.volume.Name)} {
+				if err := kube.Create(ctx, obj); err != nil {
+					t.Fatal(err)
+				}
+				blocked(f.grant, worker)
+				if err := kube.Delete(ctx, obj); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := r.ReleaseStoppedSave(ctx, f.grant, worker); err != nil {
+				t.Fatal(err)
+			}
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(f.lease), &coordinationv1.Lease{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("Lease after release = %v, want NotFound", err)
+			}
+		})
+	}
+}
+
+func TestStoppedSaveReleaseReconcilesLostDeleteReply(t *testing.T) {
+	f := newStoppedSaveFixture(t)
+	r, kube := f.reconciler(t, interceptor.Funcs{})
+	ctx := t.Context()
+	worker, _, _ := f.workerObjects()
+	lostReply := errors.New("Lease delete reply lost")
+	deletes := 0
+	r.Client = interceptor.NewClient(kube, interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+		deletes++
+		pre := (&client.DeleteOptions{}).ApplyOptions(opts).Preconditions
+		if pre == nil || pre.UID == nil || *pre.UID != f.lease.UID ||
+			pre.ResourceVersion == nil || *pre.ResourceVersion == "" || *pre.ResourceVersion != obj.GetResourceVersion() {
+			t.Fatalf("delete lacked original Lease preconditions: %+v", pre)
+		}
+		if err := c.Delete(ctx, obj, opts...); err != nil {
+			return err
+		}
+		return lostReply
+	}})
+	if err := r.ReleaseStoppedSave(ctx, f.grant, worker); !errors.Is(err, lostReply) {
+		t.Fatalf("first release = %v, want lost reply", err)
+	}
+	if err := r.ReleaseStoppedSave(ctx, f.grant, worker); err != nil {
+		t.Fatalf("release with original gone = %v", err)
+	}
+	replacement := f.lease.DeepCopy()
+	replacement.UID, replacement.ResourceVersion = "successor-lease", ""
+	if err := kube.Create(ctx, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ReleaseStoppedSave(ctx, f.grant, worker); err != nil {
+		t.Fatalf("release with replacement present = %v", err)
+	}
+	var current coordinationv1.Lease
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(replacement), &current); err != nil ||
+		current.UID != replacement.UID || current.ResourceVersion != replacement.ResourceVersion || deletes != 1 {
+		t.Fatalf("replacement Lease = %s/%s, deletes = %d, read error = %v", current.UID, current.ResourceVersion, deletes, err)
+	}
+	assertStoppedSaveUnconfirmed(t, r.StoppedSaveObserver(f.grant))
 }
 
 func TestStoppedSaveGuardedRoutesOnOriginalVolume(t *testing.T) {
@@ -330,6 +422,11 @@ func TestStoppedSaveGuardedRoutesOnOriginalVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 	request(http.MethodDelete, path, removalKey, nil, false, http.StatusUnauthorized)
+	changedPath := strings.TrimSuffix(path, "world.zip") + "another.zip"
+	unknown := request(http.MethodDelete, changedPath, removalKey, nil, true, http.StatusServiceUnavailable)
+	if !strings.Contains(unknown.Body.String(), `"commit_unknown"`) {
+		t.Fatalf("unrecorded filename mismatch response = %s", unknown.Body.String())
+	}
 	removeReply := request(http.MethodDelete, path, removalKey, nil, true, http.StatusAccepted)
 	if !strings.Contains(removeReply.Body.String(), removal.Claim.Operation) {
 		t.Fatalf("removal receipt response = %s", removeReply.Body.String())
@@ -342,6 +439,10 @@ func TestStoppedSaveGuardedRoutesOnOriginalVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 	removeHandoff.AdmitNew = false
+	conflict := request(http.MethodDelete, changedPath, removalKey, nil, true, http.StatusConflict)
+	if !strings.Contains(conflict.Body.String(), `"idempotency_conflict"`) || !strings.Contains(conflict.Body.String(), removal.Claim.Operation) {
+		t.Fatalf("recorded filename conflict response = %s", conflict.Body.String())
+	}
 	request(http.MethodDelete, path, removalKey, nil, true, http.StatusAccepted)
 	if data, err := root.ReadFile("world.zip"); err != nil || string(data) != "replacement" {
 		t.Fatalf("replacement changed by replay: %q, %v", data, err)
