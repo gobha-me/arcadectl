@@ -44,7 +44,8 @@ test-kind-api:
 	GOMAXPROCS=2 GOMEMLIMIT=1GiB go test -tags=kindapi -p 1 -timeout=35m -v ./internal/install -run '^TestKind(AuthenticatedAdmin|APIRequestDiagnostic.*)$$' -count=1
 
 test-kind-install-auth:
-	GOMAXPROCS=2 GOMEMLIMIT=1GiB go test -tags=kindinstall -p 1 -timeout=48m -v ./internal/installengine -run '^(TestKind(TargetAuthenticatedNativeKubelet|AdmissionFixturesWarmControllers)|TestWarmNativeLeaderClockDomainsRemainBounded)$$' -count=1
+	GOMAXPROCS=2 GOMEMLIMIT=1GiB bash ./hack/test-installengine-selection.sh auth 48m \
+		'^(TestKind(TargetAuthenticatedNativeKubelet|AdmissionFixturesWarmControllers)|TestWarmNative(LeaderClockDomainsRemainBounded|BaselineSeedReceiptDisallowsBareOriginal)|TestInstallerBinaryCPU(RecordClosedCustody|RefusalRecordVersionAndClosedDomain|SetupFailureRunsUnchangedCommandOnce))$$'
 
 # Each full production-provider run owns one disposable cluster. CI runs the
 # four closed profile/mode combinations on separate runners; local runs remain
@@ -93,6 +94,9 @@ test-kind-lifecycle:
 test-kind-factorio:
 	go test -timeout=2m ./cmd/arcadectl-controller
 	timeout --foreground 25m ./hack/test-kind-factorio.sh
+	# Kind lifecycle runs the V2 proof after both existing lifecycle proofs.
+	GOMAXPROCS=2 GOMEMLIMIT=1GiB bash ./hack/test-installengine-selection.sh warm-v2 45m \
+		'^TestKindAdmissionFixturesRecipeV2WarmControllers$$'
 
 test-kind-recovery:
 	go test -timeout=2m ./cmd/arcadectl-controller

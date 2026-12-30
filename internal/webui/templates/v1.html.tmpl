@@ -1,0 +1,66 @@
+{{define "page-title"}}{{.Title}} | Arcadectl{{end}}
+{{define "skip-label"}}Skip to main content{{end}}
+{{define "server-state" -}}
+<p>{{.Game}} · {{.Phase}} · Desired {{.DesiredState}}<br>{{.Ready}}</p>
+{{if .Endpoint}}<p>Join on the internal network <code class="endpoint">{{.Endpoint}}</code> UDP</p>{{end}}
+{{end}}
+{{define "page-content" -}}
+<h1>{{.Title}}</h1>
+{{if .Create}}
+<section>
+<h2>Deploy a Factorio server</h2>
+<p>Arcadectl starts the server after provisioning. Its player endpoint appears when it is ready.</p>
+<form method="post" action="/actions/create">
+<input type="hidden" name="form" value="{{.Create}}">
+<label for="name">Server name</label>
+<input id="name" name="name" required maxlength="63" pattern="[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?" aria-describedby="name-format" autocomplete="off" autocapitalize="none" spellcheck="false">
+<small id="name-format">Use lowercase letters, numbers, and interior hyphens.</small>
+<button>Deploy server</button>
+</form>
+</section>
+{{range .Servers}}<section>
+<h2>{{if .HasDetail}}<a href="/servers/{{.Name}}">{{.Name}}</a>{{else}}{{.Name}}{{end}}</h2>
+{{template "server-state" .}}
+</section>{{else}}<p>No servers yet.</p>{{end}}
+{{else if .Server}}
+{{template "server-state" .Server}}
+{{if .Start}}<form method="post" action="/actions/start">
+<input type="hidden" name="form" value="{{.Start}}">
+<button>Start server</button>
+</form>{{end}}
+{{if .Stop}}<form method="post" action="/actions/stop">
+<input type="hidden" name="form" value="{{.Stop}}">
+<button>Stop server</button>
+</form>{{end}}
+{{if .Delete}}<section>
+<h2>Delete server</h2>
+<p>The server stops before removal. Its world volume is kept. Record the operation ID for recovery.</p>
+<form method="post" action="/actions/delete">
+<input type="hidden" name="form" value="{{.Delete}}">
+<label for="confirm">Type {{.Server.Name}} to confirm</label>
+<input id="confirm" name="confirm" required maxlength="63" autocomplete="off" autocapitalize="none" spellcheck="false">
+<button>Delete server and keep world</button>
+</form>
+</section>{{end}}
+{{else if .Operation}}
+{{with .Operation}}
+<p><code>{{.OperationID}}</code></p>
+<dl>
+<dt>Action</dt><dd>{{.Action}}</dd>
+<dt>Phase</dt><dd>{{.Phase}}</dd>
+{{if .StartedAt}}<dt>Started</dt><dd>{{.StartedAt}}</dd>{{end}}
+{{if .CompletedAt}}<dt>Completed</dt><dd>{{.CompletedAt}}</dd>{{end}}
+{{with .Failure}}<dt>Failure</dt><dd>{{.Code}}. {{if .Retryable}}Retryable.{{else}}Requires attention.{{end}} {{.SuggestedAction}}</dd>{{end}}
+</dl>
+<p><a href="/operations/{{.OperationID}}">Refresh status</a></p>
+{{end}}
+{{else if .Retry}}
+<p>Check <a href="/operations/{{.Receipt}}">operation <code>{{.Receipt}}</code></a>. If it is missing, retry this exact request.</p>
+<form method="post" action="/actions/{{.Action}}">
+<input type="hidden" name="form" value="{{.Retry}}">
+{{if eq .Action "create"}}<input type="hidden" name="name" value="{{.Name}}">{{end}}
+{{if eq .Action "delete"}}<input type="hidden" name="confirm" value="{{.Name}}">{{end}}
+<button>Retry {{.Action}} for {{.Name}}</button>
+</form>
+{{end}}
+{{end}}

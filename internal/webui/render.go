@@ -1,7 +1,7 @@
 // Copyright 2026 gobha-me
 // SPDX-License-Identifier: Apache-2.0
 
-// Package webui renders read-only views of the administrator API contract.
+// Package webui serves the internal UI and renders administrator API views.
 package webui
 
 import (
