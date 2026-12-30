@@ -148,6 +148,8 @@ type integrationFixture struct {
 	config, state, caFile, credentialFile, settingsFile string
 	mu                                                  sync.Mutex
 	postPaths                                           []string
+	requests                                            []string
+	listFailure                                         string
 	beforeMutation                                      func()
 	credentialCanaries                                  []string
 }
@@ -180,6 +182,8 @@ func newIntegrationFixture(t *testing.T) *integrationFixture {
 	}
 	fixture.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fixture.mu.Lock()
+		fixture.requests = append(fixture.requests, r.Method+" "+r.RequestURI)
+		listFailure := fixture.listFailure
 		var hook func()
 		if r.Method == "POST" || r.Method == "PATCH" {
 			fixture.postPaths = append(fixture.postPaths, r.Method+" "+r.URL.Path)
@@ -189,6 +193,12 @@ func newIntegrationFixture(t *testing.T) *integrationFixture {
 		fixture.mu.Unlock()
 		if hook != nil {
 			hook()
+		}
+		if listFailure != "" && r.URL.Path == "/v1/servers" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(adminv1.Error{Version: "v1", Code: "unavailable", SuggestedAction: listFailure})
+			return
 		}
 		boundary.ServeHTTP(w, r)
 	}))

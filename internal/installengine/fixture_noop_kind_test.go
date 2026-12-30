@@ -44,7 +44,7 @@ func proveKindFixedNoopReplies(t *testing.T, ctx context.Context, wire *fixtureW
 		{fixtureRestorePod, probeUpdateOperation, 0},
 		{fixtureDestroyPod, probeUpdateOperation, 0},
 		{fixtureRetainedPVC, probeUpdateOperation, 0},
-		{fixtureCancelledDestroy, probeUpdateOperation, 0},
+		{fixtureCancelledDestroy, probeUpdateOperation, destroyControllerActor},
 		{fixturePlainPod, probeEphemeralOperation, 0},
 		{fixturePlainPod, probeResizeOperation, 0},
 	}
