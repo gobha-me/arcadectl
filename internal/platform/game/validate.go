@@ -32,6 +32,9 @@ var (
 // ConfigurationVolumeName is reserved for the platform's configuration volume.
 const ConfigurationVolumeName = "arcadectl-configuration"
 
+// RuntimeScratchVolumeName is reserved when the adapter declares runtime scratch.
+const RuntimeScratchVolumeName = "arcadectl-runtime-scratch"
+
 const (
 	platformMountRoot          = "/arcadectl"
 	maxRecoveryMountPathLength = 256 // DataPathIdentity.MountPath MaxLength
@@ -73,6 +76,11 @@ func (d Definition) ValidateAndCompileSettings() (*jsonschema.Schema, error) {
 	recovery := d.Capabilities.ColdBackup || d.Capabilities.Restore
 	if err := validatePersistentPaths(d.PersistentPaths, recovery); err != nil {
 		return nil, err
+	}
+	if d.RuntimeScratch != nil {
+		if err := validateRuntimeScratch(*d.RuntimeScratch, d.PersistentPaths); err != nil {
+			return nil, err
+		}
 	}
 	if err := validateRuntimeIdentity(d.RuntimeIdentity); err != nil {
 		return nil, err
@@ -285,6 +293,28 @@ func validatePersistentPaths(paths []PersistentPath, recovery bool) error {
 		}
 		names[persistentPath.Name] = struct{}{}
 		mounts = append(mounts, persistentPath.MountPath)
+	}
+	return nil
+}
+
+func validateRuntimeScratch(scratch RuntimeScratch, persistentPaths []PersistentPath) error {
+	if scratch.SizeBytes <= 0 {
+		return errors.New("runtime scratch requires a positive size limit")
+	}
+	mount := scratch.MountPath
+	if !path.IsAbs(mount) || path.Clean(mount) != mount || mount == "/" || strings.ContainsRune(mount, 0) {
+		return errors.New("runtime scratch requires a clean absolute non-root mount path")
+	}
+	if pathsOverlap(mount, platformMountRoot) {
+		return fmt.Errorf("runtime scratch overlaps the reserved platform mount root %q", platformMountRoot)
+	}
+	for _, persistent := range persistentPaths {
+		if persistent.Name == RuntimeScratchVolumeName {
+			return fmt.Errorf("persistent path name %q is reserved for runtime scratch", persistent.Name)
+		}
+		if pathsOverlap(mount, persistent.MountPath) {
+			return fmt.Errorf("runtime scratch overlaps persistent mount %q", persistent.MountPath)
+		}
 	}
 	return nil
 }

@@ -340,3 +340,47 @@ func TestShutdownGraceSeconds(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeScratch(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mount      string
+		size       int64
+		persistent PersistentPath
+	}{
+		{name: "valid", mount: "/srv/runtime", size: 512 << 20},
+		{name: "unbounded", mount: "/srv/runtime"},
+		{name: "negative limit", mount: "/srv/runtime", size: -1},
+		{name: "relative", mount: "runtime", size: 1},
+		{name: "root", mount: "/", size: 1},
+		{name: "unclean", mount: "/srv/runtime/../world", size: 1},
+		{name: "nul", mount: "/srv/runtime\x00", size: 1},
+		{name: "reserved mount", mount: "/arcadectl/runtime", size: 1},
+		{name: "same as world", mount: "/srv/world", size: 1},
+		{name: "inside world", mount: "/srv/world/runtime", size: 1},
+		{name: "covers world", mount: "/srv", size: 1},
+		{name: "volume name collision", mount: "/srv/runtime", size: 1,
+			persistent: PersistentPath{Name: RuntimeScratchVolumeName, MountPath: "/data/extra"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			definition := validDefinition()
+			if tc.persistent.Name != "" {
+				definition.PersistentPaths = append(definition.PersistentPaths, tc.persistent)
+			}
+			definition.RuntimeScratch = &RuntimeScratch{MountPath: tc.mount, SizeBytes: tc.size}
+			if err := definition.Validate(); (err == nil) != (tc.name == "valid") {
+				t.Fatalf("definition validation = %v", err)
+			}
+		})
+	}
+}
+
+func TestCloneRuntimeScratch(t *testing.T) {
+	definition := validDefinition()
+	definition.RuntimeScratch = &RuntimeScratch{MountPath: "/srv/runtime", SizeBytes: 512 << 20}
+	clone := definition.Clone()
+	clone.RuntimeScratch.SizeBytes = 1
+	if definition.RuntimeScratch.SizeBytes != 512<<20 {
+		t.Fatal("cloning a definition aliases its runtime scratch")
+	}
+}

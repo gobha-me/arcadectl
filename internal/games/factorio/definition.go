@@ -47,6 +47,8 @@ func Definition() game.Definition {
 			{Name: "rcon", Protocol: game.ProtocolTCP, ContainerPort: 27015, Scope: game.ScopeAdmin},
 		},
 		PersistentPaths: []game.PersistentPath{{Name: "world", MountPath: "/factorio"}},
+		// Keep the downloaded archive and unpacked server on the same temporary volume.
+		RuntimeScratch: &game.RuntimeScratch{MountPath: "/opt/factorio-runtime", SizeBytes: 512 << 20},
 		// Factorio's only TCP endpoint is administrator-only RCON. The fixed
 		// image helper checks it silently so the port cannot appear in probe
 		// Events or the generic platform contract.

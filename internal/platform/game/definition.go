@@ -51,6 +51,12 @@ type PersistentPath struct {
 	MountPath string
 }
 
+// RuntimeScratch describes optional temporary disk space for the game container.
+type RuntimeScratch struct {
+	MountPath string
+	SizeBytes int64
+}
+
 // ConfigurationTarget declares one non-secret configuration artifact. Its
 // mount path is static certified adapter data rather than renderer output.
 type ConfigurationTarget struct {
@@ -103,6 +109,7 @@ type Definition struct {
 	VersionPolicy        *VersionPolicy
 	Endpoints            []Endpoint
 	PersistentPaths      []PersistentPath
+	RuntimeScratch       *RuntimeScratch
 	ReadinessEndpoint    string
 	ReadinessMode        ReadinessMode
 	SettingsSchema       json.RawMessage
@@ -125,6 +132,10 @@ func (d Definition) Clone() Definition {
 	if d.VersionPolicy != nil {
 		policy := *d.VersionPolicy
 		clone.VersionPolicy = &policy
+	}
+	if d.RuntimeScratch != nil {
+		scratch := *d.RuntimeScratch
+		clone.RuntimeScratch = &scratch
 	}
 	clone.Endpoints = append([]Endpoint(nil), d.Endpoints...)
 	clone.PersistentPaths = append([]PersistentPath(nil), d.PersistentPaths...)
