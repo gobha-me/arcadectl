@@ -10,6 +10,7 @@ readonly max_archive_bytes=$((256 * 1024 * 1024))
 readonly scratch=/opt/factorio-runtime
 readonly install_dir="$scratch/install"
 readonly archive="$install_dir/headless.tar.xz"
+readonly runtime="$install_dir/factorio"
 
 fail() {
   printf 'Factorio runtime bootstrap: %s\n' "$1" >&2
@@ -40,8 +41,16 @@ printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check --status \
   || fail 'official headless archive SHA-256 verification failed'
 tar --extract --xz --file "$archive" --directory "$install_dir" \
   --no-same-owner --no-same-permissions || fail 'cannot extract verified headless archive'
-[[ -x "$install_dir/factorio/bin/x64/factorio" && -f "$install_dir/factorio/bin/x64/factorio" \
-   && -d "$install_dir/factorio/data" ]] || fail 'verified archive lacks the headless runtime layout'
+[[ -x "$runtime/bin/x64/factorio" && -f "$runtime/bin/x64/factorio" \
+   && -d "$runtime/data" ]] || fail 'verified archive lacks the headless runtime layout'
+
+# The launcher expects a writable config and the container's retained paths.
+mkdir -p -- "$runtime/config" \
+  && printf '%s\n' '[path]' 'read-data=__PATH__executable__/../../data' 'write-data=/factorio' \
+    > "$runtime/config/config.ini" \
+  && ln -sT -- /factorio/saves "$runtime/saves" \
+  && ln -sT -- /factorio/scenarios "$runtime/scenarios" \
+  || fail 'cannot prepare the launcher filesystem layout'
 rm -- "$archive" || fail 'cannot remove verified archive from scratch'
 
 # The unbundled image points /opt/factorio at install/factorio on scratch.

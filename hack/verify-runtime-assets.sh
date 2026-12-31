@@ -103,6 +103,7 @@ if grep -Eq '(echo|printf|set -x)' "$factorio_readiness"; then
   echo "Factorio readiness helper must not emit probe details" >&2
   exit 1
 fi
+bash "$repository_root/hack/verify-factorio-unbundled.sh"
 grep -Fq 'golang:1.26.11-alpine3.23@sha256:db99415e2625ce0ee03eed09edf7f32ae8c58dc399f28cc602a87fe7238119e4' "$conformance_dockerfile"
 grep -Fq 'FROM scratch' "$conformance_dockerfile"
 grep -Fq 'USER 65532:65532' "$conformance_dockerfile"
