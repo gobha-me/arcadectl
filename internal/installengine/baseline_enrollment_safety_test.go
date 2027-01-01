@@ -109,6 +109,7 @@ func newEnrollmentSafetyTLSFixture(t *testing.T, mode installstate.Mode) *enroll
 	resources := []proofCollection{
 		{"v1", "Namespace", "namespaces", false}, {"v1", "PersistentVolume", "persistentvolumes", false},
 		{"v1", "Pod", "pods", true}, {"v1", "Secret", "secrets", true}, {"v1", "PersistentVolumeClaim", "persistentvolumeclaims", true}, {"v1", "ServiceAccount", "serviceaccounts", true}, {"v1", "Service", "services", true}, {"v1", "ReplicationController", "replicationcontrollers", true},
+		{"networking.k8s.io/v1", "NetworkPolicy", "networkpolicies", true},
 		{"apps/v1", "Deployment", "deployments", true}, {"apps/v1", "ReplicaSet", "replicasets", true}, {"apps/v1", "StatefulSet", "statefulsets", true}, {"apps/v1", "DaemonSet", "daemonsets", true},
 		{"batch/v1", "Job", "jobs", true}, {"batch/v1", "CronJob", "cronjobs", true},
 		{"rbac.authorization.k8s.io/v1", "Role", "roles", true}, {"rbac.authorization.k8s.io/v1", "RoleBinding", "rolebindings", true}, {"rbac.authorization.k8s.io/v1", "ClusterRole", "clusterroles", false}, {"rbac.authorization.k8s.io/v1", "ClusterRoleBinding", "clusterrolebindings", false},

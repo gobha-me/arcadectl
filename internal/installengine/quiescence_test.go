@@ -299,23 +299,25 @@ func quiescenceCases(t *testing.T, plan *installrender.Plan, scenarios []string,
 					sets.Items[0].Labels = maps.Clone(sets.Items[0].Spec.Template.Labels)
 				}
 				if scenario != "api-only-controllers-running" {
-					r := &sets.Items[0]
-					p := v.access.pod.DeepCopy()
-					p.ObjectMeta = metav1.ObjectMeta{Name: r.Name + "-bcdfg", GenerateName: r.Name + "-", Namespace: ns.Name, UID: "controller-pod", ResourceVersion: "10", Labels: maps.Clone(r.Spec.Template.Labels), Annotations: maps.Clone(r.Spec.Template.Annotations), OwnerReferences: fixtureOwner("apps/v1", "ReplicaSet", r.Name, r.UID)}
-					// Preserve reviewed Pod-only defaults while replacing the entire
-					// signed API template with the original controller template.
-					projection := p.Spec.Volumes[len(p.Spec.Volumes)-1]
-					mount := p.Spec.Containers[0].VolumeMounts[len(p.Spec.Containers[0].VolumeMounts)-1]
-					old := p.Spec.DeepCopy()
-					p.Spec = *r.Spec.Template.Spec.DeepCopy()
-					p.Spec.NodeName = ""
-					p.Spec.EnableServiceLinks = old.EnableServiceLinks
-					p.Spec.Priority = old.Priority
-					p.Spec.PreemptionPolicy = old.PreemptionPolicy
-					p.Spec.Tolerations = old.Tolerations
-					p.Spec.Volumes = append(p.Spec.Volumes, projection)
-					p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, mount)
-					p.Status = corev1.PodStatus{Phase: corev1.PodPending}
+					pendingPod := func(r *appsv1.ReplicaSet, uid types.UID) *corev1.Pod {
+						p := v.access.pod.DeepCopy()
+						p.ObjectMeta = metav1.ObjectMeta{Name: r.Name + "-bcdfg", GenerateName: r.Name + "-", Namespace: ns.Name, UID: uid, ResourceVersion: "10", Labels: maps.Clone(r.Spec.Template.Labels), Annotations: maps.Clone(r.Spec.Template.Annotations), OwnerReferences: fixtureOwner("apps/v1", "ReplicaSet", r.Name, r.UID)}
+						// Start with this ReplicaSet's whole template and add the
+						// Pod-only defaults and injected service-account token.
+						defaults := p.Spec
+						p.Spec = *r.Spec.Template.Spec.DeepCopy()
+						p.Spec.NodeName = ""
+						p.Spec.EnableServiceLinks = defaults.EnableServiceLinks
+						p.Spec.Priority = defaults.Priority
+						p.Spec.PreemptionPolicy = defaults.PreemptionPolicy
+						p.Spec.Tolerations = defaults.Tolerations
+						p.Spec.Volumes = append(p.Spec.Volumes, defaults.Volumes[len(defaults.Volumes)-1])
+						mounts := defaults.Containers[0].VolumeMounts
+						p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, mounts[len(mounts)-1])
+						p.Status = corev1.PodStatus{Phase: corev1.PodPending}
+						return p
+					}
+					p := pendingPod(&sets.Items[0], "controller-pod")
 					if strings.Contains(scenario, "predecessor") || strings.HasPrefix(scenario, "api-only-extra-") {
 						p.Spec.NodeName = "node1"
 						p.Status.Phase = corev1.PodRunning
@@ -326,14 +328,7 @@ func quiescenceCases(t *testing.T, plan *installrender.Plan, scenarios []string,
 						targetSet.Spec.Template.Labels[appsv1.DefaultDeploymentUniqueLabelKey] = "bcdfg9"
 						targetSet.Labels = maps.Clone(targetSet.Spec.Template.Labels)
 						targetSet.Spec.Replicas = ptr.To[int32](1)
-						targetPod := p.DeepCopy()
-						targetPod.Name, targetPod.GenerateName, targetPod.UID = targetSet.Name+"-bcdfg", targetSet.Name+"-", "target-pending-pod"
-						targetPod.Labels = maps.Clone(targetSet.Labels)
-						targetPod.OwnerReferences = fixtureOwner("apps/v1", "ReplicaSet", targetSet.Name, targetSet.UID)
-						targetPod.Spec.Containers = targetSet.Spec.Template.Spec.DeepCopy().Containers
-						targetPod.Spec.Containers[0].VolumeMounts = append(targetPod.Spec.Containers[0].VolumeMounts, mount)
-						targetPod.Spec.NodeName = ""
-						targetPod.Status.Phase = corev1.PodPending
+						targetPod := pendingPod(targetSet, "target-pending-pod")
 						sets.Items = append(sets.Items, *targetSet)
 						lists["Pod"] = &corev1.PodList{Items: []corev1.Pod{*targetPod}}
 					}

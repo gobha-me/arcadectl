@@ -257,15 +257,23 @@ func TestServingObservationPinsWholeOriginalRoute(t *testing.T) {
 }
 
 func TestServingObservationRefusesIdentityReadinessAndUnsignedShape(t *testing.T) {
+	// The fixture appends the injected token after the signed volumes and mounts.
+	tokenVolume := func(x *servingFixture) *corev1.Volume {
+		volumes := x.access.pod.Spec.Volumes
+		return &volumes[len(volumes)-1]
+	}
+	tokenMount := func(x *servingFixture) *corev1.VolumeMount {
+		mounts := x.access.pod.Spec.Containers[0].VolumeMounts
+		return &mounts[len(mounts)-1]
+	}
 	cases := map[string]func(*servingFixture){
 		"pod-generated-suffix": func(x *servingFixture) {
 			x.access.pod.Name = x.access.pod.GenerateName + "12345"
 			x.access.list.Items[0].Endpoints[0].TargetRef.Name = x.access.pod.Name
 		},
 		"token-generated-suffix": func(x *servingFixture) {
-			p := x.access.pod
-			p.Spec.Volumes[len(p.Spec.Volumes)-1].Name = "kube-api-access-12345"
-			p.Spec.Containers[0].VolumeMounts[len(p.Spec.Containers[0].VolumeMounts)-1].Name = "kube-api-access-12345"
+			tokenVolume(x).Name = "kube-api-access-12345"
+			tokenMount(x).Name = "kube-api-access-12345"
 		},
 		"service-uid": func(x *servingFixture) {
 			x.service.UID = "foreign"
@@ -311,14 +319,14 @@ func TestServingObservationRefusesIdentityReadinessAndUnsignedShape(t *testing.T
 		"pod-automount":  func(x *servingFixture) { x.access.pod.Spec.AutomountServiceAccountToken = ptr.To(false) },
 		"pod-annotation": func(x *servingFixture) { x.access.pod.Annotations = map[string]string{"foreign": "PRIVATE-CANARY"} },
 		"token-audience": func(x *servingFixture) {
-			x.access.pod.Spec.Volumes[2].Projected.Sources[0].ServiceAccountToken.Audience = "foreign"
+			tokenVolume(x).Projected.Sources[0].ServiceAccountToken.Audience = "foreign"
 		},
 		"token-expiry": func(x *servingFixture) {
-			x.access.pod.Spec.Volumes[2].Projected.Sources[0].ServiceAccountToken.ExpirationSeconds = ptr.To[int64](7200)
+			tokenVolume(x).Projected.Sources[0].ServiceAccountToken.ExpirationSeconds = ptr.To[int64](7200)
 		},
-		"token-ca":       func(x *servingFixture) { x.access.pod.Spec.Volumes[2].Projected.Sources[1].ConfigMap.Name = "foreign" },
-		"token-mount":    func(x *servingFixture) { x.access.pod.Spec.Containers[0].VolumeMounts[2].ReadOnly = false },
-		"token-subpath":  func(x *servingFixture) { x.access.pod.Spec.Containers[0].VolumeMounts[2].SubPath = "foreign" },
+		"token-ca":       func(x *servingFixture) { tokenVolume(x).Projected.Sources[1].ConfigMap.Name = "foreign" },
+		"token-mount":    func(x *servingFixture) { tokenMount(x).ReadOnly = false },
+		"token-subpath":  func(x *servingFixture) { tokenMount(x).SubPath = "foreign" },
 		"pod-toleration": func(x *servingFixture) { x.access.pod.Spec.Tolerations[0].TolerationSeconds = ptr.To[int64](301) },
 		"rs-owner":       func(x *servingFixture) { x.access.rs.OwnerReferences[0].UID = "foreign" },
 		"rs-image":       func(x *servingFixture) { x.access.rs.Spec.Template.Spec.Containers[0].Image = "foreign:latest" },
