@@ -25,6 +25,7 @@ import (
 const (
 	FormatVersion        = "v1"
 	RendererVersion      = "v1"
+	JournalVersionV2     = "v2"
 	MaxManifestBytes     = canonicaljson.MaxBytes
 	MaxSignatureBytes    = 2048
 	MaxPayloadBytes      = 4 * 1024 * 1024
@@ -91,6 +92,7 @@ type File struct {
 type Manifest struct {
 	FormatVersion   string        `json:"formatVersion"`
 	RendererVersion string        `json:"rendererVersion"`
+	JournalVersion  string        `json:"journalVersion,omitempty"`
 	PackageVersion  string        `json:"packageVersion"`
 	SourceSHA       string        `json:"sourceSha"`
 	SourceEpoch     int64         `json:"sourceEpoch"`
@@ -312,6 +314,9 @@ func validImage(value string) bool {
 	return found && validDigest(digest)
 }
 func boundedMetadata(m Manifest) bool {
+	if m.JournalVersion != "" && m.JournalVersion != JournalVersionV2 {
+		return false
+	}
 	if len(m.Profiles) < 1 || len(m.Profiles) > 8 || len(m.Prerequisites) < 1 || len(m.Prerequisites) > 16 || len(m.CRDs) != 5 || len(m.Predecessors) > 8 {
 		return false
 	}

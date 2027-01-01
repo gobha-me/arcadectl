@@ -28,10 +28,11 @@ type Anchor struct {
 // Store must not be copied after first use. Its bounded pure-decode memo is
 // synchronized; Namespace observations and mutation guards remain uncached.
 type Store struct {
-	namespaces NamespaceAccess
-	plans      []*installrender.Plan
-	baseline   *installbaseline.Plan
-	decoded    journalDecodeCache
+	namespaces  NamespaceAccess
+	plans       []*installrender.Plan
+	baseline    *installbaseline.Plan
+	handoffPlan *installrender.Plan
+	decoded     journalDecodeCache
 }
 
 // NamespaceAccess is deliberately narrow. Production installers must supply a
@@ -128,25 +129,58 @@ func (s *Snapshot) MatchesJournalBytes(body []byte) bool {
 }
 
 func New(namespaces NamespaceAccess, plans ...*installrender.Plan) (*Store, error) {
+	return newStore(namespaces, nil, nil, plans...)
+}
+
+// NewWithHandoffPlan selects an explicitly registered, trusted v2 plan for
+// the fresh-install harness. Installer bootstrap continues to use v1.
+func NewWithHandoffPlan(namespaces NamespaceAccess, selected *installrender.Plan, plans ...*installrender.Plan) (*Store, error) {
+	if selected == nil {
+		return nil, ErrInvalid
+	}
+	return newStore(namespaces, nil, selected, plans...)
+}
+
+// newStore accepts a separately selected v2 plan from the trusted registry.
+// New and NewWithBaseline leave the selection empty for the v1 workflow.
+func newStore(namespaces NamespaceAccess, baseline *installbaseline.Plan, handoffPlan *installrender.Plan, plans ...*installrender.Plan) (*Store, error) {
 	if namespaces == nil || reflect.ValueOf(namespaces).Kind() == reflect.Pointer && reflect.ValueOf(namespaces).IsNil() || len(plans) < 1 || !plans[0].IsTrusted() {
+		return nil, ErrInvalid
+	}
+	if handoffPlan != nil && !validHandoffPlan(handoffPlan, plans) {
+		return nil, ErrInvalid
+	}
+	if baseline != nil && (!baseline.IsTrusted() || baseline.Namespace() != plans[0].Namespace() || baseline.Profile() != plans[0].Profile().ID) {
 		return nil, ErrInvalid
 	}
 	if _, _, err := contracts(plans, plans[0].Namespace(), plans[0].Profile().ID); err != nil {
 		return nil, err
 	}
-	return &Store{namespaces: namespaces, plans: slices.Clone(plans)}, nil
+	// Compiled plans expose their contents through values and defensive copies.
+	// Copy each plan value to keep the Store stable across caller reassignment.
+	store := &Store{namespaces: namespaces, plans: make([]*installrender.Plan, len(plans))}
+	for i, plan := range plans {
+		owned := *plan
+		store.plans[i] = &owned
+		if plan == handoffPlan {
+			store.handoffPlan = store.plans[i]
+		}
+	}
+	if baseline != nil {
+		owned := *baseline
+		store.baseline = &owned
+	}
+	return store, nil
 }
 
 // NewWithBaseline keeps the independent security inventory in the SAME
 // namespace UID/RV CAS journal. Legacy absence may be read for explicit
 // enrollment, but it is never reclassified as verified security evidence.
 func NewWithBaseline(namespaces NamespaceAccess, baseline *installbaseline.Plan, plans ...*installrender.Plan) (*Store, error) {
-	store, err := New(namespaces, plans...)
-	if err != nil || !baseline.IsTrusted() || baseline.Namespace() != plans[0].Namespace() || baseline.Profile() != plans[0].Profile().ID {
+	if !baseline.IsTrusted() {
 		return nil, ErrInvalid
 	}
-	store.baseline = baseline
-	return store, nil
+	return newStore(namespaces, baseline, nil, plans...)
 }
 
 // BaselineDigest identifies the immutable security contract supplied at store
@@ -198,7 +232,7 @@ func (s *Store) Bind(ctx context.Context, anchor Anchor, initial Document) (*Sna
 	if enrollmentProvenance(initial) != nil {
 		return nil, ErrInvalid // Fresh bootstrap cannot manufacture historical provenance.
 	}
-	body, err := EncodeWithBaseline(initial, s.baseline, s.plans...)
+	body, err := encodeJournal(initial, s.baseline, s.plans, s.handoffPlan)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +267,7 @@ func (s *Store) Commit(ctx context.Context, snapshot *Snapshot, next Document) (
 			return nil, ErrInvalid // Bind enrollment to literal sealed source bytes too.
 		}
 	}
-	body, err := EncodeWithBaseline(next, s.baseline, s.plans...)
+	body, err := encodeJournal(next, s.baseline, s.plans, s.handoffPlan)
 	if err != nil {
 		return nil, err
 	}

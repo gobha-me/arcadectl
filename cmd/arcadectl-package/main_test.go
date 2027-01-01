@@ -139,6 +139,68 @@ func TestBuildVerifyReproducibleAndNoOverwrite(t *testing.T) {
 	}
 }
 
+func TestBuildVerifySignedJournalOptIn(t *testing.T) {
+	parent, private, public, key := fixture(t)
+	source := strings.Repeat("a", 40)
+	version := installpackage.JournalVersionV2
+	original, _ := invoke(t, buildArgs(parent, private, public, "default", source), 0)
+	optedIn, _ := invoke(t, append(buildArgs(parent, private, public, "opted-in", source), "--journal-version", version), 0)
+	path := filepath.Join(parent, "opted-in")
+	verified, _ := invoke(t, []string{"verify", "--package", path, "--trust-key", public}, 0)
+	if original == optedIn || verified != optedIn {
+		t.Fatal("signed opt-in did not produce a distinct, verifiable manifest digest")
+	}
+	read := func(dir, name string) []byte {
+		t.Helper()
+		body, err := os.ReadFile(filepath.Join(parent, dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	defaultManifest := read("default", installfiles.ManifestName)
+	manifest := read("opted-in", installfiles.ManifestName)
+	claim := []byte(`"journalVersion":"v2",`)
+	if stripped := bytes.Replace(manifest, claim, nil, 1); !bytes.Equal(stripped, defaultManifest) {
+		t.Fatal("opt-in changed canonical metadata beyond the signed claim")
+	}
+	payloads := make(map[string][]byte)
+	for _, file := range []string{installpackage.AnchorsPath, installpackage.APIPath, installpackage.ControllerPath} {
+		payloads[file] = read("opted-in", file)
+		if !bytes.Equal(payloads[file], read("default", file)) {
+			t.Fatalf("opt-in changed rendered payload %s", file)
+		}
+	}
+	trust := key.Public().(ed25519.PublicKey)
+	defaultSignature := read("default", installfiles.SignatureName)
+	optedInSignature := read("opted-in", installfiles.SignatureName)
+	for _, signature := range [][]byte{nil, defaultSignature} {
+		if _, err := installpackage.Verify(manifest, signature, payloads, trust); !errors.Is(err, installpackage.ErrSignature) {
+			t.Fatal("accepted an unsigned claim or a claim added to an existing signed manifest")
+		}
+	}
+	if _, err := installpackage.Verify(defaultManifest, optedInSignature, payloads, trust); !errors.Is(err, installpackage.ErrSignature) {
+		t.Fatal("accepted removal of the signed claim")
+	}
+	pkg, err := installfiles.Load(path, trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installrender.Compile(pkg, installrender.DefaultNamespace, installrender.Profile137); !errors.Is(err, installrender.ErrInvalid) {
+		t.Fatal("installer renderer accepted the opted-in package")
+	}
+	for _, flags := range [][]string{
+		{"--journal-version="}, {"--journal-version", "v1"}, {"--journal-version", "v3"},
+		{"--journal-version", version, "--journal-version", version},
+	} {
+		invoke(t, append(buildArgs(parent, private, public, "invalid", source), flags...), 2)
+	}
+	invoke(t, append(buildArgs(parent, private, public, "invalid", installrender.LegacySourceSHA), "--legacy-source", "--journal-version", version), 2)
+	if _, err := os.Stat(filepath.Join(parent, "invalid")); !os.IsNotExist(err) {
+		t.Fatal("invalid journal selection created output")
+	}
+}
+
 func TestBuildGenuinePredecessorIdentity(t *testing.T) {
 	parent, private, public, key := fixture(t)
 	legacy := append(buildArgs(parent, private, public, "legacy", installrender.LegacySourceSHA), "--legacy-source")

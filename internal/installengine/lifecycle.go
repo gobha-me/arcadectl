@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gobha-me/arcadectl/internal/adminauth"
+	"github.com/gobha-me/arcadectl/internal/installpackage"
 	"github.com/gobha-me/arcadectl/internal/installrender"
 	"github.com/gobha-me/arcadectl/internal/installstate"
 	"github.com/gobha-me/arcadectl/internal/privatefs"
@@ -521,7 +522,7 @@ func (l *Lifecycle) Step(ctx context.Context, s *installstate.Snapshot, opts Lif
 		}
 		defer bootstrapSecrets.release()
 	}
-	if d.Pending != nil {
+	if p := d.Pending; p != nil {
 		if d.AdmissionRetirementRevision != 0 {
 			for _, kind := range []Checkpoint{RetainedAdmission, ColdSafety, RuntimeStopped} {
 				if err := l.check(ctx, kind, fresh, opts); err != nil {
@@ -532,8 +533,12 @@ func (l *Lifecycle) Step(ctx context.Context, s *installstate.Snapshot, opts Lif
 				return fresh, err
 			}
 		}
-		if d.Pending.Key.Kind != "Secret" {
+		if p.Key.Kind != "Secret" {
 			return l.engine.recoverOwned(ctx, fresh, bootstrapSecrets)
+		}
+		if d.Version == installpackage.JournalVersionV2 && p.Action == installstate.Create &&
+			p.Key == secretKey(d.Namespace, p.Key.Name) && saveHandoffPhase(p.Key.Name) != "" {
+			return l.engine.settleSaveHandoffCreate(ctx, l.secrets.access, fresh, p.Key.Name, opts.Now)
 		}
 		c, err := l.engine.LoadCredentials(ctx, fresh, opts.Now)
 		if err != nil {
@@ -789,8 +794,23 @@ func (l *Lifecycle) ensureSecrets(ctx context.Context, s *installstate.Snapshot,
 		}
 	}
 	if len(missing) == 0 {
-		err := l.secrets.VerifyRetained(ctx, s, opts.Activation.CAFile, opts.Now)
-		return s, true, err
+		if err := l.secrets.VerifyRetained(ctx, s, opts.Activation.CAFile, opts.Now); err != nil || d.Version != installpackage.JournalVersionV2 {
+			return s, true, err
+		}
+		for _, name := range []string{installrender.SaveHandoffAPISecret, installrender.SaveHandoffControllerSecret} {
+			if saveHandoffRoleRecorded(d, name) {
+				continue
+			}
+			c, err := l.engine.loadSaveHandoffCandidate(ctx, s, opts.Now)
+			if err != nil {
+				return s, false, err
+			}
+			// The workload's admission check has passed. Leave settlement to the
+			// next Step, which observes only this intent and its original UID.
+			next, err := l.engine.beginSaveHandoffCreate(ctx, l.secrets.access, s, c, name, opts.Now)
+			return next, false, err
+		}
+		return s, true, nil
 	}
 	if d.Mode != installstate.Install || d.ActivePackage != "" {
 		return s, false, ErrOwnership // never regenerate retained credentials

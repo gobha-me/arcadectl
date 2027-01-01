@@ -26,12 +26,21 @@ import (
 
 func lifecyclePlan(t *testing.T, epoch int64) *installrender.Plan {
 	t.Helper()
+	return journalFixturePlan(t, epoch, false, "isolated-install", installrender.Profile135, "")
+}
+
+func journalFixturePlan(t *testing.T, epoch int64, legacy bool, namespace, profile, journalVersion string) *installrender.Plan {
+	t.Helper()
 	images := installpackage.Images{Controller: "registry.example/controller@sha256:" + strings.Repeat("a", 64), API: "registry.example/api@sha256:" + strings.Repeat("b", 64)}
-	payloads, crds, err := installrender.RenderPayloads(images, false)
+	payloads, crds, err := installrender.RenderPayloads(images, legacy)
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest, err := installpackage.Build(installpackage.Manifest{FormatVersion: installpackage.FormatVersion, RendererVersion: installpackage.RendererVersion, PackageVersion: "0.1.0-rc.1", SourceSHA: strings.Repeat("c", 40), SourceEpoch: epoch, Images: images, Profiles: installrender.SupportedProfiles(false), Prerequisites: installrender.RequiredPrerequisites(), CRDs: crds}, payloads)
+	source := strings.Repeat("c", 40)
+	if legacy {
+		source = installrender.LegacySourceSHA
+	}
+	manifest, err := installpackage.Build(installpackage.Manifest{FormatVersion: installpackage.FormatVersion, RendererVersion: installpackage.RendererVersion, JournalVersion: journalVersion, PackageVersion: "0.1.0-rc.1", SourceSHA: source, SourceEpoch: epoch, Images: images, Profiles: installrender.SupportedProfiles(legacy), Prerequisites: installrender.RequiredPrerequisites(), CRDs: crds}, payloads)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +53,7 @@ func lifecyclePlan(t *testing.T, epoch int64) *installrender.Plan {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := installrender.Compile(pkg, "isolated-install", installrender.Profile135)
+	plan, err := installrender.CompileForJournalVersion(pkg, namespace, profile, journalVersion)
 	if err != nil {
 		t.Fatal(err)
 	}

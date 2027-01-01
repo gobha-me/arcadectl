@@ -138,13 +138,13 @@ func RenderPayloads(images installpackage.Images, legacy bool) (map[string][]byt
 		if unstructured.SetNestedSlice(deployment.Object, containers, "spec", "template", "spec", "containers") != nil {
 			return nil, nil, ErrInvalid
 		}
-		if err := addSaveHandoffProjection(deployment, "api"); err != nil {
+		if err := addSaveHandoffProjection(deployment, "api", SaveHandoffAPISecret); err != nil {
 			return nil, nil, err
 		}
 		controller := slices.IndexFunc(controllers, func(o *unstructured.Unstructured) bool {
 			return o.GetKind() == "Deployment" && o.GetName() == "arcadectl-controller"
 		})
-		if controller < 0 || addSaveHandoffProjection(controllers[controller], "controller") != nil {
+		if controller < 0 || addSaveHandoffProjection(controllers[controller], "controller", SaveHandoffControllerSecret) != nil {
 			return nil, nil, ErrInvalid
 		}
 	}
@@ -377,10 +377,25 @@ func (p *Plan) Images() installpackage.Images {
 	return p.manifest.Images
 }
 
+// JournalVersion returns the signed opt-in. The empty claim selects v1.
+func (p *Plan) JournalVersion() string {
+	if p == nil {
+		return ""
+	}
+	return p.manifest.JournalVersion
+}
+
 // Compile checks sealed verification through defensive accessors and permits
 // only byte-exact canonical payloads rendered by this binary. It does not repeat
-// signature verification or certify declared source/image provenance.
+// signature verification or certify declared source/image provenance. It
+// accepts packages for the installer's v1 journal.
 func Compile(pkg *installpackage.VerifiedPackage, namespace, profileID string) (*Plan, error) {
+	return CompileForJournalVersion(pkg, namespace, profileID, "")
+}
+
+// CompileForJournalVersion requires the signed claim to match the caller's
+// selection. The empty selection is the original, unversioned manifest contract.
+func CompileForJournalVersion(pkg *installpackage.VerifiedPackage, namespace, profileID, journalVersion string) (*Plan, error) {
 	if !pkg.IsVerified() {
 		return nil, installpackage.ErrUnverified
 	}
@@ -388,14 +403,14 @@ func Compile(pkg *installpackage.VerifiedPackage, namespace, profileID string) (
 		return nil, ErrInvalid
 	}
 	metadata, err := pkg.Manifest()
-	if err != nil {
+	if err != nil || metadata.JournalVersion != journalVersion {
 		return nil, ErrInvalid
 	}
 	if !slices.Equal(metadata.Prerequisites, RequiredPrerequisites()) {
 		return nil, ErrInvalid
 	}
 	legacy := metadata.SourceSHA == LegacySourceSHA
-	if legacy && namespace != DefaultNamespace || !reflect.DeepEqual(metadata.Profiles, SupportedProfiles(legacy)) {
+	if legacy && (namespace != DefaultNamespace || journalVersion != "") || !reflect.DeepEqual(metadata.Profiles, SupportedProfiles(legacy)) {
 		return nil, ErrInvalid
 	}
 	var profile installpackage.Profile

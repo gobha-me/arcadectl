@@ -17,7 +17,7 @@ import (
 	"github.com/gobha-me/arcadectl/internal/installrender"
 )
 
-const usage = "usage: arcadectl-package build --output ABS_PATH --signing-key ABS_PATH --trust-key ABS_PATH --version VERSION --source-sha SHA --source-epoch UNIX_SECONDS --controller-image IMAGE@sha256:DIGEST --api-image IMAGE@sha256:DIGEST [--legacy-source] [--predecessor ABS_PATH --predecessor-id ID]\n       arcadectl-package verify --package ABS_PATH --trust-key ABS_PATH\n       arcadectl-package build-baseline --output ABS_PATH --signing-key ABS_PATH --trust-key ABS_PATH --source-sha SHA --source-epoch UNIX_SECONDS\n       arcadectl-package verify-baseline --baseline ABS_PATH --trust-key ABS_PATH\n"
+const usage = "usage: arcadectl-package build --output ABS_PATH --signing-key ABS_PATH --trust-key ABS_PATH --version VERSION --source-sha SHA --source-epoch UNIX_SECONDS --controller-image IMAGE@sha256:DIGEST --api-image IMAGE@sha256:DIGEST [--legacy-source | --journal-version v2] [--predecessor ABS_PATH --predecessor-id ID]\n       arcadectl-package verify --package ABS_PATH --trust-key ABS_PATH\n       arcadectl-package build-baseline --output ABS_PATH --signing-key ABS_PATH --trust-key ABS_PATH --source-sha SHA --source-epoch UNIX_SECONDS\n       arcadectl-package verify-baseline --baseline ABS_PATH --trust-key ABS_PATH\n"
 
 var errArguments = errors.New("invalid package command arguments")
 
@@ -84,9 +84,17 @@ func build(args []string) (*installpackage.VerifiedPackage, error) {
 	controller := set.String("controller-image", "", "controller digest image")
 	api := set.String("api-image", "", "API digest image")
 	legacy := set.Bool("legacy-source", false, "render genuine frozen predecessor assets")
+	var journalVersion string
+	set.Func("journal-version", "sign an offline v2 journal claim for the current source", func(value string) error {
+		if journalVersion != "" || value != installpackage.JournalVersionV2 {
+			return errArguments
+		}
+		journalVersion = value
+		return nil
+	})
 	previousPath := set.String("predecessor", "", "externally trusted genuine predecessor package")
 	previousID := set.String("predecessor-id", "", "explicit supported predecessor ID")
-	if set.Parse(args) != nil || set.NArg() != 0 || *output == "" || *signingPath == "" || *trustPath == "" || *version == "" || *source == "" || *epoch <= 0 || *controller == "" || *api == "" || (*previousPath == "") != (*previousID == "") || *legacy != (*source == installrender.LegacySourceSHA) || *legacy && *previousPath != "" {
+	if set.Parse(args) != nil || set.NArg() != 0 || *output == "" || *signingPath == "" || *trustPath == "" || *version == "" || *source == "" || *epoch <= 0 || *controller == "" || *api == "" || (*previousPath == "") != (*previousID == "") || *legacy != (*source == installrender.LegacySourceSHA) || *legacy && (*previousPath != "" || journalVersion != "") {
 		return nil, errArguments
 	}
 	key, err := installfiles.ReadSigningKey(*signingPath)
@@ -103,7 +111,7 @@ func build(args []string) (*installpackage.VerifiedPackage, error) {
 	if err != nil {
 		return nil, err
 	}
-	metadata := installpackage.Manifest{FormatVersion: installpackage.FormatVersion, RendererVersion: installpackage.RendererVersion, PackageVersion: *version, SourceSHA: *source, SourceEpoch: *epoch, Images: images, Profiles: installrender.SupportedProfiles(*legacy), Prerequisites: installrender.RequiredPrerequisites(), CRDs: crds}
+	metadata := installpackage.Manifest{FormatVersion: installpackage.FormatVersion, RendererVersion: installpackage.RendererVersion, JournalVersion: journalVersion, PackageVersion: *version, SourceSHA: *source, SourceEpoch: *epoch, Images: images, Profiles: installrender.SupportedProfiles(*legacy), Prerequisites: installrender.RequiredPrerequisites(), CRDs: crds}
 	if *previousPath != "" {
 		previous, err := installfiles.Load(*previousPath, trust)
 		if err != nil {
@@ -167,7 +175,7 @@ func compileAll(pkg *installpackage.VerifiedPackage) error {
 		return err
 	}
 	for _, profile := range metadata.Profiles {
-		if _, err := installrender.Compile(pkg, installrender.DefaultNamespace, profile.ID); err != nil {
+		if _, err := installrender.CompileForJournalVersion(pkg, installrender.DefaultNamespace, profile.ID, metadata.JournalVersion); err != nil {
 			return err
 		}
 	}

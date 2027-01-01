@@ -5,9 +5,14 @@ package installrender
 
 import "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+const (
+	SaveHandoffAPISecret        = "arcadectl-save-handoff-api"
+	SaveHandoffControllerSecret = "arcadectl-save-handoff-controller"
+)
+
 // These projections belong only to the current signed installation. The
 // standalone manifest scripts also consume the base Deployment templates.
-func addSaveHandoffProjection(deployment *unstructured.Unstructured, containerName string) error {
+func addSaveHandoffProjection(deployment *unstructured.Unstructured, containerName, secretName string) error {
 	if deployment.GetKind() != "Deployment" || deployment.GetName() != "arcadectl-"+containerName {
 		return ErrInvalid
 	}
@@ -38,7 +43,7 @@ func addSaveHandoffProjection(deployment *unstructured.Unstructured, containerNa
 	pod["volumes"] = append(volumes, map[string]any{
 		"name": "save-handoff",
 		"secret": map[string]any{
-			"secretName":  "arcadectl-save-handoff-" + containerName,
+			"secretName":  secretName,
 			"optional":    true,
 			"defaultMode": int64(0440),
 			"items":       items,
