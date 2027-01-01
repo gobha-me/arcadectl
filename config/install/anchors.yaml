@@ -3265,6 +3265,8 @@ spec:
                 - world.destroy.preview
                 - world.destroy.confirm
                 - world.destroy.cancel
+                - save.upload
+                - save.remove
                 type: string
               admission:
                 description: |-
