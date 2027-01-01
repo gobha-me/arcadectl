@@ -232,6 +232,34 @@ transition timings, and maximum observed running game-container count during
 the image update. It excludes Secrets, kubeconfig, configuration contents,
 RCON credentials, and unredacted logs. CI uploads this evidence for three days.
 
+### Unbundled Factorio candidate
+
+On the scheduled disposable Linux amd64 host, check out the approved clean
+candidate commit and run the 25-minute Factorio lifecycle harness.
+
+```sh
+bash hack/verify-factorio-unbundled.sh
+ARCADECTL_FACTORIO_UNBUNDLED=1 timeout --foreground 25m ./hack/test-kind-factorio.sh
+```
+
+The opt-in builds the two test variants from
+`images/factorio/Dockerfile.unbundled` with the `images/factorio` context. Both
+use the same pinned Factorio 2.1.28 startup inputs. The owned Kind nodes resolve
+the adapter's curated image references solely through the owned local registry.
+Use the exact base, launcher and Wube checksum pins in the
+[image README](../images/factorio/README.md).
+
+- Record the clean source SHA, immutable variant digests and Pod image IDs.
+  Confirm the variant layers are archive-free using the offline image inspection.
+- Verify native HTTPS fetch and extraction fit within the 512 MiB scratch,
+  with restricted Pod Security and UID, GID and fsGroup 845. Check private
+  readiness, the UDP/34197 endpoint, and the absence of RCON credentials from
+  logs and Events. Keep only sanitized evidence.
+- Verify graceful SIGTERM, a retained save after restart and digest update,
+  and settings and save ownership on the PVC. For the separate 2.0 migration proof, use
+  a disposable copy of an owner-approved 2.0 save and verify it can be opened,
+  saved and reopened by 2.1.28. Preserve the original 2.0 backup.
+
 ## Isolation and cleanup
 
 Every run and suite creates unique names for its kind cluster, local registry,

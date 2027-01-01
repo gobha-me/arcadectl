@@ -82,14 +82,14 @@ come from a bounded JSON object file. Configure replaces supplied groups rather
 than guessing partial resource values; all four compute fields form one group.
 
 ```sh
-arcadectl server create factory --game factorio --image-version 2.0.76 \
+arcadectl server create factory --game factorio --image-version 2.1.28 \
   --cpu-request 100m --cpu-limit 1 --memory-request 256Mi --memory-limit 1Gi \
   --storage-size 1Gi --settings-file ./factorio-settings.json
 arcadectl server start factory
 arcadectl server status factory
 arcadectl server stop factory
 arcadectl server restart factory
-arcadectl server update factory --image-version 2.0.76
+arcadectl server update factory --image-version 2.1.28
 arcadectl server backup factory --repository-secret world-backups
 ```
 

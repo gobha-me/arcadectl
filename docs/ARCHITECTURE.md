@@ -154,7 +154,16 @@ The certified Factorio runtime is a thin derivative of a digest-pinned
 trace stream, which would otherwise expand the generated RCON password into
 container logs; Factorio's normal stdout and stderr remain available. Its
 silent, fixed readiness helper checks RCON only inside the container, so the
-administrator port and probe diagnostics never enter the Pod spec or Events.
+administrator port and probe diagnostics stay out of the Pod spec and Events.
+
+The [unbundled Factorio 2.1.28 candidate](../images/factorio/README.md) packages
+the launcher and helpers on a pinned Debian base. Startup requires outbound
+HTTPS to Wube and its download redirects. The bootstrap verifies the pinned
+archive checksum before staging the server in the adapter's 512 MiB disk-backed
+`emptyDir`. Only the game container mounts this scratch. The retained
+`/factorio` volume holds the world and server settings. Release requires
+disposable lifecycle evidence, separate approval for manual publication, and
+verification of anonymous resolution and one-click creation after publication.
 
 `GameDestroy` is a different operation under a dedicated controller identity
 with PVC-delete permission. It requires the exact original server and world

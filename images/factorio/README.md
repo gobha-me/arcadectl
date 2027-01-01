@@ -40,23 +40,23 @@ At startup the candidate fetches Wube's fixed Factorio 2.1.28 Linux x86-64
 headless archive from `https://factorio.com/get-download/2.1.28/headless/linux64`.
 The startup script verifies SHA-256
 `5f207455970c4cfb9eee40c258c08122c7544a2b1f2bcf9d02bb94d901c33cbb`
-before extraction. The archive is a startup input. The image owns the
-`/opt/factorio` symlink, which points into the adapter's disk-backed scratch
-at `/opt/factorio-runtime/install/factorio`. UID/GID 845 stages the runtime and
-passes control to the secure launcher through `exec`. The world and server
-settings live under `/factorio`. The Pod checks `/arcadectl/readiness` and
-allows 120 seconds for SIGTERM shutdown.
+before extraction. The image contains no Factorio game files. The image owns the
+`/opt/factorio` symlink, which points into the adapter's 512 MiB disk-backed
+scratch `emptyDir` at `/opt/factorio-runtime/install/factorio`. UID/GID 845 stages
+the runtime and passes control to the secure launcher through `exec`. The world
+and server settings live under `/factorio`. The Pod checks `/arcadectl/readiness`
+and allows 120 seconds for SIGTERM shutdown. The Pod needs outbound HTTPS to
+Wube's download endpoint and the HTTPS hosts it redirects to.
 
 ### Save versions
 
-The approved startup pin targets 2.1.28. Save compatibility depends on the
-Factorio version that wrote the save. Treat cross-version loads and downgrades
-as unverified for this candidate. Retain a pre-upgrade backup made under the
-previous version before opening a retained world with 2.1.28. The D1 handoff
-references the [#457 design note](https://github.com/gobha-me/arcadectl/issues/457#issuecomment-8187219706).
-The source-only evidence contains the approved artifact pin. The exact
-owner-approved save-version ranges still need verification against the note.
+Moving a Factorio 2.0 save to 2.1.28 is a one-way upgrade. Factorio 2.0 cannot
+open saves written by 2.1. Keep an untouched 2.0 backup and validate a copy
+with 2.1.28 before upgrading a retained world. Restore the untouched 2.0 backup
+if you need to return to 2.0.
 
 Run `bash hack/verify-factorio-unbundled.sh` from the repository root for the
-local source contract. Candidate image and retained-save validation are
-separate release gates.
+source contract. The [disposable proof](../../docs/TESTING.md#unbundled-factorio-candidate)
+checks the built candidate and its startup. Release of the `2.1.28` tag requires
+separate approval for manual publication, followed by anonymous digest
+resolution and a one-click create proof against the published image.

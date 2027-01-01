@@ -15,6 +15,22 @@ case "$lifecycle_suite" in
   synthetic|factorio|recovery) ;;
   *) printf 'error: unsupported lifecycle suite: %s\n' "$lifecycle_suite" >&2; exit 2 ;;
 esac
+
+readonly factorio_unbundled="${ARCADECTL_FACTORIO_UNBUNDLED:-0}"
+factorio_recipe=images/factorio/Dockerfile
+case "$factorio_unbundled" in
+  0) ;;
+  1)
+    if [[ "$lifecycle_suite" != factorio ]]; then
+      printf 'error: ARCADECTL_FACTORIO_UNBUNDLED=1 requires the Factorio lifecycle suite\n' >&2
+      exit 2
+    fi
+    factorio_recipe=images/factorio/Dockerfile.unbundled
+    ;;
+  *) printf 'error: ARCADECTL_FACTORIO_UNBUNDLED must be 0 or 1\n' >&2; exit 2 ;;
+esac
+readonly factorio_recipe
+
 readonly namespace=arcadectl-system
 readonly server_name=lifecycle
 uses_factorio=false
@@ -483,12 +499,12 @@ fi
 if [[ "$uses_factorio" == true ]]; then
   say "building two immutable Factorio lifecycle variants"
   run_bounded 600 docker build \
-    --file "$repository_root/images/factorio/Dockerfile" \
+    --file "$repository_root/$factorio_recipe" \
     --label arcade.gobha.me/lifecycle-variant=a \
     --tag "$factorio_a_tag" \
     "$repository_root/images/factorio"
   run_bounded 600 docker build \
-    --file "$repository_root/images/factorio/Dockerfile" \
+    --file "$repository_root/$factorio_recipe" \
     --label arcade.gobha.me/lifecycle-variant=b \
     --tag "$factorio_b_tag" \
     "$repository_root/images/factorio"
@@ -582,8 +598,14 @@ while IFS= read -r node; do
   run_bounded 10 docker exec "$node" mkdir -p "$local_registry_path" /etc/containerd/certs.d/ghcr.io
   printf '[host."http://%s:5000"]\n  capabilities = ["pull", "resolve"]\n' "$registry_name" \
     | run_bounded 10 docker exec --interactive "$node" tee "$local_registry_path/hosts.toml" >/dev/null
-  printf 'server = "https://ghcr.io"\n[host."http://%s:5000"]\n  capabilities = ["pull", "resolve"]\n' "$registry_name" \
-    | run_bounded 10 docker exec --interactive "$node" tee /etc/containerd/certs.d/ghcr.io/hosts.toml >/dev/null
+  if [[ "$factorio_unbundled" == 1 ]]; then
+    # Preserve the adapter's image reference and resolve it only in this registry.
+    printf 'server = "http://%s:5000"\n' "$registry_name" \
+      | run_bounded 10 docker exec --interactive "$node" tee /etc/containerd/certs.d/ghcr.io/hosts.toml >/dev/null
+  else
+    printf 'server = "https://ghcr.io"\n[host."http://%s:5000"]\n  capabilities = ["pull", "resolve"]\n' "$registry_name" \
+      | run_bounded 10 docker exec --interactive "$node" tee /etc/containerd/certs.d/ghcr.io/hosts.toml >/dev/null
+  fi
   run_bounded 120 docker exec "$node" ctr --namespace k8s.io images pull \
     --hosts-dir /etc/containerd/certs.d "$controller_image" >/dev/null
   if [[ "$uses_factorio" == true ]]; then
@@ -1344,6 +1366,9 @@ EOF
     printf 'run_id=%s\ncluster=%s\ncandidate_sha=%s\nsource_dirty=%s\n' "$run_id" "$cluster_name" "$candidate_sha" "$source_dirty"
     printf 'kind_node_image=%s\nkubectl_image=%s\nregistry_image=%s\n' "$kind_node_image" "$kubectl_image" "$registry_image"
     printf 'controller_image=%s\nfactorio_image_a=%s\nfactorio_image_b=%s\n' "$controller_image" "$factorio_a_image" "$factorio_b_image"
+    if [[ "$factorio_unbundled" == 1 ]]; then
+      printf 'factorio_recipe=%s\n' "$factorio_recipe"
+    fi
     printf 'controller_runtime_image_id=%s\nfactorio_runtime_image_id=%s\n' "$controller_runtime_image_id" "$factorio_runtime_image_id"
     printf 'pvc_uid=%s\npv_name=%s\ndata_identity=%s\ninitial_gameserver_uid=%s\nrecreated_gameserver_uid=%s\n' "$pvc_uid" "$pv_name" "$data_identity" "$server_uid" "$new_server_uid"
     printf 'initial_game_pod_uid=%s\nrestarted_game_pod_uid=%s\nupdated_game_pod_uid=%s\nmax_running_factorio_containers=%s\n' \
