@@ -106,6 +106,15 @@ The core operates only on these generic concepts. Production core packages
 live below `internal/platform` and must not contain Factorio paths, ports, RCON
 assumptions, image names, or save semantics.
 
+Factorio has a narrow custom-image exception for its RCON-safe launcher and
+fixed private readiness helper. The unbundled AMD64 image contains the pinned
+Debian base, runtime prerequisites and launcher/wrapper files. At startup the
+wrapper needs outbound HTTPS to Wube and its HTTPS download redirects. It
+verifies the pinned headless archive before unpacking into adapter-owned,
+size-limited scratch outside the backed-up world volume. The
+[Factorio publication gate](RELEASE_GATE.md#factorio-wrapper-publication)
+governs the single GHCR destination and the subsequent one-click proof.
+
 ## Slice-one decisions
 
 - Factorio is the first certified adapter.

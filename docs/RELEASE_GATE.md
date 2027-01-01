@@ -81,6 +81,96 @@ approvals must be checked separately on the exact SHA. Provider JSON is read
 over GitHub's API and is not a signed offline attestation; the JSON report alone
 must not become an artifact trust root.
 
+## Factorio wrapper publication
+
+[#457](https://github.com/gobha-me/arcadectl/issues/457) authorizes a narrow
+custom image for RCON log privacy and fixed in-image private readiness. The
+approved package destination is `ghcr.io/gobha-me/arcadectl-factorio`. The
+[unbundled image source](../images/factorio/README.md#457-unbundled-candidate)
+uses a digest-pinned Debian amd64 base, its documented runtime prerequisites,
+the pinned FactorioTools shell launcher and license, and Arcadectl's three shell
+helpers. Wube serves the game over HTTPS at Pod startup. The server archive and
+game files stay out of the build, registry, CI artifacts, caches, and logs. The
+Pod needs outbound HTTPS to Wube and its download redirects. Its verified
+runtime sits in bounded scratch apart from the persistent world and backups.
+
+**Known v1 limit.** Every server start downloads Factorio again. A restart
+fails while the download host is unreachable, even when the world volume is
+intact.
+
+The [publishing workflow](../.github/workflows/publish-factorio.yml) remains a
+draft based on the main commit that merged [#468](https://github.com/gobha-me/arcadectl/pull/468).
+It pins the `images/factorio` Git tree from the reviewed source
+`4f96ad77d86c041d22ddde039b15a35c271a9365`, including the exact `Dockerfile.unbundled`
+and startup script. Any image-source change requires fresh review and an explicit source
+pin update. The [Aegis publication conditions](https://github.com/gobha-me/arcadectl/issues/457#issuecomment-8187155340),
+[Aegis design conditions](https://github.com/gobha-me/arcadectl/issues/457#issuecomment-8187219706),
+and [owner schedule](https://github.com/gobha-me/arcadectl/issues/457#issuecomment-8287523203)
+govern this draft. Direct anonymous readback of those comments was unavailable
+during drafting. Reconcile the draft against all three before approving it.
+
+Before authorizing a dispatch, complete Aegis, Argus and Atlas review, the
+scheduled [native disposable lifecycle proof](TESTING.md#unbundled-factorio-candidate)
+with local image digests, and any independent mandatory release checks on the
+integrated SHA. The local lifecycle includes restricted Pod Security, native
+Wube startup, log and Event privacy, and world retention. Prove upgrade using
+an approved copy of a 2.0 save and retain the untouched original. Verify the
+package is absent or private and that this workflow will be its sole writer
+during publication. Record the owner go/no-go decision and links to the review,
+lifecycle and CI evidence.
+
+Use a locally built #468 image for the January 4 disposable checks. Keep the
+publishing draft and its review on the separate track in the owner schedule.
+
+For a future approved release, the owner supplies the exact protected main SHA
+and its reviewed CI run ID through `FACTORIO_PUBLISH_SHA` and
+`FACTORIO_PUBLISH_CI_RUN_ID`. These are repository configuration variables and
+both are required. The manual workflow takes no inputs. It verifies the
+workflow and checkout SHA against the approved SHA and current protected main.
+The existing evidence collector requires every job and matrix cell in the
+mandatory `ci.yml` workflow to have passed on that exact main SHA on the first
+attempt. The existing merge and release gates still apply, including approval
+of any required evidence outside that CI workflow.
+
+The publishing job checks the exact Linux x86-64 headless checksum entry
+against [Wube's official list](https://factorio.com/download/sha256sums/). It
+builds once, checks the base layer prefix and every saved layer, then uses the
+same Docker save archive for a CycloneDX SBOM and its high/critical vulnerability
+gate. A missing report, scanner failure, expired OS, or high or critical finding
+blocks publication. The run retains the exact CI verdict, image identity, SBOM
+and vulnerability report for review. Only the future publishing job requests
+`packages: write`. Its ephemeral registry login comes after verification.
+
+The fixed concurrency group serializes publication to this package. Just before
+push, the job verifies main and the CI result again and requires an explicit
+missing-tag response from the authenticated registry. GHCR's documented
+manifest API does not provide an atomic create-only tag operation. The owner
+must ensure there are no other package writers for the duration of the run.
+Existing or ambiguous tags stop the workflow. If a push succeeds and readback
+fails, investigate the existing tag and record its digest before deciding how
+to proceed. Never delete or replace the tag as part of a retry.
+
+The only release tag is the pinned server version in the existing `X.Y.Z`
+format (`2.1.28` for this source). A same-version rebuild waits for a separate
+owner and security decision. The adapter's tag and digest acceptance continues
+to apply. The job summary records the reviewed source, integrated revision,
+base, CI run, scanned image identity and verified `ghcr.io` manifest digest.
+Retain that summary with the review artifacts in the release evidence record.
+
+Package visibility is a separate manual owner action after security review of
+the pushed digest, the SBOM, vulnerability results, license and provenance
+evidence. After the owner makes the package public, run the separate anonymous
+API/one-click proof in a disposable cluster that pulls the image from GHCR.
+Confirm that anonymous version resolution matches the pushed digest and the
+one-click create reaches Ready and displays the player endpoint. Keep that
+evidence with the release record. See [the disposable proof](TESTING.md#unbundled-factorio-candidate).
+Publication of the wrapper does not close #39 or #41.
+
+Validate the source offline with `python3 hack/test-publish-factorio.py`,
+`python3 hack/test-verify-factorio-layers.py` and
+`bash hack/verify-factorio-unbundled.sh`. The publication test uses inert image
+archives and stubs for Docker, GitHub, GHCR and the Wube checksum response.
+
 ## Remaining release decision
 
 | Gate | Required evidence / tracking |
