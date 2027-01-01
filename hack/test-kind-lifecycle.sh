@@ -515,6 +515,7 @@ if [[ "$uses_factorio" == true ]]; then
     say "checking the saved layers of both unbundled Factorio variants"
     run_bounded 120 docker image save --output "$workspace/factorio-images.tar" "$factorio_a_tag" "$factorio_b_tag"
     run_bounded 60 python3 "$repository_root/hack/verify-factorio-layers.py" "$workspace/factorio-images.tar" \
+      --require-tag "$factorio_a_tag" --require-tag "$factorio_b_tag" \
       | tee "$workspace/factorio-layer-check.txt"
     rm -f -- "$workspace/factorio-images.tar"
   fi
