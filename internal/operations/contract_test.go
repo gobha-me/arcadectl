@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	arcade "github.com/gobha-me/arcadectl/api/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
@@ -147,6 +149,71 @@ func TestRequestValidationRejectsUnboundTargetAndRawReattach(t *testing.T) {
 	}
 	if ValidateRequest("world.destroy.unsafe", request) != ErrInvalid {
 		t.Fatal("unsafe receipt action accepted")
+	}
+}
+
+func TestSaveActionRequestValidation(t *testing.T) {
+	stopped := arcade.OperationRequest{
+		ServerName:   "world",
+		Precondition: `"server:owner-uid:3"`,
+		Target: &arcade.ExactGameServerReference{
+			ExactLocalReference: arcade.ExactLocalReference{Name: "world", UID: "owner-uid"},
+			Generation:          3,
+			DesiredState:        arcade.DesiredStateStopped,
+		},
+	}
+	type request = arcade.OperationRequest
+	cases := []struct {
+		name   string
+		mutate func(*request)
+	}{
+		{"missing target", func(r *request) { r.Target = nil }},
+		{"running target", func(r *request) { r.Target.DesiredState = arcade.DesiredStateRunning }},
+		{"missing desired state", func(r *request) { r.Target.DesiredState = "" }},
+		{"explicit namespace", func(r *request) { namespace := "games"; r.Target.Namespace = &namespace }},
+		{"explicit empty namespace", func(r *request) { namespace := ""; r.Target.Namespace = &namespace }},
+		{"missing server name", func(r *request) { r.ServerName = "" }},
+		{"malformed server name", func(r *request) { r.ServerName = "world.local"; r.Target.Name = r.ServerName }},
+		{"mismatched target name", func(r *request) { r.Target.Name = "other-world" }},
+		{"malformed target UID", func(r *request) { r.Target.UID = "invalid uid" }},
+		{"mismatched target UID", func(r *request) { r.Target.UID = "replacement-uid" }},
+		{"mismatched target generation", func(r *request) { r.Target.Generation++ }},
+		{"missing precondition", func(r *request) { r.Precondition = "" }},
+		{"absent precondition", func(r *request) { r.Precondition = "absent" }},
+		{"operation precondition", func(r *request) { r.Precondition = `"operation:owner-uid:3"` }},
+		{"weak precondition", func(r *request) { r.Precondition = `W/"server:owner-uid:3"` }},
+		{"noncanonical generation", func(r *request) { r.Precondition = `"server:owner-uid:03"` }},
+		{"create payload", func(r *request) { r.Create = &arcade.OperationCreateInput{} }},
+		{"configure payload", func(r *request) { r.Configure = &arcade.OperationConfigureInput{} }},
+		{"backup payload", func(r *request) { r.Backup = &arcade.OperationBackupInput{} }},
+		{"restore payload", func(r *request) { r.Restore = &arcade.OperationRestoreInput{} }},
+		{"destroy payload", func(r *request) { r.Destroy = &arcade.OperationDestroyInput{} }},
+		{"destroy command payload", func(r *request) { r.DestroyCommand = &arcade.OperationDestroyCommand{} }},
+		{"image payload", func(r *request) {
+			digest := "sha256:" + strings.Repeat("a", 64)
+			r.Image = &arcade.OperationImageInput{Digest: digest, Resolution: arcade.OperationImageResolution{
+				Repository: "example.org/game", Digest: digest, ResolvedAt: metav1.NewTime(time.Unix(1, 0)), ResolverVersion: "digest-v1",
+			}}
+		}},
+	}
+	for _, action := range []arcade.ArcadeOperationAction{arcade.OperationSaveUpload, arcade.OperationSaveRemove} {
+		t.Run(string(action), func(t *testing.T) {
+			if err := ValidateRequest(action, stopped); err != nil {
+				t.Fatalf("exact stopped owner rejected: %v", err)
+			}
+			for _, test := range cases {
+				t.Run(test.name, func(t *testing.T) {
+					input := stopped.DeepCopy()
+					test.mutate(input)
+					if err := ValidateRequest(action, *input); err != ErrInvalid {
+						t.Fatalf("ValidateRequest = %v, want %v", err, ErrInvalid)
+					}
+				})
+			}
+		})
+	}
+	if err := ValidateRequest("save.delete", stopped); err != ErrInvalid {
+		t.Fatalf("unknown save action validation = %v, want %v", err, ErrInvalid)
 	}
 }
 

@@ -268,6 +268,10 @@ func ValidateRequest(action arcade.ArcadeOperationAction, request arcade.Operati
 		if payloads != 0 || !live {
 			return ErrInvalid
 		}
+	case arcade.OperationSaveUpload, arcade.OperationSaveRemove:
+		if payloads != 0 || !live || request.Target.DesiredState != arcade.DesiredStateStopped {
+			return ErrInvalid
+		}
 	case arcade.OperationServerUpdate:
 		if payloads != 0 || !live || request.Image == nil {
 			return ErrInvalid

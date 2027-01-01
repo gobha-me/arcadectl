@@ -8,7 +8,7 @@ import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 // ArcadeOperationAction is ordinary administrator intent. There is deliberately
 // no unsafe-no-backup action: that exception remains a distinct Kubernetes
 // administrator boundary, not a bearer API capability.
-// +kubebuilder:validation:Enum=server.create;server.configure;server.start;server.stop;server.restart;server.update;world.backup;world.restore;server.decommission;world.destroy.preview;world.destroy.confirm;world.destroy.cancel
+// +kubebuilder:validation:Enum=server.create;server.configure;server.start;server.stop;server.restart;server.update;world.backup;world.restore;server.decommission;world.destroy.preview;world.destroy.confirm;world.destroy.cancel;save.upload;save.remove
 type ArcadeOperationAction string
 
 const (
@@ -24,6 +24,8 @@ const (
 	OperationWorldDestroyPreview ArcadeOperationAction = "world.destroy.preview"
 	OperationWorldDestroyConfirm ArcadeOperationAction = "world.destroy.confirm"
 	OperationWorldDestroyCancel  ArcadeOperationAction = "world.destroy.cancel"
+	OperationSaveUpload          ArcadeOperationAction = "save.upload"
+	OperationSaveRemove          ArcadeOperationAction = "save.remove"
 )
 
 // ArcadeOperationPhase is durable status, not the lifetime of an HTTP request.
