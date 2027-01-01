@@ -407,6 +407,9 @@ trap finish EXIT
 for command in awk basename chmod cp curl date docker find git go grep head jq mktemp sed seq sha256sum sleep tail timeout touch tr; do
   command -v "$command" >/dev/null 2>&1 || die "required command is unavailable: $command"
 done
+if [[ "$factorio_unbundled" == 1 ]]; then
+  command -v python3 >/dev/null 2>&1 || die "required command is unavailable: python3"
+fi
 docker info >/dev/null 2>&1 || die "Docker daemon is unavailable"
 [[ $(go tool kind version) == kind\ "$kind_version"* ]] || die "go tool kind is not $kind_version"
 clusters_before=$(go tool kind get clusters 2>/dev/null) || die "could not enumerate kind clusters during ownership preflight"
@@ -508,6 +511,13 @@ if [[ "$uses_factorio" == true ]]; then
     --label arcade.gobha.me/lifecycle-variant=b \
     --tag "$factorio_b_tag" \
     "$repository_root/images/factorio"
+  if [[ "$factorio_unbundled" == 1 ]]; then
+    say "checking the saved layers of both unbundled Factorio variants"
+    run_bounded 120 docker image save --output "$workspace/factorio-images.tar" "$factorio_a_tag" "$factorio_b_tag"
+    run_bounded 60 python3 "$repository_root/hack/verify-factorio-layers.py" "$workspace/factorio-images.tar" \
+      | tee "$workspace/factorio-layer-check.txt"
+    rm -f -- "$workspace/factorio-images.tar"
+  fi
 else
   say "building synthetic lifecycle server image"
   run_bounded 360 docker build \
@@ -1374,6 +1384,9 @@ EOF
     printf 'initial_game_pod_uid=%s\nrestarted_game_pod_uid=%s\nupdated_game_pod_uid=%s\nmax_running_factorio_containers=%s\n' \
       "$initial_game_pod_uid" "$restarted_game_pod_uid" "$updated_game_pod_uid" "$max_running_factorio"
   } >"$artifact_directory/evidence.txt"
+  if [[ "$factorio_unbundled" == 1 ]]; then
+    cp "$workspace/factorio-layer-check.txt" "$artifact_directory/factorio-layer-check.txt"
+  fi
   kube get gameserver "$server_name" --namespace "$namespace" \
     --output='custom-columns=NAME:.metadata.name,GEN:.metadata.generation,OBSERVED:.status.observedGeneration,DESIRED:.spec.desiredState,PHASE:.status.phase,READY:.status.conditions[?(@.type=="Ready")].reason' \
     >"$artifact_directory/gameserver.txt"

@@ -161,9 +161,12 @@ the launcher and helpers on a pinned Debian base. Startup requires outbound
 HTTPS to Wube and its download redirects. The bootstrap verifies the pinned
 archive checksum before staging the server in the adapter's 512 MiB disk-backed
 `emptyDir`. Only the game container mounts this scratch. The retained
-`/factorio` volume holds the world and server settings. Release requires
-disposable lifecycle evidence, separate approval for manual publication, and
-verification of anonymous resolution and one-click creation after publication.
+`/factorio` volume holds the world and server settings. Before publication, the
+D1 disposable harness checks the built layers and uses immutable locally built
+digests for lifecycle evidence. Manual GHCR publication requires separate
+approval. Once the package is public, verify anonymous API resolution of the
+version tag and a one-click UI create that reaches Ready and shows its player
+endpoint in a disposable cluster pulling from GHCR.
 
 `GameDestroy` is a different operation under a dedicated controller identity
 with PVC-delete permission. It requires the exact original server and world

@@ -234,8 +234,8 @@ RCON credentials, and unredacted logs. CI uploads this evidence for three days.
 
 ### Unbundled Factorio candidate
 
-On the scheduled disposable Linux amd64 host, check out the approved clean
-candidate commit and run the 25-minute Factorio lifecycle harness.
+On the scheduled D1 disposable Linux amd64 host with Python 3, check out the
+approved clean candidate commit and run the 25-minute Factorio lifecycle harness.
 
 ```sh
 bash hack/verify-factorio-unbundled.sh
@@ -244,13 +244,29 @@ ARCADECTL_FACTORIO_UNBUNDLED=1 timeout --foreground 25m ./hack/test-kind-factori
 
 The opt-in builds the two test variants from
 `images/factorio/Dockerfile.unbundled` with the `images/factorio` context. Both
-use the same pinned Factorio 2.1.28 startup inputs. The owned Kind nodes resolve
-the adapter's curated image references solely through the owned local registry.
+use the same pinned Factorio 2.1.28 startup inputs. The harness checks the saved
+layers of both variants before pushing them to the owned local registry. It
+sets the GameServer `imageDigest` fields directly to the immutable local build
+digests. The owned Kind nodes pull those images through the owned local registry.
+The API's version resolver still uses GHCR.
 Use the exact base, launcher and Wube checksum pins in the
 [image README](../images/factorio/README.md).
 
+Once `ghcr.io/gobha-me/arcadectl-factorio:2.1.28` is public, run the separate
+release acceptance proof in a disposable cluster pulling from GHCR. Confirm
+that the API resolves the tag anonymously and that a one-click UI create
+reaches Ready and displays the player endpoint.
+
+To check an existing `docker image save` tar offline, run
+`python3 hack/verify-factorio-layers.py IMAGE.tar`. The checker reads every
+layer referenced in the save manifest without unpacking it to disk. It flags
+Factorio and headless archive names, Factorio runtime paths, and contents under
+the world and scratch paths, including entries hidden by a later layer. The
+path check allows the empty `/factorio` world directory and the certified
+`/opt/factorio` symlink.
+
 - Record the clean source SHA, immutable variant digests and Pod image IDs.
-  Confirm the variant layers are archive-free using the offline image inspection.
+  The harness saves the layer check result with the lifecycle evidence.
 - Verify native HTTPS fetch and extraction fit within the 512 MiB scratch,
   with restricted Pod Security and UID, GID and fsGroup 845. Check private
   readiness, the UDP/34197 endpoint, and the absence of RCON credentials from

@@ -56,7 +56,11 @@ with 2.1.28 before upgrading a retained world. Restore the untouched 2.0 backup
 if you need to return to 2.0.
 
 Run `bash hack/verify-factorio-unbundled.sh` from the repository root for the
-source contract. The [disposable proof](../../docs/TESTING.md#unbundled-factorio-candidate)
-checks the built candidate and its startup. Release of the `2.1.28` tag requires
-separate approval for manual publication, followed by anonymous digest
-resolution and a one-click create proof against the published image.
+source contract. Run `python3 hack/verify-factorio-layers.py IMAGE.tar` on a
+saved image to check every layer for Factorio archives and runtime files.
+The [D1 disposable proof](../../docs/TESTING.md#unbundled-factorio-candidate)
+runs the layer check and exercises startup using immutable locally built digests.
+Release of the `2.1.28` tag requires separate approval for manual publication.
+Once the GHCR package is public, verify anonymous API tag resolution and a
+one-click UI create in a disposable cluster pulling from GHCR. The server must
+reach Ready and show the player endpoint.
