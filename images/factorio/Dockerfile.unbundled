@@ -23,15 +23,16 @@ ENV VERSION=2.1.28 \
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash ca-certificates coreutils curl findutils jq libstdc++6 passwd pwgen sed tar util-linux xz-utils \
+        bash ca-certificates coreutils curl findutils jq libstdc++6 passwd python3 sed tar util-linux xz-utils \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 845 factorio \
     && useradd --system --uid 845 --gid 845 --home-dir /factorio --no-create-home --shell /bin/sh factorio \
     && install -d -m 0755 -o 845 -g 845 /factorio \
+    && install -d -m 0755 -o 845 -g 845 /opt/factorio-runtime \
     && ln -sT /opt/factorio-runtime/install/factorio /opt/factorio \
     && test -s /etc/ssl/certs/ca-certificates.crt
 
-# Use the certified launcher and its shell helpers from the pinned source tree.
+# Preserve the verified upstream source and use its DLC helper.
 COPY --from=launcher-source --chmod=0555 /upstream/docker/files/*.sh /
 COPY --from=launcher-source --chmod=0444 /upstream/LICENSE /usr/share/doc/factoriotools-factorio/copyright
 RUN echo "d6ee01961cedb2542fd875d8b2ad5a0f4b3d22eb7a591851c297fed1802b1233  /docker-entrypoint.sh" | sha256sum -c - \
@@ -39,8 +40,8 @@ RUN echo "d6ee01961cedb2542fd875d8b2ad5a0f4b3d22eb7a591851c297fed1802b1233  /doc
     && test -x /setup-exec.sh
 
 COPY --chmod=0555 runtime-entrypoint.sh /arcadectl/runtime-entrypoint.sh
-COPY --chmod=0555 secure-entrypoint.sh /arcadectl/secure-entrypoint.sh
-COPY --chmod=0555 readiness-probe.sh /arcadectl/readiness
+COPY --chmod=0555 launch-factorio.sh /arcadectl/launch-factorio.sh
+COPY --chmod=0555 readiness-rcon.py /arcadectl/readiness
 
 VOLUME /factorio
 USER 845:845

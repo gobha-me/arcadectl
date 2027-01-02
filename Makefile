@@ -107,3 +107,4 @@ verify-generated:
 
 verify-runtime-assets:
 	./hack/verify-runtime-assets.sh
+	python3 -B hack/test-factorio-runtime.py

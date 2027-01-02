@@ -2,6 +2,7 @@
 # Copyright 2026 gobha-me
 # SPDX-License-Identifier: Apache-2.0
 
+set +x
 set -euo pipefail
 
 readonly url=https://factorio.com/get-download/2.1.28/headless/linux64
@@ -44,7 +45,7 @@ tar --extract --xz --file "$archive" --directory "$install_dir" \
 [[ -x "$runtime/bin/x64/factorio" && -f "$runtime/bin/x64/factorio" \
    && -d "$runtime/data" ]] || fail 'verified archive lacks the headless runtime layout'
 
-# The launcher expects a writable config and the container's retained paths.
+# Stage Factorio's writable config and the container's retained paths.
 mkdir -p -- "$runtime/config" \
   && printf '%s\n' '[path]' 'read-data=__PATH__executable__/../../data' 'write-data=/factorio' \
     > "$runtime/config/config.ini" \
@@ -54,6 +55,5 @@ mkdir -p -- "$runtime/config" \
 rm -- "$archive" || fail 'cannot remove verified archive from scratch'
 
 # The unbundled image points /opt/factorio at install/factorio on scratch.
-# Preserve the secure upstream launch path and its signal handling.
 trap - EXIT INT TERM
-exec /arcadectl/secure-entrypoint.sh "$@"
+exec /arcadectl/launch-factorio.sh "$@"

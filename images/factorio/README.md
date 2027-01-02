@@ -33,8 +33,9 @@ The recipe selects the platform manifest listed in [Docker Official Images
 metadata](https://github.com/docker-library/repo-info/blob/master/repos/debian/remote/trixie-20261218-slim.md).
 It includes the Debian runtime tools and CA bundle, the launcher shell files
 and license from the pinned FactorioTools source commit above, and Arcadectl's
-bootstrap, secure wrapper and readiness helper. The launcher SHA-256 check
-applies to both recipes.
+bootstrap, launcher and authenticated readiness helper. Both recipes verify the
+upstream launcher SHA-256. The unbundled candidate uses the pinned DLC helper
+and launches Factorio directly.
 
 At startup the candidate fetches Wube's fixed Factorio 2.1.28 Linux x86-64
 headless archive from `https://factorio.com/get-download/2.1.28/headless/linux64`.
@@ -43,10 +44,14 @@ The startup script verifies SHA-256
 before extraction. The image contains no Factorio game files. The image owns the
 `/opt/factorio` symlink, which points into the adapter's 512 MiB disk-backed
 scratch `emptyDir` at `/opt/factorio-runtime/install/factorio`. UID/GID 845 stages
-the runtime and passes control to the secure launcher through `exec`. The world
-and server settings live under `/factorio`. The Pod checks `/arcadectl/readiness`
-and allows 120 seconds for SIGTERM shutdown. The Pod needs outbound HTTPS to
-Wube's download endpoint and the HTTPS hosts it redirects to.
+the runtime and generates a fresh RCON password under the owner-only install
+directory. The password file has mode 0600 and the install directory is replaced
+at each start. The Pod checks `/arcadectl/readiness`, which authenticates on
+IPv4 loopback at `RCON_PORT` (27015 by default). The certified entrypoint controls
+the RCON bind and password and rejects extra container arguments. It uses
+the rendered server settings under `/factorio` and replaces itself with Factorio,
+which receives SIGTERM directly and has 120 seconds to save and exit. The Pod needs
+outbound HTTPS to Wube's download endpoint and the HTTPS hosts it redirects to.
 
 ### Save versions
 

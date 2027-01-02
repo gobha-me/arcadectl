@@ -157,12 +157,16 @@ silent, fixed readiness helper checks RCON only inside the container, so the
 administrator port and probe diagnostics stay out of the Pod spec and Events.
 
 The [unbundled Factorio 2.1.28 candidate](../images/factorio/README.md) packages
-the launcher and helpers on a pinned Debian base. Startup requires outbound
-HTTPS to Wube and its download redirects. The bootstrap verifies the pinned
-archive checksum before staging the server in the adapter's 512 MiB disk-backed
-`emptyDir`. Only the game container mounts this scratch. The retained
-`/factorio` volume holds the world and server settings. Before publication, the
-D1 disposable harness checks the built layers and uses immutable locally built
+Arcadectl's launcher and readiness helper on a pinned Debian base. Startup
+requires outbound HTTPS to Wube and its download redirects. The bootstrap verifies
+the pinned archive checksum before staging the server in the adapter's 512 MiB
+disk-backed `emptyDir`. The launcher generates a fresh RCON password in private scratch on
+every start, binds RCON to loopback, and hands SIGTERM handling to Factorio.
+The silent readiness probe authenticates over loopback. The retained
+`/factorio` volume holds the world and rendered server settings, including public
+visibility disabled. Moving a Factorio 2.0 save to 2.1 is a one-way upgrade.
+Keep an untouched 2.0 backup when testing a copy in 2.1. Before publication, the
+disposable harness checks the built layers and uses immutable locally built
 digests for lifecycle evidence. Manual GHCR publication requires separate
 approval. Once the package is public, verify anonymous API resolution of the
 version tag and a one-click UI create that reaches Ready and shows its player
