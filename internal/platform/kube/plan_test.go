@@ -99,8 +99,21 @@ func TestBuildRunningFactorioPlan(t *testing.T) {
 	if got := plan.Workload.Spec.Template.Annotations[AnnotationConfigurationHash]; len(got) != 64 {
 		t.Errorf("configuration hash = %q, want sha256 hex", got)
 	}
-	if len(container.VolumeMounts) != 1 || container.VolumeMounts[0].MountPath != "/factorio" {
-		t.Errorf("game volume mounts = %#v, want only persistent data", container.VolumeMounts)
+	wantMounts := []corev1.VolumeMount{
+		{Name: "world", MountPath: "/factorio"},
+		{Name: game.RuntimeScratchVolumeName, MountPath: "/opt/factorio-runtime"},
+	}
+	if !reflect.DeepEqual(container.VolumeMounts, wantMounts) {
+		t.Errorf("game volume mounts = %#v, want %#v", container.VolumeMounts, wantMounts)
+	}
+	volumes := plan.Workload.Spec.Template.Spec.Volumes
+	if len(volumes) != 3 || volumes[1].Name != game.RuntimeScratchVolumeName {
+		t.Fatalf("volumes = %#v, want world, runtime scratch and configuration", volumes)
+	}
+	emptyDir := volumes[1].EmptyDir
+	if emptyDir == nil || emptyDir.Medium != corev1.StorageMediumDefault ||
+		emptyDir.SizeLimit == nil || emptyDir.SizeLimit.Value() != 512<<20 {
+		t.Errorf("runtime scratch = %#v, want disk-backed emptyDir limited to 512 MiB", emptyDir)
 	}
 	if len(plan.Workload.Spec.Template.Spec.InitContainers) != 1 {
 		t.Fatalf("init containers = %#v, want one configuration materializer", plan.Workload.Spec.Template.Spec.InitContainers)
@@ -201,7 +214,7 @@ func TestBuildExactRetainedDataPlan(t *testing.T) {
 		t.Fatalf("retained claim identity = %q, want %q", got, plan.DataIdentity)
 	}
 	volumes := plan.Workload.Spec.Template.Spec.Volumes
-	if len(volumes) != 2 || volumes[0].PersistentVolumeClaim == nil || volumes[0].PersistentVolumeClaim.ClaimName != claim.Desired.Name {
+	if len(volumes) != 3 || volumes[0].PersistentVolumeClaim == nil || volumes[0].PersistentVolumeClaim.ClaimName != claim.Desired.Name {
 		t.Fatalf("workload volumes = %#v, want exact retained claim name", volumes)
 	}
 }

@@ -53,7 +53,7 @@ must match the configured authority exactly, including a non-default port.
 `arcadectl ui` remains the separate loopback-only status command.
 
 Create accepts a server name and uses the compiled-in Factorio preset. It
-requests version `2.0.76` through the curated API image resolver, and deploys
+requests version `2.1.28` through the curated API image resolver, and deploys
 to `Running` in a single Create operation. It requests `100m` CPU and
 `256Mi` memory, limits them to `1` CPU and
 `1Gi`, and uses `1Gi` of world storage with the installation's default storage

@@ -95,14 +95,16 @@ if [[ "$api_runtime_copies" != 1 ]] || grep -Eq '^COPY .*restic|^COPY .*arcadect
   echo "API runtime must contain only its normalized non-admin API filesystem" >&2
   exit 1
 fi
-grep -Eq '^FROM factoriotools/factorio@sha256:[0-9a-f]{64}$' "$factorio_dockerfile"
-grep -Fq 'sha256sum -c -' "$factorio_dockerfile"
+grep -Fxq 'FROM factoriotools/factorio@sha256:4ec5fea2e06bd78ec84f7d1820ab9dbfc50cb1e19f0c7a1fb316dec1d7e5f5ca' "$factorio_dockerfile"
+grep -Fxq 'RUN echo "d6ee01961cedb2542fd875d8b2ad5a0f4b3d22eb7a591851c297fed1802b1233  /docker-entrypoint.sh" | sha256sum -c -' "$factorio_dockerfile"
 grep -Fq 'COPY --chmod=0555 readiness-probe.sh /arcadectl/readiness' "$factorio_dockerfile"
+grep -Fxq 'exec /docker-entrypoint.sh "$@"' "$factorio_entrypoint"
 grep -Fq 'export BASH_XTRACEFD=9' "$factorio_entrypoint"
 if grep -Eq '(echo|printf|set -x)' "$factorio_readiness"; then
   echo "Factorio readiness helper must not emit probe details" >&2
   exit 1
 fi
+bash "$repository_root/hack/verify-factorio-unbundled.sh"
 grep -Fq 'golang:1.26.11-alpine3.23@sha256:db99415e2625ce0ee03eed09edf7f32ae8c58dc399f28cc602a87fe7238119e4' "$conformance_dockerfile"
 grep -Fq 'FROM scratch' "$conformance_dockerfile"
 grep -Fq 'USER 65532:65532' "$conformance_dockerfile"

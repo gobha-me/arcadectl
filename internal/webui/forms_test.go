@@ -127,7 +127,7 @@ func TestV1FormsSubmitFixedDurableRequests(t *testing.T) {
 						}
 						if c != (adminclient.Conditional{IfNoneMatch: true}) ||
 							create.Name != "factory" || create.Game != "factorio" || create.DesiredState != "Running" ||
-							create.Version != "v1" || create.Image != (adminv1.Image{Version: "2.0.76"}) ||
+							create.Version != "v1" || create.Image != (adminv1.Image{Version: "2.1.28"}) ||
 							create.Compute != (adminv1.Compute{CPURequest: "100m", CPULimit: "1", MemoryRequest: "256Mi", MemoryLimit: "1Gi"}) ||
 							create.Storage.Size != "1Gi" || create.Storage.StorageClassName != nil ||
 							string(create.Settings) != `{"name":"factory","visibility":"lan"}` || create.RetainedWorld != nil {

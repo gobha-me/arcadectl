@@ -20,7 +20,7 @@ type WebPreset struct {
 // DefaultWebPreset selects the current v1 Web UI deployment and its LAN game port.
 func DefaultWebPreset() WebPreset {
 	definition := factorio.Definition()
-	preset := WebPreset{GameID: definition.ID, ImageVersion: "2.0.76"}
+	preset := WebPreset{GameID: definition.ID, ImageVersion: "2.1.28"}
 	for _, endpoint := range definition.Endpoints {
 		if endpoint.Name == "game" && endpoint.Scope == game.ScopePlayer && endpoint.Protocol == game.ProtocolUDP {
 			preset.PlayerEndpoint = endpoint

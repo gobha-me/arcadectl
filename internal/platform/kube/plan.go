@@ -439,6 +439,17 @@ func buildWorkload(server *arcadev1alpha1.GameServer, definition game.Definition
 			}},
 		})
 	}
+	if scratch := definition.RuntimeScratch; scratch != nil {
+		volumeMounts = append(volumeMounts, corev1.VolumeMount{
+			Name: game.RuntimeScratchVolumeName, MountPath: scratch.MountPath,
+		})
+		volumes = append(volumes, corev1.Volume{
+			Name: game.RuntimeScratchVolumeName,
+			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
+				SizeLimit: resource.NewQuantity(scratch.SizeBytes, resource.BinarySI),
+			}},
+		})
+	}
 	materializerMounts = append(materializerMounts, corev1.VolumeMount{
 		Name:      configurationVolumeName,
 		MountPath: configurationSourcePath,
