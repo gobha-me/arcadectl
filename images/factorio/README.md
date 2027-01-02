@@ -71,7 +71,10 @@ source contract. Run `python3 hack/verify-factorio-layers.py IMAGE.tar` on a
 saved image to check every layer for Factorio archives and runtime files.
 The [D1 disposable proof](../../docs/TESTING.md#unbundled-factorio-candidate)
 runs the layer check and exercises startup using immutable locally built digests.
-Release of the `2.1.28` tag requires separate approval for manual publication.
+The [release-gate exception](../../docs/RELEASE_GATE.md#factorio-wrapper-publication)
+covers only this unbundled wrapper. Arcadectl's supported release still requires
+its separate release gates. The `2.1.28` tag requires separate approval for
+manual publication.
 Once the GHCR package is public, verify anonymous API tag resolution and a
 one-click UI create in a disposable cluster pulling from GHCR. The server must
 reach Ready and show the player endpoint.

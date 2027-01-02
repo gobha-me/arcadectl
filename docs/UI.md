@@ -62,6 +62,15 @@ Service address and UDP port `34197` after the current server generation is
 Ready. The installation's internal address allocation and network controls
 remain prerequisites.
 
+The [#457 release-gate exception](RELEASE_GATE.md#factorio-wrapper-publication)
+covers only reviewed manual publication of the unbundled
+`ghcr.io/gobha-me/arcadectl-factorio:2.1.28` wrapper for RCON log privacy and
+fixed private readiness. Once the owner makes the package public following
+security review of the pushed digest, use a disposable cluster pulling from
+GHCR. Verify that the API resolves the tag anonymously to the reviewed
+digest and that the preset's one-click Create reaches Ready and displays the
+player endpoint. [Disposable proof](TESTING.md#unbundled-factorio-candidate)
+
 Start, Stop and Delete use the exact server ETag from the server detail read.
 Delete requires typing the server name and invokes decommission, which keeps
 the world PVC. Record the successful decommission operation ID for retained

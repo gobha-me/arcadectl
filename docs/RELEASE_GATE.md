@@ -100,9 +100,12 @@ intact.
 
 The [publishing workflow](../.github/workflows/publish-factorio.yml) remains a
 draft based on the main commit that merged [#468](https://github.com/gobha-me/arcadectl/pull/468).
-It pins the `images/factorio` Git tree from the reviewed source
-`4f96ad77d86c041d22ddde039b15a35c271a9365`, including the exact `Dockerfile.unbundled`
-and startup script. Any image-source change requires fresh review and an explicit source
+It records the source baseline
+`b8bfd28cea89c70979e3365bed3e102c41404c48`, containing the reviewed #468 runtime
+and #473 restart guidance. The integrated `images/factorio` tree
+`d83a03483b99b0d6eb00217992da9964caeef467` differs from that baseline only in the
+README's publication exception. Publish requires this exact tree and a clean
+image directory. Any image-source change requires fresh review and an explicit
 pin update. The [Aegis publication conditions](https://github.com/gobha-me/arcadectl/issues/457#issuecomment-8187155340),
 [Aegis design conditions](https://github.com/gobha-me/arcadectl/issues/457#issuecomment-8187219706),
 and [owner schedule](https://github.com/gobha-me/arcadectl/issues/457#issuecomment-8287523203)
@@ -141,7 +144,8 @@ blocks publication. The run retains the exact CI verdict, image identity, SBOM
 and vulnerability report for review. Only the future publishing job requests
 `packages: write`. Its ephemeral registry login comes after verification.
 
-The fixed concurrency group serializes publication to this package. Just before
+The publication workflow and protected main ref share one non-cancelling
+concurrency group for manual dispatches. Just before
 push, the job verifies main and the CI result again and requires an explicit
 missing-tag response from the authenticated registry. GHCR's documented
 manifest API does not provide an atomic create-only tag operation. The owner

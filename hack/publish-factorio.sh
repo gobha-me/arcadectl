@@ -5,8 +5,9 @@
 set -euo pipefail
 
 readonly repository=gobha-me/arcadectl
-readonly reviewed_source=4f96ad77d86c041d22ddde039b15a35c271a9365
-readonly reviewed_tree=769ad3e1400591a6dac6f3bd09554a1d69c0ed8f
+readonly reviewed_source=b8bfd28cea89c70979e3365bed3e102c41404c48
+# The exact #457 exception in README.md is the sole image-tree change from reviewed_source.
+readonly reviewed_tree=d83a03483b99b0d6eb00217992da9964caeef467
 readonly source_dir=images/factorio
 readonly recipe="$source_dir/Dockerfile.unbundled"
 readonly checksum_url=https://factorio.com/download/sha256sums/
@@ -37,7 +38,7 @@ image_pins() {
   local source_status
   source_status=$(git status --porcelain --untracked-files=all --ignored -- "$source_dir")
   [[ $(git rev-parse "HEAD:$source_dir") == "$reviewed_tree" && -z $source_status ]] ||
-    fail 'image source differs from the reviewed #468 tree'
+    fail 'image source differs from the pinned candidate tree'
   bash hack/verify-factorio-unbundled.sh
   version=$(sed -nE 's/^LABEL factorio\.version="([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$recipe")
   base=$(sed -nE 's/^FROM --platform=linux\/amd64 (.*@sha256:[0-9a-f]{64})$/\1/p' "$recipe")

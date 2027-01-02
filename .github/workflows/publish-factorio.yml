@@ -8,8 +8,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: publish-ghcr-gobha-me-arcadectl-factorio
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   APPROVED_SHA: ${{ vars.FACTORIO_PUBLISH_SHA }}

@@ -93,11 +93,21 @@ arcadectl server update factory --image-version 2.1.28
 arcadectl server backup factory --repository-secret world-backups
 ```
 
-Use only versions admitted by the installed adapter; the example is not a
-promise of an available release. Backup and restore leave the world stopped
-unless resumption is explicitly requested. Secret names are references, never
-secret contents. Restore requires a successful, current backup with exact UID
-evidence and writes to isolated candidate claims; see the generated help and
+Use only versions admitted by the installed adapter. The
+[#457 release-gate exception](RELEASE_GATE.md#factorio-wrapper-publication)
+covers only reviewed manual publication of the unbundled
+`ghcr.io/gobha-me/arcadectl-factorio:2.1.28` wrapper for RCON log privacy and
+fixed private readiness. Once the owner makes the package public following
+security review of the pushed digest, verify in a disposable cluster pulling
+from GHCR that the API resolves the tag selected by
+`--image-version 2.1.28` anonymously to the reviewed digest and that a one-click
+UI create reaches Ready and displays the player endpoint. The CLI still uses
+the authenticated administrator API. [Disposable proof](TESTING.md#unbundled-factorio-candidate)
+
+Backup and restore leave the world stopped unless resumption is explicitly
+requested. Secret names are references, never secret contents. Restore
+requires a successful, current backup with exact UID evidence and writes to
+isolated candidate claims. See the generated help and
 [backup/restore contract](BACKUP_RESTORE.md).
 
 `server decommission NAME` removes the GameServer while retaining the world.
