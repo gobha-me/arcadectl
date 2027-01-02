@@ -28,11 +28,11 @@ var ErrCold = errors.New("installation current world or storage detachment is un
 // belong to the bound observer; no typed value or successful check is a lock.
 // Volumes are ONLY exact named GETs derived from bound namespace claims and,
 // when backing worlds exist, the complete global attachment-source closure.
-func ValidateCold(plan *installrender.Plan, s *Snapshot, r *RuntimeSnapshot, inventory []installstate.Resource, volumes []*corev1.PersistentVolume, games *catalog.Catalog) error {
+func ValidateCold(plan *installrender.Plan, s *Snapshot, r *RuntimeSnapshot, inventory []installstate.Resource, volumes []*corev1.PersistentVolume, games *catalog.Catalog, retiring ...*installrender.Plan) error {
 	if games == nil || !plan.IsTrusted() || !runtimeComplete(r, plan.Namespace()) {
 		return ErrInvalid
 	}
-	if err := Validate(plan, s, inventory); err != nil {
+	if err := Validate(plan, s, inventory, retiring...); err != nil {
 		return err
 	}
 	claims := recordedClaims(s)
@@ -147,18 +147,25 @@ func ValidateCold(plan *installrender.Plan, s *Snapshot, r *RuntimeSnapshot, inv
 			return err
 		}
 		for _, template := range set.Spec.VolumeClaimTemplates {
-			prefix := template.Name + "-" + set.Name + "-"
 			for name := range claims {
-				if strings.HasPrefix(name, prefix) {
-					ordinal := strings.TrimPrefix(name, prefix)
-					if n, err := strconv.ParseUint(ordinal, 10, 31); err == nil && strconv.FormatUint(n, 10) == ordinal {
-						return ErrCold
-					}
+				if StatefulSetClaimNameMatches(name, set.Name, template.Name) {
+					return ErrCold
 				}
 			}
 		}
 	}
 	return nil
+}
+
+// StatefulSetClaimNameMatches checks generated claim names independently of
+// current replica count and ordinal range, which can change later.
+func StatefulSetClaimNameMatches(claim, set, template string) bool {
+	ordinal, ok := strings.CutPrefix(claim, template+"-"+set+"-")
+	if !ok {
+		return false
+	}
+	n, err := strconv.ParseUint(ordinal, 10, 31)
+	return err == nil && strconv.FormatUint(n, 10) == ordinal
 }
 
 func currentWorlds(s *Snapshot, claims map[string]*corev1.PersistentVolumeClaim, games *catalog.Catalog) error {
@@ -292,20 +299,29 @@ func runtimeComplete(r *RuntimeSnapshot, namespace string) bool {
 	if r == nil || r.Deployments == nil || r.ReplicaSets == nil || r.StatefulSets == nil || r.DaemonSets == nil || r.ReplicationControllers == nil || r.CronJobs == nil || r.Attachments == nil {
 		return false
 	}
-	for _, list := range []runtime.Object{r.Deployments, r.ReplicaSets, r.StatefulSets, r.DaemonSets, r.ReplicationControllers, r.CronJobs, r.Attachments} {
-		m, err := meta.ListAccessor(list)
-		items, listErr := meta.ExtractList(list)
-		if err != nil || listErr != nil || !boundedIdentity(m.GetResourceVersion()) || m.GetContinue() != "" || m.GetRemainingItemCount() != nil && *m.GetRemainingItemCount() != 0 || len(items) > MaxObjectsPerList {
+	for _, list := range []runtime.Object{r.Deployments, r.ReplicaSets, r.StatefulSets, r.DaemonSets, r.ReplicationControllers, r.CronJobs} {
+		if !CompleteObservedList(list, namespace) {
 			return false
 		}
-		seenNames, seenUIDs := map[string]bool{}, map[types.UID]bool{}
-		for _, item := range items {
-			metadata, err := meta.Accessor(item)
-			if err != nil || metadata.GetName() == "" || !boundedIdentity(metadata.GetResourceVersion()) || !boundedIdentity(string(metadata.GetUID())) || seenNames[metadata.GetName()] || seenUIDs[metadata.GetUID()] || list == r.Attachments && metadata.GetNamespace() != "" || list != r.Attachments && metadata.GetNamespace() != namespace {
-				return false
-			}
-			seenNames[metadata.GetName()], seenUIDs[metadata.GetUID()] = true, true
+	}
+	return CompleteObservedList(r.Attachments, "")
+}
+
+// CompleteObservedList checks list and item metadata for a non-nil typed list.
+// The reader is responsible for read freshness, scope, and the lack of filters.
+func CompleteObservedList(list runtime.Object, namespace string) bool {
+	m, err := meta.ListAccessor(list)
+	items, listErr := meta.ExtractList(list)
+	if err != nil || listErr != nil || !boundedIdentity(m.GetResourceVersion()) || m.GetContinue() != "" || m.GetRemainingItemCount() != nil && *m.GetRemainingItemCount() != 0 || len(items) > MaxObjectsPerList {
+		return false
+	}
+	seenNames, seenUIDs := map[string]bool{}, map[types.UID]bool{}
+	for _, item := range items {
+		metadata, err := meta.Accessor(item)
+		if err != nil || metadata.GetName() == "" || !boundedIdentity(metadata.GetResourceVersion()) || !boundedIdentity(string(metadata.GetUID())) || seenNames[metadata.GetName()] || seenUIDs[metadata.GetUID()] || metadata.GetNamespace() != namespace {
+			return false
 		}
+		seenNames[metadata.GetName()], seenUIDs[metadata.GetUID()] = true, true
 	}
 	return true
 }

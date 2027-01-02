@@ -169,7 +169,7 @@ func (e *Engine) originalBaselineObject(d installstate.Document, key installstat
 		return nil, ErrSecurityBaseline
 	}
 	if pending.Action == installstate.Delete {
-		if entry == nil || before == nil || pending.BeforeUID != entry.UID || pending.BeforeSHA256 != before.Hash() || !baselineParentRV(pending.BeforeResourceVersion) || pending.AfterSHA256 != "" || !deletionAllowed(d, entry, before) {
+		if entry == nil || before == nil || pending.BeforeUID != entry.UID || pending.BeforeSHA256 != before.Hash() || !baselineParentRV(pending.BeforeResourceVersion) || pending.AfterSHA256 != "" || !e.deletionAllowed(d, entry, before) {
 			return nil, ErrSecurityBaseline
 		}
 		if live == nil {

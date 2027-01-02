@@ -123,3 +123,25 @@ func TestInventoryMetadataMatchesWholeSignedContract(t *testing.T) {
 		})
 	}
 }
+
+func TestRollbackInventoryKeepsHandoffRemovableUntilRetired(t *testing.T) {
+	ns, profile := installrender.DefaultNamespace, installrender.Profile137
+	legacy := ownerScopePlan(t, true, ns, profile)
+	current := ownerScopePlan(t, false, ns, profile)
+	inventory := []installstate.Resource{
+		{Key: installstate.Key{APIVersion: "v1", Kind: "Namespace", Name: ns}, UID: "original-namespace", Retained: true, Phase: installrender.Anchors},
+		{Key: installstate.Key{APIVersion: "v1", Kind: "Service", Namespace: ns, Name: "arcadectl-save-handoff"}, UID: "original-service", Phase: installrender.Controllers},
+		{Key: installstate.Key{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy", Namespace: ns, Name: "arcadectl-save-handoff"}, UID: "original-policy", Phase: installrender.Controllers},
+	}
+	if _, _, err := inventoryContract(legacy, inventory); err != ErrOwnership {
+		t.Fatal("frozen predecessor accepted the handoff inventory without an active rollback source")
+	}
+	owned, removable, err := inventoryContract(legacy, inventory, current)
+	if err != nil || len(owned) != 3 || len(removable) != 2 || !removable["original-service"] || !removable["original-policy"] {
+		t.Fatal("mixed rollback inventory lost the two original GC hazards")
+	}
+	inventory[2].Retained = true
+	if _, _, err := inventoryContract(legacy, inventory, current); err != ErrOwnership {
+		t.Fatal("mixed rollback accepted changed retention flags")
+	}
+}

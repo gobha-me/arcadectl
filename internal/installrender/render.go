@@ -29,10 +29,14 @@ import (
 )
 
 const (
-	DefaultNamespace = "arcadectl-system"
-	LegacySourceSHA  = "7dcbad6497782c198c7b142a6a8b902dead4b79e"
-	Profile135       = "kubernetes-1.35.8"
-	Profile137       = "kubernetes-1.37.0"
+	DefaultNamespace           = "arcadectl-system"
+	LegacySourceSHA            = "7dcbad6497782c198c7b142a6a8b902dead4b79e"
+	Profile135                 = "kubernetes-1.35.8"
+	Profile137                 = "kubernetes-1.37.0"
+	currentControllerResources = 29
+	legacyControllerResources  = 27
+	anchorResources            = 6
+	apiResources               = 5
 	// Freeze the entire embedded config surface at LegacySourceSHA. A future
 	// template/schema edit must not silently manufacture a package claiming the
 	// predecessor source: preserve its assets separately or reject that renderer.
@@ -96,19 +100,23 @@ func RenderPayloads(images installpackage.Images, legacy bool) (map[string][]byt
 	// The package parser owns the strict image grammar. Validate through a small
 	// complete metadata envelope rather than duplicating a weaker image regex.
 	anchors, err := readObjects(assets, []string{"install/anchors.yaml"}, images)
-	if err != nil || len(anchors) != 6 {
+	if err != nil || len(anchors) != anchorResources {
 		return nil, nil, ErrInvalid
 	}
 	crds, err := declarations(anchors)
 	if err != nil {
 		return nil, nil, err
 	}
-	controllers, err := readObjects(assets, controllerFiles, images)
-	if err != nil || len(controllers) != 27 {
+	files := controllerFiles
+	if !legacy {
+		files = append(slices.Clone(files), "install/save-handoff.yaml")
+	}
+	controllers, err := readObjects(assets, files, images)
+	if err != nil || len(controllers) != controllerResourceCount(legacy) {
 		return nil, nil, ErrInvalid
 	}
 	api, err := readObjects(assets, []string{"api/service-account.yaml", "api/role.yaml", "api/service.yaml", "api/deployment.yaml.tmpl"}, images)
-	if err != nil || len(api) != 5 {
+	if err != nil || len(api) != apiResources {
 		return nil, nil, ErrInvalid
 	}
 	if !legacy {
@@ -128,6 +136,15 @@ func RenderPayloads(images installpackage.Images, legacy bool) (map[string][]byt
 		}
 		container["env"] = append(env, map[string]any{"name": "POD_NAMESPACE", "valueFrom": map[string]any{"fieldRef": map[string]any{"fieldPath": "metadata.namespace"}}})
 		if unstructured.SetNestedSlice(deployment.Object, containers, "spec", "template", "spec", "containers") != nil {
+			return nil, nil, ErrInvalid
+		}
+		if err := addSaveHandoffProjection(deployment, "api", SaveHandoffAPISecret); err != nil {
+			return nil, nil, err
+		}
+		controller := slices.IndexFunc(controllers, func(o *unstructured.Unstructured) bool {
+			return o.GetKind() == "Deployment" && o.GetName() == "arcadectl-controller"
+		})
+		if controller < 0 || addSaveHandoffProjection(controllers[controller], "controller", SaveHandoffControllerSecret) != nil {
 			return nil, nil, ErrInvalid
 		}
 	}
@@ -301,7 +318,17 @@ type Plan struct {
 	digest    string
 }
 
-func (p *Plan) IsTrusted() bool { return p != nil && p.digest != "" && len(p.resources) == 38 }
+func controllerResourceCount(legacy bool) int {
+	if legacy {
+		return legacyControllerResources
+	}
+	return currentControllerResources
+}
+
+func (p *Plan) IsTrusted() bool {
+	return p != nil && p.digest != "" &&
+		len(p.resources) == anchorResources+controllerResourceCount(p.manifest.SourceSHA == LegacySourceSHA)+apiResources
+}
 func (p *Plan) Resources() []Resource {
 	if p == nil {
 		return nil
@@ -350,10 +377,25 @@ func (p *Plan) Images() installpackage.Images {
 	return p.manifest.Images
 }
 
+// JournalVersion returns the signed opt-in. The empty claim selects v1.
+func (p *Plan) JournalVersion() string {
+	if p == nil {
+		return ""
+	}
+	return p.manifest.JournalVersion
+}
+
 // Compile checks sealed verification through defensive accessors and permits
 // only byte-exact canonical payloads rendered by this binary. It does not repeat
-// signature verification or certify declared source/image provenance.
+// signature verification or certify declared source/image provenance. It
+// accepts packages for the installer's v1 journal.
 func Compile(pkg *installpackage.VerifiedPackage, namespace, profileID string) (*Plan, error) {
+	return CompileForJournalVersion(pkg, namespace, profileID, "")
+}
+
+// CompileForJournalVersion requires the signed claim to match the caller's
+// selection. The empty selection is the original, unversioned manifest contract.
+func CompileForJournalVersion(pkg *installpackage.VerifiedPackage, namespace, profileID, journalVersion string) (*Plan, error) {
 	if !pkg.IsVerified() {
 		return nil, installpackage.ErrUnverified
 	}
@@ -361,14 +403,14 @@ func Compile(pkg *installpackage.VerifiedPackage, namespace, profileID string) (
 		return nil, ErrInvalid
 	}
 	metadata, err := pkg.Manifest()
-	if err != nil {
+	if err != nil || metadata.JournalVersion != journalVersion {
 		return nil, ErrInvalid
 	}
 	if !slices.Equal(metadata.Prerequisites, RequiredPrerequisites()) {
 		return nil, ErrInvalid
 	}
 	legacy := metadata.SourceSHA == LegacySourceSHA
-	if legacy && namespace != DefaultNamespace || !reflect.DeepEqual(metadata.Profiles, SupportedProfiles(legacy)) {
+	if legacy && (namespace != DefaultNamespace || journalVersion != "") || !reflect.DeepEqual(metadata.Profiles, SupportedProfiles(legacy)) {
 		return nil, ErrInvalid
 	}
 	var profile installpackage.Profile
@@ -426,6 +468,9 @@ func Compile(pkg *installpackage.VerifiedPackage, namespace, profileID string) (
 	}
 	if err := parameterize(plan); err != nil {
 		return nil, err
+	}
+	if !plan.IsTrusted() {
+		return nil, ErrInvalid
 	}
 	return plan, nil
 }

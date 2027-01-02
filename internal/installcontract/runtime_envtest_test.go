@@ -74,7 +74,7 @@ func TestEnvtestSignedContractRoundTrip(t *testing.T) {
 	if err := nsTemplate.MatchNamespace(ns, journal); err != nil {
 		t.Fatal("real Namespace defaults/journal contract: ", err)
 	}
-	names := map[string]string{"ServiceAccount": "serviceaccounts", "Service": "services", "Deployment": "deployments", "Role": "roles", "RoleBinding": "rolebindings", "ClusterRole": "clusterroles", "ClusterRoleBinding": "clusterrolebindings", "CustomResourceDefinition": "customresourcedefinitions", "ValidatingAdmissionPolicy": "validatingadmissionpolicies", "ValidatingAdmissionPolicyBinding": "validatingadmissionpolicybindings"}
+	names := map[string]string{"ServiceAccount": "serviceaccounts", "Service": "services", "NetworkPolicy": "networkpolicies", "Deployment": "deployments", "Role": "roles", "RoleBinding": "rolebindings", "ClusterRole": "clusterroles", "ClusterRoleBinding": "clusterrolebindings", "CustomResourceDefinition": "customresourcedefinitions", "ValidatingAdmissionPolicy": "validatingadmissionpolicies", "ValidatingAdmissionPolicyBinding": "validatingadmissionpolicybindings"}
 	created := 1
 	for _, resource := range c.plan.Resources() {
 		o := resource.Object
@@ -157,7 +157,7 @@ func TestEnvtestSignedContractRoundTrip(t *testing.T) {
 		}
 		created++
 	}
-	if created != 38 {
+	if created != 40 {
 		t.Fatal("incomplete real default round trip")
 	}
 }

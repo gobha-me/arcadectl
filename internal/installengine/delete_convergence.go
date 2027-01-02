@@ -33,7 +33,7 @@ func (e *Engine) waitAcknowledgedDelete(ctx context.Context, intent *installstat
 	if prepare {
 		d := intent.Document()
 		original, before := e.inventory(d, p.Key)
-		if prepareDeployment && e.baseline.prerequisites == nil || original == nil || before == nil || !deletionAllowed(d, original, before) || p.BeforeUID != original.UID || p.BeforeSHA256 != before.Hash() || !baselineParentRV(p.BeforeResourceVersion) || !nonceID.MatchString(p.CreateNonce) || p.AfterSHA256 != "" {
+		if prepareDeployment && e.baseline.prerequisites == nil || original == nil || before == nil || !e.deletionAllowed(d, original, before) || p.BeforeUID != original.UID || p.BeforeSHA256 != before.Hash() || !baselineParentRV(p.BeforeResourceVersion) || !nonceID.MatchString(p.CreateNonce) || p.AfterSHA256 != "" {
 			return intent, ErrOutcomeUnknown
 		}
 	}

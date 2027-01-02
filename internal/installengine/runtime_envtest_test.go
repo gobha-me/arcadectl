@@ -219,7 +219,7 @@ func TestEnvtestJournaledResourceEffects(t *testing.T) {
 	if lost.responseWrites != 1 {
 		t.Fatal("lost real Create response path not exercised exactly once")
 	}
-	if len(s.Document().Resources) != 40 || s.Document().Pending != nil {
+	if len(s.Document().Resources) != 42 || s.Document().Pending != nil {
 		t.Fatal("public/private original inventory incomplete")
 	}
 	// No kubelet or workload binary runs here. A manually created ReplicaSet

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +130,13 @@ func TestPrerequisitesOperationPermissionsAreExactAndDropSettledEffects(t *testi
 	if !containsPermission(upgrade, "deployments", "", "arcadectl-api", "delete") || !containsPermission(upgrade, "deployments", "", "", "create") || !containsPermission(upgrade, "deployments", "", "arcadectl-controller", "update") || !containsPermission(upgrade, "pods", "portforward", "", "create") {
 		t.Fatal("upgrade lacks API replacement/controller pause/activation union")
 	}
+	if !containsPermission(upgrade, "networkpolicies", "", "", "create") ||
+		!containsPermission(upgrade, "networkpolicies", "", "arcadectl-save-handoff", "get") ||
+		!containsPermission(upgrade, "services", "", "arcadectl-save-handoff", "get") ||
+		!slices.Contains(prerequisiteDiscoveryGroups(upgrade), "networking.k8s.io/v1") ||
+		slices.Contains(prerequisiteDiscoveryGroups(uninstall), "networking.k8s.io/v1") {
+		t.Fatal("handoff prerequisites must follow the signed current inventory")
+	}
 	ready := permissionInventory(t, f, target)
 	ready.Stage, ready.ActivePackage, ready.PreviousPackage = installstate.Applying, previous.Digest(), previous.Digest()
 	settled := derive(ready, installstate.Upgrade, target)
@@ -142,6 +150,22 @@ func TestPrerequisitesOperationPermissionsAreExactAndDropSettledEffects(t *testi
 	rollback := derive(rollbackDocument, installstate.Rollback, previous)
 	if !containsPermission(rollback, "deployments", "", "arcadectl-api", "delete") || !containsPermission(rollback, "deployments", "", "", "create") || !containsPermission(rollback, "deployments", "", "arcadectl-controller", "update") {
 		t.Fatal("rollback lacks predecessor replacement/pause authority")
+	}
+	for _, resource := range []string{"services", "networkpolicies"} {
+		if !containsPermission(rollback, resource, "", "arcadectl-save-handoff", "delete") ||
+			!containsPermission(rollback, resource, "", "arcadectl-save-handoff", "get") {
+			t.Fatalf("rollback lacks exact handoff %s read and retirement", resource)
+		}
+	}
+	rollbackDocument.Resources = slices.DeleteFunc(rollbackDocument.Resources, func(r installstate.Resource) bool {
+		return r.Key.Name == "arcadectl-save-handoff"
+	})
+	settledRollback := derive(rollbackDocument, installstate.Rollback, previous)
+	for _, resource := range []string{"services", "networkpolicies"} {
+		if containsPermission(settledRollback, resource, "", "arcadectl-save-handoff", "delete") ||
+			!containsPermission(settledRollback, resource, "", "arcadectl-save-handoff", "get") {
+			t.Fatalf("settled handoff %s needs only the absence read", resource)
+		}
 	}
 	reinstall := d
 	reinstall.Installed, reinstall.Resources = false, nil

@@ -70,10 +70,10 @@ world recovery. The v1 UI has no world-destruction controls.
 Forms require POST, a single exact `Origin` of `http://<configured authority>`,
 and a bounded URL-encoded body. Each form has a 30-minute sealed token tied to
 an HTTP-only, host-only, SameSite Strict browser cookie. The cookie is an
-anti-forgery nonce. LAN/VPN network controls govern access to this internal
-HTTP service. Each form supplies one durable API idempotency key. If a
-submission is unconfirmed, use the receipt link first and retry the exact
-request from that response if needed. A process restart invalidates forms.
+anti-forgery nonce. The v1 HTTP service is limited to the approved LAN range.
+Each form supplies one durable API idempotency key. If a submission is
+unconfirmed, use the receipt link first and retry the exact request from that
+response if needed. A process restart invalidates forms.
 Use the existing API or administrator CLI for receipt recovery when the
 browser has lost the original form. Receipt admission and workload readiness
 are separate observations.
@@ -109,6 +109,7 @@ and the NetworkPolicy. The Service uses port 80 and the assigned IP is also the
 configured HTTP authority. The separate health listener is available to pod
 probes.
 
-Review the rendered resources and image together. Confirm LAN and VPN source
-addresses on the actual enforcement path, with reachable and denied client
-controls, before deployment. [MetalLB address and traffic policy](https://metallb.io/usage/) · [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+Review the rendered resources and image together. Verify that both
+`loadBalancerSourceRanges` and NetworkPolicy ingress contain only the approved
+LAN range. Confirm the actual enforcement path with an authorized LAN client
+and a denied out-of-range client before deployment. [MetalLB address and traffic policy](https://metallb.io/usage/) · [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)

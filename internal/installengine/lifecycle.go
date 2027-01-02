@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gobha-me/arcadectl/internal/adminauth"
+	"github.com/gobha-me/arcadectl/internal/installpackage"
 	"github.com/gobha-me/arcadectl/internal/installrender"
 	"github.com/gobha-me/arcadectl/internal/installstate"
 	"github.com/gobha-me/arcadectl/internal/privatefs"
@@ -367,13 +368,14 @@ func (l *Lifecycle) inventory(ctx context.Context, s *installstate.Snapshot, crd
 	if target == nil {
 		return ErrInvalid
 	}
+	retirements := l.engine.rollbackRetirements(d)
 	for _, r := range d.Resources {
 		if r.Key.Kind == "Secret" {
 			continue // private workflow verifies these without public content hashes
 		}
 		_, t := l.engine.inventory(d, r.Key)
 		want, err := target.Template(r.Key, false)
-		if t == nil || err != nil || complete && r.TemplateSHA256 != want.Hash() {
+		if t == nil || err != nil && (complete || !slices.Contains(retirements, r.Key)) || complete && r.TemplateSHA256 != want.Hash() {
 			return ErrOwnership
 		}
 		live, err := l.engine.access.Get(ctx, r.Key)
@@ -396,6 +398,11 @@ func (l *Lifecycle) inventory(ctx context.Context, s *installstate.Snapshot, crd
 		}
 	}
 	if complete {
+		for _, key := range retirements {
+			if _, err := l.engine.access.Get(ctx, key); !apierrors.IsNotFound(err) {
+				return ErrOwnership
+			}
+		}
 		for _, r := range l.engine.plans[d.TargetPackage].Resources() {
 			key := resourceKey(r)
 			entry, _ := l.engine.inventory(d, key)
@@ -447,6 +454,12 @@ func (l *Lifecycle) ordered(d installstate.Document) []installstate.Key {
 		}
 		if installRank(a) == 3 && (a.Kind == "ServiceAccount") != (b.Kind == "ServiceAccount") {
 			if a.Kind == "ServiceAccount" {
+				return -1
+			}
+			return 1
+		}
+		if installRank(a) == 3 && bootstrapRBACKey(a) != bootstrapRBACKey(b) {
+			if bootstrapRBACKey(a) {
 				return -1
 			}
 			return 1
@@ -509,7 +522,7 @@ func (l *Lifecycle) Step(ctx context.Context, s *installstate.Snapshot, opts Lif
 		}
 		defer bootstrapSecrets.release()
 	}
-	if d.Pending != nil {
+	if p := d.Pending; p != nil {
 		if d.AdmissionRetirementRevision != 0 {
 			for _, kind := range []Checkpoint{RetainedAdmission, ColdSafety, RuntimeStopped} {
 				if err := l.check(ctx, kind, fresh, opts); err != nil {
@@ -520,8 +533,12 @@ func (l *Lifecycle) Step(ctx context.Context, s *installstate.Snapshot, opts Lif
 				return fresh, err
 			}
 		}
-		if d.Pending.Key.Kind != "Secret" {
+		if p.Key.Kind != "Secret" {
 			return l.engine.recoverOwned(ctx, fresh, bootstrapSecrets)
+		}
+		if d.Version == installpackage.JournalVersionV2 && p.Action == installstate.Create &&
+			p.Key == secretKey(d.Namespace, p.Key.Name) && saveHandoffPhase(p.Key.Name) != "" {
+			return l.engine.settleSaveHandoffCreate(ctx, l.secrets.access, fresh, p.Key.Name, opts.Now)
 		}
 		c, err := l.engine.LoadCredentials(ctx, fresh, opts.Now)
 		if err != nil {
@@ -667,6 +684,21 @@ func (l *Lifecycle) nextApplySelection(d installstate.Document) (lifecycleApplyS
 
 func (l *Lifecycle) applyOwned(ctx context.Context, s *installstate.Snapshot, opts LifecycleOptions, secrets *retainedBootstrapSecrets) (*installstate.Snapshot, error) {
 	d := s.Document()
+	for _, key := range l.engine.rollbackRetirements(d) {
+		if r, _ := l.engine.inventory(d, key); r != nil {
+			// A retirement is a rank-three effect. Take the fresh behavioral
+			// matrix after the observational gates and before recording DELETE.
+			for _, gate := range []Checkpoint{ColdSafety, APIStopped, CRDsAvailable, RuntimeStopped, AdmissionEffective} {
+				if err := l.check(ctx, gate, s, opts); err != nil {
+					return s, err
+				}
+			}
+			return l.engine.delete(ctx, s, key, true)
+		}
+		if _, err := l.engine.access.Get(ctx, key); !apierrors.IsNotFound(err) {
+			return s, ErrOwnership
+		}
+	}
 	selection, selected, selectionErr := l.nextApplySelection(d)
 	if d.Mode != installstate.Install {
 		// Upgrade/rollback's rank>=3 action still owes the existing NEW full
@@ -762,8 +794,23 @@ func (l *Lifecycle) ensureSecrets(ctx context.Context, s *installstate.Snapshot,
 		}
 	}
 	if len(missing) == 0 {
-		err := l.secrets.VerifyRetained(ctx, s, opts.Activation.CAFile, opts.Now)
-		return s, true, err
+		if err := l.secrets.VerifyRetained(ctx, s, opts.Activation.CAFile, opts.Now); err != nil || d.Version != installpackage.JournalVersionV2 {
+			return s, true, err
+		}
+		for _, name := range []string{installrender.SaveHandoffAPISecret, installrender.SaveHandoffControllerSecret} {
+			if saveHandoffRoleRecorded(d, name) {
+				continue
+			}
+			c, err := l.engine.loadSaveHandoffCandidate(ctx, s, opts.Now)
+			if err != nil {
+				return s, false, err
+			}
+			// The workload's admission check has passed. Leave settlement to the
+			// next Step, which observes only this intent and its original UID.
+			next, err := l.engine.beginSaveHandoffCreate(ctx, l.secrets.access, s, c, name, opts.Now)
+			return next, false, err
+		}
+		return s, true, nil
 	}
 	if d.Mode != installstate.Install || d.ActivePackage != "" {
 		return s, false, ErrOwnership // never regenerate retained credentials
@@ -791,7 +838,7 @@ func deleteRank(k installstate.Key) int {
 	switch k.Kind {
 	case "Deployment":
 		return 0
-	case "Service":
+	case "Service", "NetworkPolicy":
 		return 1
 	case "RoleBinding", "ClusterRoleBinding":
 		return 2

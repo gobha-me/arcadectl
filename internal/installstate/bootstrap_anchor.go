@@ -13,7 +13,7 @@ import "context"
 // A pinned ACK UID alone is not proof that its Namespace shape was accepted.
 // As with EnsureNamespace, each receipt instance has a single workflow owner.
 func (r *BootstrapReceipt) PinnedAnchor(ctx context.Context) (Anchor, error) {
-	if r == nil || r.store == nil || ctx == nil || !r.plan.IsTrusted() || !receiptName.MatchString(r.name) {
+	if r == nil || r.store == nil || ctx == nil || !validBootstrapPlan(r.plan) || !receiptName.MatchString(r.name) {
 		return Anchor{}, ErrInvalid
 	}
 	if ctx.Err() != nil {

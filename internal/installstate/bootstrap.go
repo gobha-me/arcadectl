@@ -50,6 +50,11 @@ type bootstrapDocument struct {
 
 var receiptName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,111}$`)
 
+// Bootstrap binds the v1 journal, which requires an empty signed version claim.
+func validBootstrapPlan(plan *installrender.Plan) bool {
+	return plan.IsTrusted() && plan.JournalVersion() == ""
+}
+
 func PrepareBootstrap(store *privatefs.Store, name string, plan *installrender.Plan) (*BootstrapReceipt, error) {
 	return prepareBootstrap(store, name, plan, nil)
 }
@@ -64,7 +69,7 @@ func PrepareBootstrapWithBaseline(store *privatefs.Store, name string, plan *ins
 }
 
 func prepareBootstrap(store *privatefs.Store, name string, plan *installrender.Plan, baseline *installbaseline.Plan) (*BootstrapReceipt, error) {
-	if store == nil || !receiptName.MatchString(name) || !plan.IsTrusted() {
+	if store == nil || !receiptName.MatchString(name) || !validBootstrapPlan(plan) {
 		return nil, ErrInvalid
 	}
 	id, err := NewID()
@@ -101,7 +106,7 @@ func LoadBootstrapWithBaseline(store *privatefs.Store, name string, plan *instal
 }
 
 func loadBootstrap(store *privatefs.Store, name string, plan *installrender.Plan, baseline *installbaseline.Plan) (*BootstrapReceipt, error) {
-	if store == nil || !receiptName.MatchString(name) || !plan.IsTrusted() {
+	if store == nil || !receiptName.MatchString(name) || !validBootstrapPlan(plan) {
 		return nil, ErrInvalid
 	}
 	body, identity, err := store.Read(name, MaxBytes)
@@ -123,7 +128,7 @@ func encodeBootstrap(d bootstrapDocument, plan *installrender.Plan) ([]byte, err
 }
 
 func encodeBootstrapWithBaseline(d bootstrapDocument, plan *installrender.Plan, baseline *installbaseline.Plan) ([]byte, error) {
-	if !plan.IsTrusted() || d.Version != Version || !hexID.MatchString(d.InstallationID) || d.Namespace != plan.Namespace() || d.PackageSHA256 != plan.Digest() || d.ProfileID != plan.Profile().ID || d.NamespaceUID != "" && (!validIdentity(string(d.NamespaceUID)) || !d.CreateAttempted) {
+	if !validBootstrapPlan(plan) || d.Version != Version || !hexID.MatchString(d.InstallationID) || d.Namespace != plan.Namespace() || d.PackageSHA256 != plan.Digest() || d.ProfileID != plan.Profile().ID || d.NamespaceUID != "" && (!validIdentity(string(d.NamespaceUID)) || !d.CreateAttempted) {
 		return nil, ErrInvalid
 	}
 	if baseline != nil && (!baseline.IsTrusted() || baseline.Namespace() != d.Namespace || baseline.Profile() != d.ProfileID) {
@@ -189,7 +194,7 @@ func CreateResponseRejected(err error) bool {
 // namespace, retries a create, or authorizes runtime resources. A caller must
 // complete cluster/prerequisite/foreign-resource preflight BEFORE calling it.
 func (r *BootstrapReceipt) EnsureNamespace(ctx context.Context, namespaces NamespaceAccess) (*Snapshot, error) {
-	if r == nil || r.store == nil || !r.plan.IsTrusted() || namespaces == nil || reflect.ValueOf(namespaces).Kind() == reflect.Pointer && reflect.ValueOf(namespaces).IsNil() {
+	if r == nil || r.store == nil || !validBootstrapPlan(r.plan) || namespaces == nil || reflect.ValueOf(namespaces).Kind() == reflect.Pointer && reflect.ValueOf(namespaces).IsNil() {
 		return nil, ErrInvalid
 	}
 	if r.baseline != nil && (r.document.BaselineSHA256 != r.baseline.Digest() || r.document.BaselineVersion != installbaseline.Version) {

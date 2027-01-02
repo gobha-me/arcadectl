@@ -355,6 +355,9 @@ func TestLifecycleSupportedUpgradeAndExactPredecessorRollback(t *testing.T) {
 	v := newLifecycleFixturePlans(t, previous, target)
 	s := v.finish(t, v.f.snapshot)
 	original := s.Document().Resources
+	if len(original) != 40 {
+		t.Fatal("frozen journal must have exactly 38 public objects and two retained Secrets")
+	}
 	initialAPI, _ := v.f.engine.inventory(s.Document(), installstate.Key{APIVersion: "apps/v1", Kind: "Deployment", Namespace: previous.Namespace(), Name: "arcadectl-api"})
 	var err error
 	s, err = v.l.Begin(context.Background(), s, installstate.Upgrade, target.Digest(), v.opts)
@@ -371,6 +374,18 @@ func TestLifecycleSupportedUpgradeAndExactPredecessorRollback(t *testing.T) {
 	if s.Document().ActivePackage != target.Digest() || s.Document().PreviousPackage != previous.Digest() {
 		t.Fatal("upgrade did not record exact predecessor")
 	}
+	handoff := []installstate.Key{
+		{APIVersion: "v1", Kind: "Service", Namespace: target.Namespace(), Name: "arcadectl-save-handoff"},
+		{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy", Namespace: target.Namespace(), Name: "arcadectl-save-handoff"},
+	}
+	var handoffRows []installstate.Resource
+	for _, key := range handoff {
+		row, template := v.f.engine.inventory(s.Document(), key)
+		if row == nil || row.Retained || template == nil || template.MatchLive(v.f.access.objects[key], row.UID) != nil {
+			t.Fatalf("upgrade failed to record an original signed %s", key.Kind)
+		}
+		handoffRows = append(handoffRows, *row)
+	}
 	upgradedAPI, _ := v.f.engine.inventory(s.Document(), initialAPI.Key)
 	if upgradedAPI.UID == initialAPI.UID {
 		t.Fatal("API recreation reused original deleted UID")
@@ -382,6 +397,20 @@ func TestLifecycleSupportedUpgradeAndExactPredecessorRollback(t *testing.T) {
 	s = v.finish(t, s)
 	if s.Document().ActivePackage != previous.Digest() || s.Document().PreviousPackage != target.Digest() {
 		t.Fatal("rollback did not switch to exact authenticated predecessor")
+	}
+	if len(s.Document().Resources) != len(original) {
+		t.Fatal("rollback inventory differs in size from the exact predecessor")
+	}
+	for _, key := range handoff {
+		if v.f.access.objects[key] != nil {
+			t.Fatalf("rollback left the %s live", key.Kind)
+		}
+	}
+	withStragglers := s.Document()
+	withStragglers.Resources = append(withStragglers.Resources, handoffRows...)
+	installstate.SortResources(withStragglers.Resources)
+	if _, err := installstate.Encode(withStragglers, previous, target); !errors.Is(err, installstate.ErrInvalid) {
+		t.Fatal("completed predecessor journal accepted current-only network rows")
 	}
 	for _, r := range s.Document().Resources {
 		old := original[slices.IndexFunc(original, func(old installstate.Resource) bool { return old.Key == r.Key })]
@@ -563,7 +592,7 @@ func (v *lifecycleFixture) finish(t *testing.T, s *installstate.Snapshot) *insta
 func TestLifecycleFreshRetainUninstallAndSamePackageReinstall(t *testing.T) {
 	v := newLifecycleFixture(t)
 	s := v.finish(t, v.f.snapshot)
-	if !s.Document().Installed || len(s.Document().Resources) != 40 || v.private.writes != 2 {
+	if !s.Document().Installed || len(s.Document().Resources) != 42 || v.private.writes != 2 {
 		t.Fatal("fresh completion inventory")
 	}
 	var lastRank int
@@ -605,7 +634,7 @@ func TestLifecycleFreshRetainUninstallAndSamePackageReinstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	s = v.finish(t, s)
-	if !s.Document().Installed || len(s.Document().Resources) != 40 || v.private.writes != 2 {
+	if !s.Document().Installed || len(s.Document().Resources) != 42 || v.private.writes != 2 {
 		t.Fatal("reinstall regenerated private credentials")
 	}
 	for name, uid := range privateOriginal {

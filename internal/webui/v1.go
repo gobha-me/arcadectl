@@ -5,6 +5,7 @@ package webui
 
 import (
 	"cmp"
+	"context"
 	_ "embed"
 	"io"
 	"net"
@@ -33,7 +34,21 @@ type v1Server struct {
 	HasDetail                              bool
 }
 
+type saveListReader interface {
+	ReadSaveList(context.Context, string, string) (adminv1.SaveList, error)
+}
+
 type v1Page struct {
+	Saves                       *adminv1.SaveList
+	SaveDownloads               map[string]string
+	SaveRemovals                map[string]string
+	SaveUpload                  string
+	SaveRemovalRequiresStop     bool
+	SaveUploadRequiresStop      bool
+	SaveNotice                  string
+	SaveResult                  bool
+	Save                        string
+	SaveListUnavailable         bool
 	Title, Name                 string
 	Servers                     []v1Server
 	Server                      *v1Server
@@ -97,6 +112,33 @@ func (h *uiHandler) serverDetail(w http.ResponseWriter, r *http.Request, name st
 	page := v1Page{Title: server.Name, Server: &row}
 	if server.Game == defaultWebPreset.GameID && server.Name == name && etag != "" {
 		session := ensureFormSession(w, r)
+		if reader, ok := h.client.(saveListReader); ok {
+			list, err := reader.ReadSaveList(r.Context(), name, etag)
+			if err != nil {
+				page.SaveListUnavailable = true
+			} else {
+				page.Saves = &list
+				if _, ok := h.client.(saveDownloader); ok {
+					page.SaveDownloads = h.saveDownloadLinks(session, name, etag, list.Items)
+				}
+				stopped := server.DesiredState == "Stopped" && server.Phase == "Stopped" &&
+					server.Generation > 0 && server.ObservedGeneration == server.Generation
+				if _, ok := h.client.(saveRemover); ok && len(list.Items) > 0 {
+					if stopped {
+						page.SaveRemovals = h.saveRemovalForms(session, name, etag, list.Items)
+					} else {
+						page.SaveRemovalRequiresStop = true
+					}
+				}
+				if _, ok := h.client.(saveUploader); ok {
+					if stopped {
+						page.SaveUpload = h.newForm(session, uploadSaveAction, name, etag)
+					} else {
+						page.SaveUploadRequiresStop = true
+					}
+				}
+			}
+		}
 		switch server.DesiredState {
 		case "Stopped":
 			page.Start = h.newForm(session, "start", name, etag)

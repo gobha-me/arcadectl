@@ -589,6 +589,8 @@ func operationError(w http.ResponseWriter, status int, code, id string) {
 		suggestion = "Poll operationID or retry exactly the same request with the same Idempotency-Key."
 	case "idempotency_conflict":
 		suggestion = "Use the original request for this key, or a new key for a different operation."
+	case "save_requires_stopped_server":
+		suggestion = "Stop the server and wait for it to finish stopping before retrying."
 	case "precondition_required", "invalid_precondition", "precondition_failed":
 		suggestion = "Read the exact current resource ETag and submit a new intent with a new Idempotency-Key."
 	case "api_unavailable", "image_unavailable":

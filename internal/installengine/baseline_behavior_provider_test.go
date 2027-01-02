@@ -415,7 +415,7 @@ func testBaselineBehaviorWholeProviderSuite(t *testing.T, scenario string, proto
 	}
 	d.Revision++
 	seedBaselineAccessUnitDocument(t, f, d)
-	if precontroller && (d.Stage != installstate.Applying || d.Mode != installstate.Install || d.Installed || d.Pending != nil || len(d.Resources) != 37 || len(d.SecurityBaseline.Resources) != 12) {
+	if precontroller && (d.Stage != installstate.Applying || d.Mode != installstate.Install || d.Installed || d.Pending != nil || len(d.Resources) != 39 || len(d.SecurityBaseline.Resources) != 12) {
 		t.Fatal("synthetic pre-controller fixture lost its exact settled inventory")
 	}
 	if complete {
@@ -425,13 +425,14 @@ func testBaselineBehaviorWholeProviderSuite(t *testing.T, scenario string, proto
 			t.Fatal("real completed-state CAS refused synthetic original inventory")
 		}
 		d = f.snapshot.Document()
-		wantMode, wantPrevious := installstate.Install, ""
+		wantMode, wantPrevious, wantResources := installstate.Install, "", 42
 		if mode == "complete-upgrade" {
 			wantMode, wantPrevious = installstate.Upgrade, plans[1].Digest()
 		} else if mode == "complete-rollback" {
 			wantMode, wantPrevious = installstate.Rollback, plans[1].Digest()
+			wantResources = 40
 		}
-		if d.Stage != installstate.Complete || d.Mode != wantMode || !d.Installed || d.Pending != nil || len(d.Resources) != 40 || d.ActivePackage != f.plan.Digest() || d.TargetPackage != f.plan.Digest() || d.PreviousPackage != wantPrevious {
+		if d.Stage != installstate.Complete || d.Mode != wantMode || !d.Installed || d.Pending != nil || len(d.Resources) != wantResources || d.ActivePackage != f.plan.Digest() || d.TargetPackage != f.plan.Digest() || d.PreviousPackage != wantPrevious {
 			t.Fatal("provider fixture did not reach its exact genuine completed journal transition")
 		}
 	}

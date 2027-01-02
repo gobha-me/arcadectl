@@ -67,6 +67,20 @@ func (r *UIReader) Read(ctx context.Context, path string, out any) (string, erro
 	return etag, r.checkedError(err)
 }
 
+// ReadSaveList returns archive metadata through the same projected API credential.
+func (r *UIReader) ReadSaveList(ctx context.Context, server, etag string) (adminv1.SaveList, error) {
+	if !labelPattern.MatchString(server) || !validConditional("/v1/servers/{name}/saves", etag) {
+		return adminv1.SaveList{}, problem("invalid_request")
+	}
+	if err := r.acquire(ctx); err != nil {
+		return adminv1.SaveList{}, err
+	}
+	defer r.release()
+	var list adminv1.SaveList
+	_, err := r.client.read(ctx, "/v1/servers/"+server+"/saves", &list, Conditional{IfMatch: etag})
+	return list, r.checkedError(err)
+}
+
 // Submit exposes only the v1 UI mutations and never retries a submission.
 func (r *UIReader) Submit(ctx context.Context, path string, body []byte, key string, condition Conditional) (adminv1.Operation, error) {
 	route, ok := fixedRoute(http.MethodPost, path)

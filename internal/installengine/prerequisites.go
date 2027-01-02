@@ -184,6 +184,16 @@ func (p *ClusterPrerequisites) documentPermissionsWithBootstrap(d installstate.D
 			}
 		}
 	}
+	for _, key := range p.engine.rollbackRetirements(trial) {
+		if err := addPublic(key, "get"); err != nil {
+			return nil, err
+		}
+		if entry, _ := p.engine.inventory(d, key); entry != nil {
+			if err := addPublic(key, "delete"); err != nil {
+				return nil, err
+			}
+		}
+	}
 	for _, c := range proofCollections {
 		gv, _ := schema.ParseGroupVersion(c.gv)
 		ns := ""
@@ -215,7 +225,7 @@ func (p *ClusterPrerequisites) documentPermissionsWithBootstrap(d installstate.D
 	if mode != installstate.Uninstall {
 		permissions = append(permissions, proofPermission{authv1.SelfSubjectAccessReviewSpec{ResourceAttributes: &authv1.ResourceAttributes{Version: "v1", Resource: "pods", Subresource: "portforward", Namespace: d.Namespace, Verb: "create"}}, "PodPortForwardOptions"})
 	}
-	for _, gv := range proofGroups {
+	for _, gv := range prerequisiteDiscoveryGroups(permissions) {
 		path, _ := discoveryPath(gv)
 		permissions = append(permissions, proofPermission{spec: authv1.SelfSubjectAccessReviewSpec{NonResourceAttributes: &authv1.NonResourceAttributes{Path: path, Verb: "get"}}})
 	}
@@ -369,7 +379,7 @@ func (p *ClusterPrerequisites) verifyAccess(ctx context.Context, target *install
 	// Before CRDs exist, their resource authorization can be reviewed, but
 	// discovery must wait for CRDsAvailable; builtin APIs must already exist.
 	lists := map[string]*metav1.APIResourceList{}
-	for _, gv := range proofGroups {
+	for _, gv := range prerequisiteDiscoveryGroups(permissions) {
 		if gv == "arcade.gobha.me/v1alpha1" {
 			continue
 		}
@@ -391,6 +401,16 @@ func (p *ClusterPrerequisites) verifyAccess(ctx context.Context, target *install
 		}
 	}
 	return nil
+}
+
+func prerequisiteDiscoveryGroups(permissions []proofPermission) []string {
+	for _, permission := range permissions {
+		attrs := permission.spec.ResourceAttributes
+		if attrs != nil && (schema.GroupVersion{Group: attrs.Group, Version: attrs.Version}).String() == networkingGroup {
+			return append(slices.Clone(proofGroups), networkingGroup)
+		}
+	}
+	return proofGroups
 }
 
 func verifyInitialTLS(namespace string, options LifecycleOptions) error {

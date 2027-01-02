@@ -270,6 +270,37 @@ func TestManifestStrictCanonical(t *testing.T) {
 	}
 }
 
+func TestJournalVersionClaimStrictCanonical(t *testing.T) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(manifestFixture(t), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := fields["journalVersion"]; exists {
+		t.Fatal("default manifest contains a journal claim")
+	}
+	for _, invalid := range []string{`""`, `null`, `"v1"`, `"v3"`, `"V2"`, `"v2 "`, `2`, `true`, `["v2"]`} {
+		fields["journalVersion"] = json.RawMessage(invalid)
+		if _, err := ParseManifest(canonical(t, fields)); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("accepted invalid journal claim %s", invalid)
+		}
+	}
+	delete(fields, "journalVersion")
+	fields["JournalVersion"] = json.RawMessage(`"v2"`)
+	if _, err := ParseManifest(canonical(t, fields)); !errors.Is(err, ErrInvalid) {
+		t.Fatal("accepted a journal claim under an aliased field name")
+	}
+	metadata := fixtureMetadata()
+	metadata.JournalVersion = JournalVersionV2
+	body, err := Build(metadata, fixturePayloads())
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicate := bytes.Replace(body, []byte(`"journalVersion":"v2"`), []byte(`"journalVersion":"v2","journalVersion":"v2"`), 1)
+	if _, err := ParseManifest(duplicate); !errors.Is(err, ErrInvalid) {
+		t.Fatal("accepted a duplicated journal claim")
+	}
+}
+
 func TestSignVerifyAndDefensiveCloning(t *testing.T) {
 	manifest := manifestFixture(t)
 	key := fixtureKey()

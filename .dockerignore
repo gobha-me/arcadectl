@@ -5,6 +5,17 @@
 !api/**
 !cmd/**
 !internal/**
+!config/assets.go
+!config/api/*.yaml
+!config/api/deployment.yaml.tmpl
+!config/install/*.yaml
+!config/install/deployment.yaml.tmpl
+!config/rbac/*.yaml
+!config/legacy7dcbad/api/*.yaml
+!config/legacy7dcbad/api/deployment.yaml.tmpl
+!config/legacy7dcbad/install/*.yaml
+!config/legacy7dcbad/install/deployment.yaml.tmpl
+!config/legacy7dcbad/rbac/*.yaml
 !LICENSE
 !NOTICE
 !licenses/**

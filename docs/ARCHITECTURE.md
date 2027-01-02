@@ -190,6 +190,25 @@ proof has been completed for a real Factorio world on isolated CSI storage.
 The complete identity, idempotency, cancellation, retention, and state-machine
 contract is documented in [BACKUP_RESTORE.md](BACKUP_RESTORE.md).
 
+### Stopped-save boundary
+
+The controller verifies the requested GameServer UID and generation, its
+stopped desired state, zero game Deployment and ReplicaSet replicas, and
+the original retained filesystem claim and its bidirectionally bound CSI PV.
+Before worker launch, any Pod referencing the claim or any attachment for
+the PV blocks. During work, the exact Job-owned Pod can reference the claim.
+An attachment for the PV must then match that Pod's node and the pinned
+driver. Terminal or terminating Pods still count as consumers. The exact
+data-operation Lease fences starts and competing saves. Release requires
+the worker Job and Pod to be gone and the PV's attachment to be absent.
+
+The guarded HTTP routes and mounted-volume upload, managed download and
+managed removal are exercised together using synthetic files. The installed API
+and controller have separate identities. The API can create frozen
+ArcadeOperation requests for its existing actions. A save stream needs an
+authorized handoff to the controller and its mounted worker before these routes
+can be enabled in an installation.
+
 ## Extension test
 
 Every adapter runs the shared conformance suite. A second real game is accepted

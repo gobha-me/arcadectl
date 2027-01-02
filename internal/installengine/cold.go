@@ -139,7 +139,8 @@ func (c *ClusterCold) validateCold(ctx context.Context, request LifecycleCheck, 
 			s.Leases.Items[i] = normalizeLeaseTimes(s.Leases.Items[i])
 		}
 	}
-	if installsafety.ValidateCold(request.Target, s, r, request.Snapshot.Document().Resources, volumes, c.games) != nil {
+	d := request.Snapshot.Document()
+	if installsafety.ValidateCold(request.Target, s, r, d.Resources, volumes, c.games, c.prerequisites.engine.rollbackInventory(d)...) != nil {
 		return nil, ErrColdSafety
 	}
 	return volumes, nil

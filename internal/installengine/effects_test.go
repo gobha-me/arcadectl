@@ -43,11 +43,16 @@ func fixturePlanProfile(t testing.TB, namespace, profile string) *installrender.
 
 func fixturePlanImages(t testing.TB, namespace, profile string, images installpackage.Images) *installrender.Plan {
 	t.Helper()
+	return fixturePlanJournal(t, namespace, profile, images, "")
+}
+
+func fixturePlanJournal(t testing.TB, namespace, profile string, images installpackage.Images, version string) *installrender.Plan {
+	t.Helper()
 	payloads, crds, err := installrender.RenderPayloads(images, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := installpackage.Build(installpackage.Manifest{FormatVersion: installpackage.FormatVersion, RendererVersion: installpackage.RendererVersion, PackageVersion: "0.1.0-rc.1", SourceSHA: strings.Repeat("c", 40), SourceEpoch: 1, Images: images, Profiles: installrender.SupportedProfiles(false), Prerequisites: installrender.RequiredPrerequisites(), CRDs: crds}, payloads)
+	body, err := installpackage.Build(installpackage.Manifest{FormatVersion: installpackage.FormatVersion, RendererVersion: installpackage.RendererVersion, JournalVersion: version, PackageVersion: "0.1.0-rc.1", SourceSHA: strings.Repeat("c", 40), SourceEpoch: 1, Images: images, Profiles: installrender.SupportedProfiles(false), Prerequisites: installrender.RequiredPrerequisites(), CRDs: crds}, payloads)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +65,7 @@ func fixturePlanImages(t testing.TB, namespace, profile string, images installpa
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := installrender.Compile(pkg, namespace, profile)
+	plan, err := installrender.CompileForJournalVersion(pkg, namespace, profile, version)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,14 +211,17 @@ func newFixtureWithPlans(t *testing.T, installed bool, plans ...*installrender.P
 		doc.Resources = append(doc.Resources, installstate.Resource{Key: f.key, UID: o.GetUID(), TemplateSHA256: template.Hash(), Retained: false, Phase: template.Phase()})
 	}
 	installstate.SortResources(doc.Resources)
-	body, err := installstate.Encode(doc, f.plan)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if ns.Annotations == nil {
 		ns.Annotations = map[string]string{}
 	}
-	ns.Annotations[installstate.Annotation], ns.Annotations[installstate.BootstrapAnnotation] = string(body), doc.InstallationID
+	ns.Annotations[installstate.BootstrapAnnotation] = doc.InstallationID
+	if f.plan.JournalVersion() == "" {
+		body, err := installstate.Encode(doc, f.plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ns.Annotations[installstate.Annotation] = string(body)
+	}
 	// This namespace-only journal seam uses GET/UPDATE, not SSA. Defaults,
 	// original UID/RV conflicts, increments and defensive copies are supplied
 	// explicitly below. The managed-field fake rebuilds the entire Kubernetes
@@ -244,7 +252,27 @@ func newFixtureWithPlans(t *testing.T, installed bool, plans ...*installrender.P
 		return true, candidate.DeepCopy(), nil
 	})
 	f.access = &fixtureAccess{t: t, namespace: f.plan.Namespace(), client: client, objects: objects}
-	f.store, err = installstate.New(client.CoreV1().Namespaces(), plans...)
+	anchor := installstate.Anchor{Namespace: ns.Name, UID: ns.UID, InstallationID: doc.InstallationID}
+	if version := f.plan.JournalVersion(); version != "" {
+		if installed {
+			t.Fatal("v2 fixture requires a fresh installation")
+		}
+		f.store, err = installstate.NewWithHandoffPlan(client.CoreV1().Namespaces(), f.plan, plans...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc.Version, doc.Stage = version, installstate.Preparing
+		bound, err := f.store.Bind(t.Context(), anchor, doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc.Stage, doc.Revision = installstate.Applying, doc.Revision+1
+		if _, err := f.store.Commit(t.Context(), bound, doc); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		f.store, err = installstate.New(client.CoreV1().Namespaces(), plans...)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +290,7 @@ func newFixtureWithPlans(t *testing.T, installed bool, plans ...*installrender.P
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.snapshot, err = f.store.Load(context.Background(), installstate.Anchor{Namespace: ns.Name, UID: ns.UID, InstallationID: doc.InstallationID})
+	f.snapshot, err = f.store.Load(context.Background(), anchor)
 	if err != nil {
 		t.Fatal(err)
 	}

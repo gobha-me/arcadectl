@@ -18,24 +18,25 @@ import (
 // or effect capability is memoized. Load still performs its fresh GET and
 // safeNamespace checks, and observe still checks the original document anchor.
 type journalDecodeCache struct {
-	mu       sync.Mutex
-	plans    []*installrender.Plan
-	baseline *installbaseline.Plan
-	body     []byte
-	document Document
+	mu          sync.Mutex
+	plans       []*installrender.Plan
+	baseline    *installbaseline.Plan
+	handoffPlan *installrender.Plan
+	body        []byte
+	document    Document
 }
 
 func (s *Store) decodeJournal(body []byte, anchor Anchor) (Document, error) {
 	c := &s.decoded
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	hit := c.body != nil && c.baseline == s.baseline && slices.Equal(c.plans, s.plans) && bytes.Equal(c.body, body)
+	hit := c.body != nil && c.baseline == s.baseline && c.handoffPlan == s.handoffPlan && slices.Equal(c.plans, s.plans) && bytes.Equal(c.body, body)
 	document := c.document
 	if !hit {
 		// Clear on every miss; refusals never fill or retain an entry.
-		c.body, c.document, c.plans, c.baseline = nil, Document{}, nil, nil
+		c.body, c.document, c.plans, c.baseline, c.handoffPlan = nil, Document{}, nil, nil, nil
 		var err error
-		document, err = DecodeWithBaseline(body, s.baseline, s.plans...)
+		document, err = decodeJournal(body, s.baseline, s.plans, s.handoffPlan)
 		if err != nil {
 			return Document{}, err
 		}
@@ -43,12 +44,12 @@ func (s *Store) decodeJournal(body []byte, anchor Anchor) (Document, error) {
 	// An original anchor must still match on hits, and a mismatched decoded
 	// document must never populate the pure cache for another observation.
 	if document.NamespaceUID != anchor.UID || document.Namespace != anchor.Namespace || document.InstallationID != anchor.InstallationID {
-		c.body, c.document, c.plans, c.baseline = nil, Document{}, nil, nil
+		c.body, c.document, c.plans, c.baseline, c.handoffPlan = nil, Document{}, nil, nil, nil
 		return Document{}, ErrOwnership
 	}
 	if !hit {
 		c.body, c.document = bytes.Clone(body), document
-		c.plans, c.baseline = slices.Clone(s.plans), s.baseline
+		c.plans, c.baseline, c.handoffPlan = slices.Clone(s.plans), s.baseline, s.handoffPlan
 	}
 	return cloneDocument(document), nil
 }

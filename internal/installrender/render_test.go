@@ -112,7 +112,7 @@ func TestNamespacePlanConsistentAndDefensive(t *testing.T) {
 			t.Fatal("wrong plan identity")
 		}
 		resources := plan.Resources()
-		if len(resources) != 38 {
+		if len(resources) != 40 {
 			t.Fatalf("resources=%d", len(resources))
 		}
 		retained := 0
@@ -331,6 +331,23 @@ func TestCompileRejectsUnsupportedDeclarations(t *testing.T) {
 		t.Fatal("uncertified predecessor profile accepted")
 	}
 }
+
+func TestCompileJournalVersionRequiresVerifiedCurrentClaim(t *testing.T) {
+	const version = installpackage.JournalVersionV2
+	if _, err := CompileForJournalVersion(&installpackage.VerifiedPackage{}, DefaultNamespace, Profile137, version); !errors.Is(err, installpackage.ErrUnverified) {
+		t.Fatal("compiled a journal selection without a verified package")
+	}
+	metadata, payloads := fixture(t, false)
+	if _, err := CompileForJournalVersion(authenticated(t, metadata, payloads), DefaultNamespace, Profile137, version); !errors.Is(err, ErrInvalid) {
+		t.Fatal("selected v2 for an unclaimed package")
+	}
+	metadata, payloads = fixture(t, true)
+	metadata.JournalVersion = version
+	if _, err := CompileForJournalVersion(authenticated(t, metadata, payloads), DefaultNamespace, Profile137, version); !errors.Is(err, ErrInvalid) {
+		t.Fatal("compiled a signed claim for the frozen predecessor")
+	}
+}
+
 func TestRenderRejectsInvalidImages(t *testing.T) {
 	metadata, _ := fixture(t, false)
 	for _, image := range []string{"mutable:latest", "example.invalid/x@sha256:" + strings.Repeat("0", 64), "x\nkind: Secret", strings.Repeat("a", 513)} {

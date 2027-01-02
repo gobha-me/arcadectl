@@ -44,7 +44,7 @@ func (e *Engine) prepareRetiredLeafDelete(ctx context.Context, s *installstate.S
 	}
 	p := d.Pending
 	r, template := e.inventory(d, p.Key)
-	if !deletionAllowed(d, r, template) || r.UID != p.BeforeUID || r.TemplateSHA256 != p.BeforeSHA256 {
+	if !e.deletionAllowed(d, r, template) || r.UID != p.BeforeUID || r.TemplateSHA256 != p.BeforeSHA256 {
 		return ErrOwnership
 	}
 	witness, err := e.openRetirementEvidence(d)

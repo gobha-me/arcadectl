@@ -258,6 +258,10 @@ func fixedRoute(method, path string) (adminv1.Route, bool) {
 		return adminv1.Route{}, false
 	}
 	parts := strings.Split(path, "/")
+	if method == http.MethodGet && len(parts) == 5 && parts[2] == "servers" &&
+		labelPattern.MatchString(parts[3]) && parts[4] == "saves" {
+		return adminv1.Route{Method: http.MethodGet, Path: "/v1/servers/{name}/saves", ResponseSchema: "SaveList"}, true
+	}
 	for _, route := range adminv1.Routes() {
 		want := strings.Split(route.Path, "/")
 		if route.Method != method || len(want) != len(parts) {
@@ -298,11 +302,15 @@ func responseLimit(schema string) int64 {
 	}
 }
 func (c *Client) Read(ctx context.Context, path string, out any) (string, error) {
+	return c.read(ctx, path, out, Conditional{})
+}
+
+func (c *Client) read(ctx context.Context, path string, out any, condition Conditional) (string, error) {
 	route, ok := fixedRoute("GET", path)
 	if !ok || !destinationMatches(route.ResponseSchema, out) {
 		return "", problem("invalid_request")
 	}
-	status, header, body, e := c.request(ctx, "GET", path, nil, "", Conditional{}, responseLimit(route.ResponseSchema), false)
+	status, header, body, e := c.request(ctx, "GET", path, nil, "", condition, responseLimit(route.ResponseSchema), false)
 	if e != nil {
 		if c.uiCredential && status == http.StatusUnauthorized {
 			return "", &Error{Code: "unauthenticated", HTTPStatus: status}
@@ -311,6 +319,12 @@ func (c *Client) Read(ctx context.Context, path string, out any) (string, error)
 	}
 	if status != 200 {
 		return "", responseError(status, body, "", false)
+	}
+	if condition.IfMatch != "" {
+		values := header.Values(adminv1.SaveServerETagHeader)
+		if len(values) != 1 || values[0] != condition.IfMatch {
+			return "", problem("invalid_response")
+		}
 	}
 	if e := decodeResponse(body, out); e != nil {
 		return "", e
@@ -408,24 +422,75 @@ func (c uiExpiryConn) Write(data []byte) (int, error) {
 }
 
 func (c *Client) request(ctx context.Context, method, path string, body []byte, key string, condition Conditional, max int64, mutation bool) (int, http.Header, []byte, error) {
+	var content *requestContent
+	if body != nil {
+		content = &requestContent{reader: io.NopCloser(bytes.NewReader(body)), length: int64(len(body)), mediaType: "application/json"}
+	}
+	return c.requestWithContent(ctx, method, path, content, key, condition, max, mutation)
+}
+
+type requestContent struct {
+	reader    io.ReadCloser
+	length    int64
+	mediaType string
+}
+
+func (c *Client) requestWithContent(ctx context.Context, method, path string, body *requestContent, key string, condition Conditional, max int64, mutation bool) (int, http.Header, []byte, error) {
+	var status int
+	var header http.Header
+	var data []byte
+	err := c.withResponse(ctx, method, path, "application/json", body, key, condition, mutation,
+		func(response *http.Response, token string) error {
+			status = response.StatusCode
+			if response.Header.Get("Content-Encoding") != "" {
+				return &Error{Code: "invalid_response", Ambiguous: mutation}
+			}
+			media, _, e := mime.ParseMediaType(response.Header.Get("Content-Type"))
+			if e != nil || media != "application/json" {
+				return &Error{Code: "invalid_response", Ambiguous: mutation}
+			}
+			contents, e := io.ReadAll(io.LimitReader(response.Body, max+1))
+			if e != nil && requestInterrupted(e) {
+				return requestFailure(e, mutation)
+			}
+			if e != nil || int64(len(contents)) > max {
+				code := "invalid_response"
+				if int64(len(contents)) > max {
+					code = "response_too_large"
+				}
+				return &Error{Code: code, Ambiguous: mutation}
+			}
+			if credentialReflection(contents, token) {
+				return &Error{Code: "invalid_response", Ambiguous: mutation}
+			}
+			header, data = response.Header, contents
+			return nil
+		})
+	return status, header, data, err
+}
+
+// withResponse keeps the verified transport and its deadlines alive through use.
+func (c *Client) withResponse(ctx context.Context, method, path, accept string, body *requestContent, key string,
+	condition Conditional, mutation bool, use func(*http.Response, string) error,
+) error {
 	if c == nil || ctx == nil {
-		return 0, nil, nil, problem("invalid_request")
+		return problem("invalid_request")
 	}
 	if e := ctx.Err(); e != nil {
 		// No transport was started, so even a mutation is known not submitted.
-		return 0, nil, nil, requestFailure(e, false)
+		return requestFailure(e, false)
 	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return 0, nil, nil, problem("context_unavailable")
+		return problem("context_unavailable")
 	}
 	// A projected UI bearer has no local expiry until its identity is verified.
 	bootstrap := c.uiCredential && c.credential.ExpiresAt.IsZero() &&
 		!mutation && method == http.MethodGet && path == "/v1/auth/self"
 	if !bootstrap && !c.now().Before(c.credential.ExpiresAt) {
 		c.mu.Unlock()
-		return 0, nil, nil, problem("credential_expired")
+		return problem("credential_expired")
 	}
 	token, config, roots, dial, peerSHA256 := c.credential.Token, c.config, c.roots, c.dial, c.peerSHA256
 	now := c.now
@@ -472,22 +537,27 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 		}
 	}
 	defer transport.CloseIdleConnections()
-	httpClient := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	httpClient := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	var reader io.Reader
 	if body != nil {
-		reader = io.NopCloser(bytes.NewReader(body))
+		reader = body.reader
+		// An HTTP/1 write can wait on the source even after its socket is closed.
+		stop := context.AfterFunc(ctx, func() { _ = body.reader.Close() })
+		defer stop()
 	}
 	request, e := http.NewRequestWithContext(ctx, method, config.APIOrigin+path, reader)
 	if e != nil {
-		return 0, nil, nil, problem("invalid_request")
+		return problem("invalid_request")
 	}
 	request.GetBody = nil
 	request.Close = true
 	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Accept", accept)
 	if body != nil {
-		request.Header.Set("Content-Type", "application/json")
-		request.ContentLength = int64(len(body))
+		request.Header.Set("Content-Type", body.mediaType)
+		request.ContentLength = body.length
 	}
 	if key != "" {
 		request.Header.Set("Idempotency-Key", key)
@@ -500,33 +570,12 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 	response, e := httpClient.Do(request)
 	if e != nil {
 		if !requestExpiry.IsZero() && !now().Before(requestExpiry) {
-			return 0, nil, nil, &Error{Code: "credential_expired", Ambiguous: mutation}
+			return &Error{Code: "credential_expired", Ambiguous: mutation}
 		}
-		return 0, nil, nil, requestFailure(e, mutation)
+		return requestFailure(e, mutation)
 	}
 	defer response.Body.Close()
-	if response.Header.Get("Content-Encoding") != "" {
-		return response.StatusCode, nil, nil, &Error{Code: "invalid_response", Ambiguous: mutation}
-	}
-	media, _, e := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	if e != nil || media != "application/json" {
-		return response.StatusCode, nil, nil, &Error{Code: "invalid_response", Ambiguous: mutation}
-	}
-	contents, e := io.ReadAll(io.LimitReader(response.Body, max+1))
-	if e != nil && requestInterrupted(e) {
-		return response.StatusCode, nil, nil, requestFailure(e, mutation)
-	}
-	if e != nil || int64(len(contents)) > max {
-		code := "invalid_response"
-		if int64(len(contents)) > max {
-			code = "response_too_large"
-		}
-		return response.StatusCode, nil, nil, &Error{Code: code, Ambiguous: mutation}
-	}
-	if credentialReflection(contents, token) {
-		return response.StatusCode, nil, nil, &Error{Code: "invalid_response", Ambiguous: mutation}
-	}
-	return response.StatusCode, response.Header, contents, nil
+	return use(response, token)
 }
 
 func requestInterrupted(err error) bool {

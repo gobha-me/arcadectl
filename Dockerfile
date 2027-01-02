@@ -19,6 +19,7 @@ COPY go.mod go.sum ./
 COPY hack/download-go-modules.sh /src/download-go-modules.sh
 RUN /bin/sh /src/download-go-modules.sh
 COPY api ./api
+COPY config ./config
 COPY cmd ./cmd
 COPY internal ./internal
 COPY LICENSE NOTICE ./

@@ -126,6 +126,26 @@ type ServerList struct {
 	Version string   `json:"version"`
 	Items   []Server `json:"items"`
 }
+type SaveListItem struct {
+	Name  string `json:"name"`
+	Bytes int64  `json:"bytes"`
+}
+
+// SaveServerETagHeader confirms the server identity of a pinned save snapshot.
+const SaveServerETagHeader = "X-Arcadectl-Server-ETag"
+
+type SaveList struct {
+	Version string         `json:"version"`
+	Items   []SaveListItem `json:"items"`
+}
+type SaveUploadAccepted struct {
+	Version     string `json:"version"`
+	OperationID string `json:"operationID"`
+}
+type SaveRemovalAccepted struct {
+	Version     string `json:"version"`
+	OperationID string `json:"operationID"`
+}
 type OperationChild struct {
 	Kind       string `json:"kind"`
 	Name       string `json:"name"`

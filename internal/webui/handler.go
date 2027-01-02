@@ -66,9 +66,21 @@ func (h *uiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	path := r.URL.EscapedPath()
+	if path == "/actions/"+uploadSaveAction {
+		if allowMethod(w, r, http.MethodPost) {
+			h.uploadSave(w, r)
+		}
+		return
+	}
 	if action := strings.TrimPrefix(path, "/actions/"); action != path && validAction(action) {
 		if allowMethod(w, r, http.MethodPost) {
 			h.mutate(w, r, action)
+		}
+		return
+	}
+	if token, ok := strings.CutPrefix(path, "/downloads/"); ok {
+		if allowMethod(w, r, http.MethodGet) {
+			h.downloadSave(w, r, token)
 		}
 		return
 	}

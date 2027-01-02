@@ -42,6 +42,38 @@
 <button>Delete server and keep world</button>
 </form>
 </section>{{end}}
+{{if or .Saves .SaveListUnavailable}}<section aria-labelledby="save-list-heading">
+<h2 id="save-list-heading">Saves</h2>
+{{if .SaveListUnavailable}}<p>Save list is temporarily unavailable.</p>
+{{else if .Saves.Items}}<ul>
+{{range .Saves.Items}}{{$save := .Name}}<li>{{.Name}} ({{.Bytes}} bytes){{with index $.SaveDownloads .Name}} <a href="{{.}}" aria-label="Download {{$save}}">Download</a>{{end}}
+{{with index $.SaveRemovals .Name}}<form method="post" action="/actions/remove-save">
+<input type="hidden" name="form" value="{{.}}">
+<label>Type {{$save}} to confirm <input name="confirm" required maxlength="127" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+<button>Remove {{$save}}</button>
+</form>{{end}}
+</li>{{end}}
+</ul>{{else}}<p>No saves found.</p>{{end}}
+{{if and .SaveRemovalRequiresStop .SaveUploadRequiresStop}}<p>Stop this server before uploading or removing a save.</p>
+{{else if .SaveRemovalRequiresStop}}<p>Stop this server before removing a save.</p>
+{{else if .SaveUploadRequiresStop}}<p>Stop this server before uploading a save.</p>{{end}}
+{{if .SaveUpload}}<form method="post" action="/actions/upload-save" enctype="multipart/form-data">
+<input type="hidden" name="form" value="{{.SaveUpload}}">
+<label for="save-archive">ZIP save (up to 250 MiB)</label>
+<input id="save-archive" type="file" name="archive" required accept=".zip,application/zip">
+<button>Upload save</button>
+</form>{{end}}
+</section>{{end}}
+{{else if .SaveResult}}
+{{with .SaveNotice}}<p>{{.}}</p>{{end}}
+{{if .Retry}}<p>Removal could not be confirmed. Record the operation ID and check the save list before retrying.</p>
+<form method="post" action="/actions/remove-save">
+<input type="hidden" name="form" value="{{.Retry}}">
+<label>Type {{.Save}} to confirm <input name="confirm" required maxlength="127" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+<button>Retry removal</button>
+</form>{{end}}
+<p>Operation <code>{{.Receipt}}</code></p>
+<p><a href="/servers/{{.Name}}">Back to server</a></p>
 {{else if .Operation}}
 {{with .Operation}}
 <p><code>{{.OperationID}}</code></p>

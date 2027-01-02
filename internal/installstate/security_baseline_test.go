@@ -260,6 +260,39 @@ func TestBaselineNamespaceCASCorrelatesLostResponseWithoutRetry(t *testing.T) {
 	}
 }
 
+func TestBaselineStoreOwnsPinnedPlan(t *testing.T) {
+	plan := testPlan(t)
+	baseline := baselinePlan(t, plan, 1)
+	initial := initialDocument(plan)
+	initial.SecurityBaseline, _ = PinnedSecurityBaseline(baseline)
+	body := historicalJournalEncoding(t, initial)
+	anchor := Anchor{initial.Namespace, initial.NamespaceUID, initial.InstallationID}
+	server := &namespaceServer{live: testNamespace(plan, initial)}
+	server.live.Annotations[Annotation] = string(body)
+	namespaces := server.client().CoreV1().Namespaces()
+	warm, err := NewWithBaseline(namespaces, baseline, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cold, err := NewWithBaseline(namespaces, baseline, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := warm.Load(t.Context(), anchor); err != nil {
+		t.Fatal(err)
+	}
+	*baseline = *baselinePlan(t, plan, 2)
+	for _, store := range []*Store{warm, cold} {
+		snapshot, err := store.Load(t.Context(), anchor)
+		if err != nil || !snapshot.MatchesJournalBytes(body) || !reflect.DeepEqual(snapshot.Document(), initial) {
+			t.Fatalf("Load changed the owned baseline journal: %v", err)
+		}
+		if store.BaselineDigest() != initial.SecurityBaseline.ArtifactDigest {
+			t.Error("Store lost the original baseline digest")
+		}
+	}
+}
+
 func TestBaselineRecoveryPreservesPendingIntent(t *testing.T) {
 	plan := testPlan(t)
 	baseline := baselinePlan(t, plan, 1)

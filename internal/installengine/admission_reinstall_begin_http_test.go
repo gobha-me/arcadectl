@@ -64,6 +64,7 @@ var reinstallHTTPResources = []reinstallHTTPResource{
 	{"v1", "Namespace", "namespaces", false},
 	{"v1", "ServiceAccount", "serviceaccounts", true},
 	{"v1", "Service", "services", true},
+	{"networking.k8s.io/v1", "NetworkPolicy", "networkpolicies", true},
 	{"rbac.authorization.k8s.io/v1", "Role", "roles", true},
 	{"rbac.authorization.k8s.io/v1", "RoleBinding", "rolebindings", true},
 	{"rbac.authorization.k8s.io/v1", "ClusterRole", "clusterroles", false},
@@ -94,7 +95,7 @@ func testAdmissionReinstallActualBeginHTTPS(t *testing.T, scenario string) {
 	if err != nil {
 		t.Fatal("opening original retirement receipt unavailable")
 	}
-	groups := []string{"v1", "apps/v1", "batch/v1", "coordination.k8s.io/v1", "discovery.k8s.io/v1", "storage.k8s.io/v1", "rbac.authorization.k8s.io/v1", "apiextensions.k8s.io/v1", "admissionregistration.k8s.io/v1", "authorization.k8s.io/v1", "arcade.gobha.me/v1alpha1"}
+	groups := []string{"v1", "apps/v1", "batch/v1", "coordination.k8s.io/v1", "discovery.k8s.io/v1", "storage.k8s.io/v1", "rbac.authorization.k8s.io/v1", "apiextensions.k8s.io/v1", "admissionregistration.k8s.io/v1", "authorization.k8s.io/v1", "arcade.gobha.me/v1alpha1", "networking.k8s.io/v1"}
 	allowed := map[string]bool{}
 	seen, required := map[string]int{}, map[string]int{}
 	add := func(spec authv1.SelfSubjectAccessReviewSpec) {

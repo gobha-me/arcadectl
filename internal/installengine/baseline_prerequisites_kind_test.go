@@ -248,7 +248,12 @@ func testKindBaselineNative(t *testing.T, precontroller bool) {
 			// Keep the earlier incomplete-inventory refusal as an independent
 			// control. This smaller component deliberately has no fixture archive;
 			// its success cannot explain the exact signed CLI's archive-era failure.
-			prerequisites, services := 0, 0
+			prerequisites := 0
+			network := map[installstate.Key]bool{
+				{APIVersion: "v1", Kind: "Service", Namespace: plan.Namespace(), Name: "arcadectl-api"}:                                  true,
+				{APIVersion: "v1", Kind: "Service", Namespace: plan.Namespace(), Name: "arcadectl-save-handoff"}:                         true,
+				{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy", Namespace: plan.Namespace(), Name: "arcadectl-save-handoff"}: true,
+			}
 			for index, key := range lifecycle.ordered(snapshot.Document()) {
 				if key.Kind == "Deployment" {
 					continue // no controller or API process is allowed to start
@@ -256,8 +261,8 @@ func testKindBaselineNative(t *testing.T, precontroller bool) {
 				prerequisite := baselinePrerequisiteKey(key, plan.Namespace())
 				if prerequisite {
 					prerequisites++
-				} else if key.APIVersion == "v1" && key.Kind == "Service" && key.Name == "arcadectl-api" {
-					services++
+				} else if network[key] {
+					delete(network, key)
 				} else {
 					t.Fatal("native pre-controller component encountered an unreviewed effect")
 				}
@@ -270,7 +275,7 @@ func testKindBaselineNative(t *testing.T, precontroller bool) {
 				if prerequisite {
 					next, applyErr = engine.applyPrerequisite(attempt, snapshot, key, plan.Digest())
 				} else {
-					// The Service uses ordinary Apply's complete runtime guard,
+					// Network resources use ordinary Apply's complete runtime guard,
 					// never the private nonexecuting bootstrap CREATE protocol.
 					next, applyErr = engine.Apply(attempt, snapshot, key, plan.Digest(), false)
 				}
@@ -313,7 +318,7 @@ func testKindBaselineNative(t *testing.T, precontroller bool) {
 					t.Fatal("native pre-controller original identity or settlement unproved")
 				}
 			}
-			if prerequisites != 33 || services != 1 || len(snapshot.Document().Resources) != 35 {
+			if prerequisites != 33 || len(network) != 0 || len(snapshot.Document().Resources) != 37 {
 				t.Fatal("native pre-controller public inventory coverage changed")
 			}
 			for index := 0; index < 2; index++ {
@@ -353,8 +358,8 @@ func testKindBaselineNative(t *testing.T, precontroller bool) {
 				}
 			}
 			document := snapshot.Document()
-			if document.Stage != installstate.Applying || document.Revision != 100 || document.Pending != nil || document.Installed || len(document.Resources) != 37 || document.SecurityBaseline.Stage != installstate.BaselineVerified || document.SecurityBaseline.Pending != nil || len(document.SecurityBaseline.Resources) != 12 {
-				t.Fatal("native pre-controller original journal did not reach the exact 37-entry Applying boundary")
+			if document.Stage != installstate.Applying || document.Revision != 104 || document.Pending != nil || document.Installed || len(document.Resources) != 39 || document.SecurityBaseline.Stage != installstate.BaselineVerified || document.SecurityBaseline.Pending != nil || len(document.SecurityBaseline.Resources) != 12 {
+				t.Fatal("native pre-controller original journal did not reach the exact 39-entry Applying boundary")
 			}
 			observer, err = NewClusterSecurityBaseline(engine, access)
 			if err != nil {

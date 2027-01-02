@@ -341,7 +341,8 @@ func freezeCredentials(c *rest.Config) error {
 func resourcePath(key installstate.Key, collection bool) (string, error) {
 	resources := map[string]string{
 		"v1/Namespace": "namespaces", "v1/ServiceAccount": "serviceaccounts", "v1/Service": "services",
-		"apps/v1/Deployment": "deployments", "rbac.authorization.k8s.io/v1/Role": "roles",
+		"networking.k8s.io/v1/NetworkPolicy": "networkpolicies",
+		"apps/v1/Deployment":                 "deployments", "rbac.authorization.k8s.io/v1/Role": "roles",
 		"rbac.authorization.k8s.io/v1/RoleBinding": "rolebindings", "rbac.authorization.k8s.io/v1/ClusterRole": "clusterroles",
 		"rbac.authorization.k8s.io/v1/ClusterRoleBinding":                  "clusterrolebindings",
 		"apiextensions.k8s.io/v1/CustomResourceDefinition":                 "customresourcedefinitions",

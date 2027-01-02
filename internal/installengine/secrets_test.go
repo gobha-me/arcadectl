@@ -79,6 +79,7 @@ type fakePrivateSecrets struct {
 	f               *fixture
 	objects         map[string]*corev1.Secret
 	writes, dryRuns int
+	beforeWrite     func(*installstate.Snapshot, *corev1.Secret)
 	write           func(*corev1.Secret) (*corev1.Secret, error)
 	get             func(string) error
 	dry             func(*corev1.Secret) *corev1.Secret
@@ -99,8 +100,12 @@ func (a *fakePrivateSecrets) Get(_ context.Context, namespace, name string) (*co
 	return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, name)
 }
 func (a *fakePrivateSecrets) Create(ctx context.Context, o *corev1.Secret, dry bool) (*corev1.Secret, error) {
+	resource := schema.GroupResource{Resource: "secrets"}
 	if dry {
 		a.dryRuns++
+		if a.objects[o.Name] != nil {
+			return nil, apierrors.NewAlreadyExists(resource, o.Name)
+		}
 		if a.dry != nil {
 			return a.dry(o.DeepCopy()), nil
 		}
@@ -115,12 +120,19 @@ func (a *fakePrivateSecrets) Create(ctx context.Context, o *corev1.Secret, dry b
 	if p == nil || p.Action != installstate.Create || p.Key != secretKey(o.Namespace, o.Name) || p.CreateNonce != o.Annotations[installstate.MutationAnnotation] || p.AfterSHA256 != "" {
 		a.f.access.t.Fatal("private effect without exact public intent")
 	}
-	// Check standard private output exists BEFORE effect, without printing it.
-	if _, _, err := a.f.engine.files.Read("admin-client-"+s.Anchor().InstallationID+".json", 4096); err != nil {
-		a.f.access.t.Fatal("private client not saved")
+	if a.beforeWrite != nil {
+		a.beforeWrite(s, o)
+	} else {
+		// Check standard private output exists BEFORE effect, without printing it.
+		if _, _, err := a.f.engine.files.Read("admin-client-"+s.Anchor().InstallationID+".json", 4096); err != nil {
+			a.f.access.t.Fatal("private client not saved")
+		}
+		if _, _, err := a.f.engine.files.Read("api-ca-"+s.Anchor().InstallationID+".pem", 65536); err != nil {
+			a.f.access.t.Fatal("CA output not saved")
+		}
 	}
-	if _, _, err := a.f.engine.files.Read("api-ca-"+s.Anchor().InstallationID+".pem", 65536); err != nil {
-		a.f.access.t.Fatal("CA output not saved")
+	if a.objects[o.Name] != nil {
+		return nil, apierrors.NewAlreadyExists(resource, o.Name)
 	}
 	if a.write != nil {
 		return a.write(o.DeepCopy())

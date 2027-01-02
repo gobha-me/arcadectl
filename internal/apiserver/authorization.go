@@ -20,6 +20,10 @@ const (
 	ActionAuthSelf            Action = "auth.self"
 	ActionServerRead          Action = "server.read"
 	ActionOperationRead       Action = "operation.read"
+	ActionSaveList            Action = "save.list"
+	ActionSaveDownload        Action = "save.download"
+	ActionSaveUpload          Action = "save.upload"
+	ActionSaveRemove          Action = "save.remove"
 	ActionServerCreate        Action = "server.create"
 	ActionServerConfigure     Action = "server.configure"
 	ActionServerStart         Action = "server.start"
@@ -57,7 +61,7 @@ func (AdministratorAuthorizer) Authorize(_ context.Context, principal adminauth.
 }
 
 func isReadAction(action Action) bool {
-	return action == ActionAuthSelf || action == ActionServerRead || action == ActionOperationRead
+	return action == ActionAuthSelf || action == ActionServerRead || action == ActionOperationRead || action == ActionSaveList || action == ActionSaveDownload
 }
 
 func isMutationAction(action Action) bool {
@@ -65,7 +69,7 @@ func isMutationAction(action Action) bool {
 	case ActionServerCreate, ActionServerConfigure, ActionServerStart, ActionServerStop,
 		ActionServerRestart, ActionServerUpdate, ActionWorldBackup, ActionWorldRestore,
 		ActionServerDecommission, ActionWorldDestroyPreview, ActionWorldDestroyConfirm,
-		ActionWorldDestroyCancel:
+		ActionWorldDestroyCancel, ActionSaveUpload, ActionSaveRemove:
 		return true
 	default:
 		return false
