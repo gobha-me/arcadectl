@@ -53,6 +53,12 @@ the rendered server settings under `/factorio` and replaces itself with Factorio
 which receives SIGTERM directly and has 120 seconds to save and exit. The Pod needs
 outbound HTTPS to Wube's download endpoint and the HTTPS hosts it redirects to.
 
+### Known v1 restart limit
+
+Every server start downloads Factorio again. A restart fails while Wube's
+download service or one of its HTTPS redirect destinations is unreachable,
+even if the saved world is intact.
+
 ### Save versions
 
 Moving a Factorio 2.0 save to 2.1.28 is a one-way upgrade. Factorio 2.0 cannot
