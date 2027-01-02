@@ -137,7 +137,8 @@ of any required evidence outside that CI workflow.
 
 The publishing job checks the exact Linux x86-64 headless checksum entry
 against [Wube's official list](https://factorio.com/download/sha256sums/). It
-builds once, checks the base layer prefix and every saved layer, then uses the
+builds once with a digest-pinned Dockerfile frontend selected through
+`BUILDKIT_SYNTAX`. It checks the base layer prefix and every saved layer, then uses the
 same Docker save archive for a CycloneDX SBOM and its high/critical vulnerability
 gate. A missing report, scanner failure, expired OS, or high or critical finding
 blocks publication. The run retains the exact CI verdict, image identity, SBOM

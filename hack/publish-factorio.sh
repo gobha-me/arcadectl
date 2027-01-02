@@ -10,6 +10,7 @@ readonly reviewed_source=b8bfd28cea89c70979e3365bed3e102c41404c48
 readonly reviewed_tree=d83a03483b99b0d6eb00217992da9964caeef467
 readonly source_dir=images/factorio
 readonly recipe="$source_dir/Dockerfile.unbundled"
+readonly dockerfile_frontend=docker.io/docker/dockerfile:1.8@sha256:e87caa74dcb7d46cd820352bfea12591f3dba3ddc4285e19c7dcd13359f7cefd
 readonly checksum_url=https://factorio.com/download/sha256sums/
 readonly destination=ghcr.io/gobha-me/arcadectl-factorio
 readonly scanner=ghcr.io/aquasecurity/trivy:0.77.0@sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c
@@ -87,6 +88,7 @@ prepare() {
   base_layers=$(docker image inspect --format '{{json .RootFS.Layers}}' "$base")
 
   docker buildx build --platform linux/amd64 --pull --no-cache --load \
+    --build-arg "BUILDKIT_SYNTAX=$dockerfile_frontend" \
     --provenance=false --sbom=false \
     --label "org.opencontainers.image.source=https://github.com/$repository" \
     --label "org.opencontainers.image.revision=$GITHUB_SHA" \

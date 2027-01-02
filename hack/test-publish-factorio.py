@@ -215,7 +215,10 @@ class PublicationTests(unittest.TestCase):
         self.execute("prepare")
         self.execute("publish")
         calls = self.calls()
-        self.assertEqual(sum(call.startswith("docker buildx build ") for call in calls), 1)
+        builds = [call for call in calls if call.startswith("docker buildx build ")]
+        self.assertEqual(len(builds), 1)
+        self.assertIn("--build-arg BUILDKIT_SYNTAX=docker.io/docker/dockerfile:1.8"
+                      "@sha256:e87caa74dcb7d46cd820352bfea12591f3dba3ddc4285e19c7dcd13359f7cefd ", builds[0])
         scans = [call for call in calls if call.startswith("docker run ")]
         self.assertEqual(len(scans), 2)
         self.assertTrue(all(f"src={self.temp}/factorio-work/image.tar,dst=/candidate.tar,readonly" in call
